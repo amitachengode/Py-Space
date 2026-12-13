@@ -207,19 +207,40 @@ impl PyPiClient {
         parse_simple_index(&html, &norm).map_err(|e| PyPiError::Parse(name.to_string(), e))
     }
     /// Download a distribution file to `dest`, verifying sha256 when the
-    /// index provided one. Returns bytes written.
+    /// index provided one. Streams to disk with a progress bar.
+    /// Returns bytes written.
     pub async fn download(
         &self,
         file: &DistFile,
         dest: &std::path::Path,
     ) -> Result<u64, PyPiError> {
-        let resp = self.get(&file.url).await?;
-        let bytes = resp.bytes().await?;
+        let mut resp = self.get(&file.url).await?;
+        let pb = download_bar(file, resp.content_length());
 
-        if let Some(expected) = &file.sha256 {
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let mut out = tokio::fs::File::create(dest).await?;
+        let mut hasher = file.sha256.is_some().then(|| {
             use sha2::Digest;
-            let digest = sha2::Sha256::digest(&bytes);
-            let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            sha2::Sha256::new()
+        });
+        let mut downloaded = 0u64;
+
+        while let Some(chunk) = resp.chunk().await? {
+            if let Some(h) = hasher.as_mut() {
+                use sha2::Digest;
+                h.update(&chunk);
+            }
+            tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await?;
+            downloaded += chunk.len() as u64;
+            pb.set_position(downloaded);
+        }
+        pb.finish_with_message(format!("downloaded {} ({downloaded} bytes)", file.filename));
+
+        if let (Some(expected), Some(h)) = (&file.sha256, hasher) {
+            use sha2::Digest;
+            let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
             if actual != *expected {
                 return Err(PyPiError::Parse(
                     file.filename.clone(),
@@ -227,13 +248,33 @@ impl PyPiClient {
                 ));
             }
         }
-
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(dest, &bytes).await?;
-        Ok(bytes.len() as u64)
+        Ok(downloaded)
     }
+}
+
+/// Progress bar for a single file download. Hidden when stderr isn't a
+/// terminal (piped output, CI logs).
+fn download_bar(file: &DistFile, total: Option<u64>) -> indicatif::ProgressBar {
+    use std::io::IsTerminal;
+    let (pb, template) = match total {
+        Some(n) => (
+            indicatif::ProgressBar::new(n),
+            "{msg} {bar:40.cyan/blue} {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+        ),
+        None => (
+            indicatif::ProgressBar::new_spinner(),
+            "{msg} {spinner:.green} {bytes} ({bytes_per_sec})",
+        ),
+    };
+    pb.set_style(
+        indicatif::ProgressStyle::with_template(template)
+            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
+    );
+    pb.set_message(file.filename.clone());
+    if !std::io::stderr().is_terminal() {
+        pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+    pb
 }
 
 fn json_response_to_metadata(body: JsonResponse) -> PackageMetadata {
