@@ -149,7 +149,65 @@ pub fn install_wheel(
     // Mark installer provenance.
     let installer = site_packages.join(&dist_info).join("INSTALLER");
     std::fs::write(installer, "pyspace\n")?;
+
+    // Generate console-script wrappers from entry_points.txt.
+    generate_entry_points(site_packages, &dist_info, venv_bin)?;
     Ok(dist_info)
+}
+
+/// Parse `{dist}.dist-info/entry_points.txt` `[console_scripts]` and write
+/// executable wrappers into `venv_bin`.
+fn generate_entry_points(
+    site_packages: &Path,
+    dist_info: &str,
+    venv_bin: &Path,
+) -> std::io::Result<()> {
+    let ep_path = site_packages.join(dist_info).join("entry_points.txt");
+    let Ok(text) = std::fs::read_to_string(&ep_path) else {
+        return Ok(()); // no entry points — fine
+    };
+
+    let mut in_console_scripts = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_console_scripts = line == "[console_scripts]";
+            continue;
+        }
+        if !in_console_scripts || line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, target)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let target = target.trim();
+        // target: module.path:func  (func may be missing → module itself)
+        let (module, func) = match target.split_once(':') {
+            Some((m, f)) => (m.trim(), Some(f.trim())),
+            None => (target, None),
+        };
+        if name.is_empty() || module.is_empty() {
+            continue;
+        }
+        let call = match func {
+            Some(f) => format!("from {module} import {f} as _ep_main\nsys.exit(_ep_main())"),
+            None => format!("import {module} as _ep_main\nsys.exit(_ep_main.main())"),
+        };
+        let script = format!(
+            "#!{python}\nimport sys\n{call}\n",
+            python = venv_bin.join("python").display(),
+            call = call
+        );
+        let out = venv_bin.join(name);
+        std::fs::write(&out, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    Ok(())
 }
 
 /// Map a wheel-internal path to (site-packages-relative path, is_dist_info).

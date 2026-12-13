@@ -118,7 +118,40 @@ async fn main() -> Result<()> {
             sync_project(false).await
         }
         Commands::Sync(args) => sync_project(args.dry_run).await,
-        Commands::Run(args) => cli::run_stub(&args),
+        Commands::Run(args) => {
+            if args.command.is_empty() {
+                anyhow::bail!("usage: pyspace run <command> [args...]");
+            }
+            let cwd = std::env::current_dir()?;
+            let root = project::find_project_root(&cwd)?;
+            let venv_root = venv::venv_path(&root);
+            if !venv::exists(&root) {
+                anyhow::bail!("no .venv found — run `pyspace venv` and `pyspace sync` first");
+            }
+            let venv_bin = venv_root.join("bin");
+            let path_env = std::env::var_os("PATH").unwrap_or_default();
+            let mut paths = vec![venv_bin.clone()];
+            paths.extend(std::env::split_paths(&path_env));
+            let new_path = std::env::join_paths(paths)?;
+
+            let status = std::process::Command::new(&args.command[0])
+                .args(&args.command[1..])
+                .env("PATH", new_path)
+                .env("VIRTUAL_ENV", &venv_root)
+                .env("PYTHONNOUSERSITE", "1")
+                .status()
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::NotFound {
+                        anyhow::anyhow!(
+                            "command `{}` not found on PATH or in .venv/bin",
+                            args.command[0]
+                        )
+                    } else {
+                        anyhow::anyhow!("failed to run `{}`: {e}", args.command[0])
+                    }
+                })?;
+            std::process::exit(status.code().unwrap_or(1));
+        }
         Commands::Venv(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
