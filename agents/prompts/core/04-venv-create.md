@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 04 — Virtual environment creation
 

@@ -138,9 +138,22 @@ pub fn read_python_version_file(dir: &Path) -> Option<String> {
 /// Select the best interpreter: `PYSPACE_PYTHON` env → `.python-version` →
 /// highest-versioned CPython → highest-versioned anything.
 pub fn select(project_root: &Path) -> Result<Interpreter, PythonError> {
+    select_with(project_root, None)
+}
+
+/// Like [`select`], but an explicit spec (path or "major.minor") takes
+/// precedence over env var and `.python-version`.
+pub fn select_with(project_root: &Path, spec: Option<&str>) -> Result<Interpreter, PythonError> {
     let interpreters = discover();
     if interpreters.is_empty() {
         return Err(PythonError::NotFound);
+    }
+
+    // Explicit CLI spec wins.
+    if let Some(spec) = spec
+        && let Some(found) = match_spec(&interpreters, spec)
+    {
+        return Ok(found);
     }
 
     // Explicit env var: path or "major.minor" spec.
