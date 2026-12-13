@@ -369,7 +369,8 @@ async fn sync_project(dry_run: bool) -> Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?
         };
-        install::install_wheel(&wheel, &site_packages, &venv_bin)?;
+        install::install_wheel(&wheel, &site_packages, &venv_bin)
+            .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
         installed += 1;
     }
 
