@@ -133,18 +133,45 @@ async fn get_meta<M: MetadataSource + ?Sized>(
     Ok(meta)
 }
 
+/// Does the requirement's specifier itself reference a pre/dev release?
+/// pip/uv only consider unstable versions when explicitly requested.
+fn specifier_allows_prerelease(req: &Requirement) -> bool {
+    let Some(VersionOrUrl::VersionSpecifier(specs)) = &req.version_or_url else {
+        return false;
+    };
+    specs.iter().any(|s| {
+        let text = s.to_string();
+        let vpart = text
+            .trim_start_matches(|c: char| "=<>!~*,. ".contains(c))
+            .trim_end_matches(".*")
+            .trim();
+        Version::from_str(vpart)
+            .map(|v| !v.is_stable())
+            .unwrap_or(false)
+    })
+}
+
 /// Candidate versions for `req`, newest first (PEP 440 order).
+/// Pre/dev releases are excluded unless the specifier asks for them.
 async fn candidate_versions<M: MetadataSource + ?Sized>(
     state: &mut ResolveState<'_, '_, M>,
     req: &Requirement,
 ) -> Result<Vec<String>, ResolveError> {
     let name = req_name(req);
     let meta = get_meta(state, &name).await?;
+    let allow_pre = specifier_allows_prerelease(req);
 
     let mut versions: Vec<String> = meta
         .releases
         .iter()
-        .filter(|(v, files)| specifier_matches(req, v) && python_compatible(files, state.python))
+        .filter(|(v, files)| {
+            specifier_matches(req, v)
+                && python_compatible(files, state.python)
+                && (allow_pre
+                    || Version::from_str(v)
+                        .map(|ver| ver.is_stable())
+                        .unwrap_or(true))
+        })
         .map(|(v, _)| v.clone())
         .collect();
     versions.sort_by(|a, b| match (Version::from_str(a), Version::from_str(b)) {
@@ -420,6 +447,22 @@ mod tests {
         }
         let res = resolve(&src, &["a".into()], &py()).await.unwrap();
         assert_eq!(res.packages["a"].version, "1.0");
+    }
+
+    #[tokio::test]
+    async fn excludes_prereleases_by_default() {
+        let mut src = MockSource::new();
+        src.add("a", &[("0.28.0", &[]), ("1.0.dev6", &[])]);
+        let res = resolve(&src, &["a>=0.27".into()], &py()).await.unwrap();
+        assert_eq!(res.packages["a"].version, "0.28.0");
+    }
+
+    #[tokio::test]
+    async fn allows_prerelease_when_specified() {
+        let mut src = MockSource::new();
+        src.add("a", &[("0.28.0", &[]), ("1.0.dev6", &[])]);
+        let res = resolve(&src, &["a>=1.0.dev1".into()], &py()).await.unwrap();
+        assert_eq!(res.packages["a"].version, "1.0.dev6");
     }
 
     #[tokio::test]
