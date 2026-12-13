@@ -3,17 +3,24 @@
 A fast Python project and environment manager written in Rust — inspired by
 [uv](https://github.com/astral-sh/uv).
 
-> **Status:** early development. Core commands are being built; expect rough
-> edges.
+> **Status:** functional v0.1 — all planned commands implemented. Expect
+> rough edges; resolution and installs are currently serial.
 
-## Features (planned)
+## Features
 
-- `pyproject.toml`-compatible project management
-- Fast dependency resolution and parallel installs
-- Virtual environment creation (`pyspace venv`)
-- Lockfile-based reproducible installs (`pyspace lock` / `pyspace sync`)
+- `pyproject.toml`-compatible project management (`init`, `show`, `add`, `remove`)
+- Python interpreter discovery (`python`) and `.venv` creation (`venv`)
+- PEP 508 dependency resolution and a TOML lockfile (`lock`)
+- Wheel installs into `.venv` plus PEP 517 sdist builds (`sync`)
 - `pyspace run` to execute commands inside the project environment
-- Global package cache for fast repeat installs
+- Global package cache for wheels, metadata, and build environments (`cache`)
+- Managed `.gitignore` block for Python artifacts
+
+## Roadmap
+
+- Parallel downloads/installs, `uv.lock`-style content hashing
+- Editable installs, `pyspace remove` without full re-sync
+- `pip`-style constraint files, `--python` pinning in `pyproject.toml`
 
 ## Install
 
