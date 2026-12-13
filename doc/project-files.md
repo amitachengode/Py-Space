@@ -106,7 +106,7 @@ The block has three layers:
 
    ```toml
    [gitignore]
-   streamlit = ["streamlit/secrets.toml", "streamlit/credentials.toml"]
+   myapp = ["myapp/secrets.toml", "myapp/credentials.toml"]
    ```
 
    A package's patterns are added only while it is in `pyspace.lock`,
