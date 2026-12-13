@@ -171,6 +171,75 @@ fn route_path(name: &str) -> (Option<String>, bool) {
     (Some(name.to_string()), name.contains(".dist-info/"))
 }
 
+/// Remove a package's files from `site_packages`: its `.dist-info`
+/// directory and top-level package dirs matching the normalized name.
+/// Returns true if anything was removed.
+pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::Result<bool> {
+    let norm = crate::pypi::normalize_name(name);
+    let underscore = norm.replace('-', "_");
+    let mut removed = false;
+
+    for entry in std::fs::read_dir(site_packages)? {
+        let entry = entry?;
+        let fname = entry.file_name().to_string_lossy().to_string();
+        // dist-info dirs are {name}-{version}.dist-info (name may use _ or -)
+        let is_dist_info = fname.ends_with(".dist-info")
+            && (fname.starts_with(&format!("{norm}-"))
+                || fname.starts_with(&format!("{underscore}-"))
+                || fname.starts_with(&format!("{norm}_")));
+        let is_pkg_dir = entry.path().is_dir() && (fname == norm || fname == underscore);
+        // Single-file modules: {name}.py / {name_underscore}.py
+        let is_py_module = entry.path().is_file()
+            && (fname == format!("{norm}.py") || fname == format!("{underscore}.py"));
+        if is_dist_info || is_pkg_dir || is_py_module {
+            let path = entry.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+            removed = true;
+        }
+    }
+
+    // Remove console scripts in venv bin matching the package name.
+    if let Ok(rd) = std::fs::read_dir(venv_bin) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname == norm || fname == underscore {
+                let _ = std::fs::remove_file(entry.path());
+                removed = true;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// List installed package names by scanning `.dist-info` dirs.
+/// Returns normalized names (version part stripped).
+pub fn installed_packages(site_packages: &Path) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(site_packages)? {
+        let entry = entry?;
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if let Some(stem) = fname.strip_suffix(".dist-info") {
+            // {name}-{version}.dist-info — name may contain '-' or '_'
+            // version starts at last '-' followed by a digit
+            if let Some(idx) = stem.rfind('-') {
+                let (name, ver) = stem.split_at(idx);
+                if ver[1..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    names.push(crate::pypi::normalize_name(name));
+                    continue;
+                }
+            }
+            names.push(crate::pypi::normalize_name(stem));
+        }
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

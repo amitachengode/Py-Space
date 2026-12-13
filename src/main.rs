@@ -67,49 +67,57 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Commands::Add(args) => cli::stub("add", &args),
-        Commands::Remove(args) => cli::stub("remove", &args),
-        Commands::Sync(args) => {
+        Commands::Add(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
-            if !venv::exists(&root) {
-                anyhow::bail!("no .venv found — run `pyspace venv` first");
-            }
-            let lockfile = lock::read(&root)?;
             if args.dry_run {
-                println!("would install {} packages:", lockfile.package.len());
-                for pkg in &lockfile.package {
-                    println!("  {} == {}", pkg.name, pkg.version);
-                }
+                // Validate the requirement parses, then report only.
+                let req: pep508_rs::Requirement =
+                    pep508_rs::Requirement::parse(&args.package, &cwd)
+                        .map_err(|e| anyhow::anyhow!("invalid requirement: {e}"))?;
+                println!(
+                    "would add `{}` ({}) to {}",
+                    req,
+                    if args.dev {
+                        "dev-dependencies"
+                    } else {
+                        "dependencies"
+                    },
+                    root.join("pyproject.toml").display()
+                );
                 return Ok(());
             }
-            let venv_root = venv::venv_path(&root);
-            let site_packages = install::site_packages(&venv_root)?;
-            let venv_bin = venv_root.join("bin");
-            let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
-            let cache_dir = cache::wheels_dir();
-            let mut installed = 0;
-            for pkg in &lockfile.package {
-                let dists: Vec<pypi::DistFile> =
-                    pkg.files.iter().map(pypi::DistFile::from).collect();
-                let dist = install::select_dist(&dists)
-                    .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
-                if dist.packagetype != "bdist_wheel" {
-                    anyhow::bail!(
-                        "{} has no wheel (only sdist) — sdist support is prompt 11",
-                        pkg.name
-                    );
+            project::add_dependency(&root, &args.package, args.dev)?;
+            println!(
+                "Added `{}` to {}",
+                args.package,
+                if args.dev {
+                    "dev-dependencies"
+                } else {
+                    "dependencies"
                 }
-                let wheel = install::fetch(&client, dist, &cache_dir).await?;
-                install::install_wheel(&wheel, &site_packages, &venv_bin)?;
-                installed += 1;
+            );
+            lock_project().await?;
+            sync_project(false).await
+        }
+        Commands::Remove(args) => {
+            let cwd = std::env::current_dir()?;
+            let root = project::find_project_root(&cwd)?;
+            let removed = project::remove_dependency(&root, &args.package)?;
+            if removed == 0 {
+                println!("`{}` not found in manifest", args.package);
+                return Ok(());
             }
             println!(
-                "Installed {installed} packages into {}",
-                site_packages.display()
+                "Removed `{}` ({} entr{} )",
+                args.package,
+                removed,
+                if removed == 1 { "y" } else { "ies" }
             );
-            Ok(())
+            lock_project().await?;
+            sync_project(false).await
         }
+        Commands::Sync(args) => sync_project(args.dry_run).await,
         Commands::Run(args) => cli::run_stub(&args),
         Commands::Venv(args) => {
             let cwd = std::env::current_dir()?;
@@ -138,28 +146,7 @@ async fn main() -> Result<()> {
             println!("Venv python: {}", v.python.display());
             Ok(())
         }
-        Commands::Lock(args) => {
-            let _ = args;
-            let cwd = std::env::current_dir()?;
-            let project = project::load(&cwd)?;
-            let root = project::find_project_root(&cwd)?;
-            let interpreter = python::select_with(&root, project.pyspace.python.as_deref())?;
-            let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
-            let mut reqs = project.project.dependencies.clone();
-            reqs.extend(project.pyspace.dev_dependencies.iter().cloned());
-            let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
-            let lockfile = lock::from_resolution(&resolution, None);
-            let path = lock::write(&lockfile, &root)?;
-            println!(
-                "Wrote {} with {} packages",
-                path.display(),
-                lockfile.package.len()
-            );
-            for pkg in &lockfile.package {
-                println!("  {} == {}", pkg.name, pkg.version);
-            }
-            Ok(())
-        }
+        Commands::Lock(_args) => lock_project().await,
         Commands::Python(args) => {
             let _ = args;
             let interpreters = python::discover();
@@ -236,4 +223,86 @@ fn human_bytes(bytes: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
+}
+
+/// Resolve project deps and write `pyspace.lock`.
+async fn lock_project() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let project = project::load(&cwd)?;
+    let root = project::find_project_root(&cwd)?;
+    let interpreter = python::select_with(&root, project.pyspace.python.as_deref())?;
+    let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
+    let mut reqs = project.project.dependencies.clone();
+    reqs.extend(project.pyspace.dev_dependencies.iter().cloned());
+    let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
+    let lockfile = lock::from_resolution(&resolution, project.project.requires_python.clone());
+    let path = lock::write(&lockfile, &root)?;
+    println!(
+        "Wrote {} with {} packages",
+        path.display(),
+        lockfile.package.len()
+    );
+    for pkg in &lockfile.package {
+        println!("  {} == {}", pkg.name, pkg.version);
+    }
+    Ok(())
+}
+
+/// Install everything in `pyspace.lock` into `.venv`.
+async fn sync_project(dry_run: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let root = project::find_project_root(&cwd)?;
+    if !venv::exists(&root) {
+        anyhow::bail!("no .venv found — run `pyspace venv` first");
+    }
+    let lockfile = lock::read(&root)?;
+    if dry_run {
+        println!("would install {} packages:", lockfile.package.len());
+        for pkg in &lockfile.package {
+            println!("  {} == {}", pkg.name, pkg.version);
+        }
+        return Ok(());
+    }
+    let venv_root = venv::venv_path(&root);
+    let site_packages = install::site_packages(&venv_root)?;
+    let venv_bin = venv_root.join("bin");
+    let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
+    let cache_dir = cache::wheels_dir();
+    let mut installed = 0;
+    for pkg in &lockfile.package {
+        let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
+        let dist = install::select_dist(&dists)
+            .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
+        if dist.packagetype != "bdist_wheel" {
+            anyhow::bail!(
+                "{} has no wheel (only sdist) — sdist support is prompt 11",
+                pkg.name
+            );
+        }
+        let wheel = install::fetch(&client, dist, &cache_dir).await?;
+        install::install_wheel(&wheel, &site_packages, &venv_bin)?;
+        installed += 1;
+    }
+
+    // Uninstall anything in site-packages that is not in the lockfile.
+    let locked: std::collections::BTreeSet<String> = lockfile
+        .package
+        .iter()
+        .map(|p| pypi::normalize_name(&p.name))
+        .collect();
+    let mut removed = 0;
+    for name in install::installed_packages(&site_packages)? {
+        if !locked.contains(&name) && install::uninstall(&site_packages, &venv_bin, &name)? {
+            removed += 1;
+            println!("  removed {name}");
+        }
+    }
+    if removed > 0 {
+        println!("Uninstalled {removed} package(s)");
+    }
+    println!(
+        "Installed {installed} packages into {}",
+        site_packages.display()
+    );
+    Ok(())
 }

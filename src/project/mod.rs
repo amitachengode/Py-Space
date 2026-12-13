@@ -21,6 +21,8 @@ pub enum ProjectError {
     MissingProjectTable,
     #[error("project name is missing or empty")]
     MissingName,
+    #[error("manifest edit failed: {0}")]
+    Edit(String),
 }
 
 /// pyspace-specific settings under `[tool.pyspace]`.
@@ -39,6 +41,8 @@ pub struct PySpaceConfig {
 pub struct Project {
     pub name: String,
     pub version: Option<String>,
+    #[serde(default)]
+    pub requires_python: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default, rename = "optional-dependencies")]
@@ -135,6 +139,131 @@ pub fn init(dir: &Path, name: &str) -> Result<PathBuf, ProjectError> {
     }
 
     Ok(manifest_path)
+}
+
+/// Extract the bare package name from a PEP 508-ish requirement string
+/// (`requests[security]>=2.0; python_version>"3.8"` -> `requests`).
+pub fn requirement_name(spec: &str) -> String {
+    let head = spec
+        .split([';', '[', ' ', '<', '>', '=', '!', '~'])
+        .next()
+        .unwrap_or("");
+    crate::pypi::normalize_name(head)
+}
+
+/// Append `requirement` to `[project.dependencies]` or, when `dev` is true,
+/// to `[tool.pyspace] dev-dependencies`. Idempotent on exact string match.
+pub fn add_dependency(root: &Path, requirement: &str, dev: bool) -> Result<(), ProjectError> {
+    let manifest_path = root.join("pyproject.toml");
+    let text = std::fs::read_to_string(&manifest_path).map_err(|e| ProjectError::Io {
+        path: manifest_path.clone(),
+        source: e,
+    })?;
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| ProjectError::Edit(format!("invalid TOML: {e}")))?;
+
+    let req = requirement.trim();
+    if dev {
+        let entry = doc
+            .entry("tool")
+            .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+            .as_table_mut()
+            .and_then(|t| {
+                t.entry("pyspace")
+                    .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+                    .as_table_mut()
+            })
+            .ok_or_else(|| ProjectError::Edit("[tool.pyspace] is not a table".into()))?;
+        let arr = entry
+            .entry("dev-dependencies")
+            .or_insert(toml_edit::Item::Value(toml_edit::Value::Array(
+                toml_edit::Array::new(),
+            )))
+            .as_array_mut()
+            .ok_or_else(|| ProjectError::Edit("dev-dependencies is not an array".into()))?;
+        if !arr.iter().any(|v| v.as_str() == Some(req)) {
+            arr.push(req);
+        }
+    } else {
+        let project = doc
+            .get_mut("project")
+            .and_then(|p| p.as_table_mut())
+            .ok_or(ProjectError::MissingProjectTable)?;
+        let arr = project
+            .entry("dependencies")
+            .or_insert(toml_edit::Item::Value(toml_edit::Value::Array(
+                toml_edit::Array::new(),
+            )))
+            .as_array_mut()
+            .ok_or_else(|| ProjectError::Edit("dependencies is not an array".into()))?;
+        if !arr.iter().any(|v| v.as_str() == Some(req)) {
+            arr.push(req);
+        }
+    }
+
+    std::fs::write(&manifest_path, doc.to_string()).map_err(|e| ProjectError::Io {
+        path: manifest_path,
+        source: e,
+    })
+}
+
+/// Remove dependencies whose package name matches `name` (normalized).
+/// Returns the number of entries removed.
+pub fn remove_dependency(root: &Path, name: &str) -> Result<usize, ProjectError> {
+    let manifest_path = root.join("pyproject.toml");
+    let text = std::fs::read_to_string(&manifest_path).map_err(|e| ProjectError::Io {
+        path: manifest_path.clone(),
+        source: e,
+    })?;
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| ProjectError::Edit(format!("invalid TOML: {e}")))?;
+    let target = crate::pypi::normalize_name(name);
+    let removed = remove_from_array(doc.get_mut("project"), &["dependencies"], &target)
+        + remove_from_array(
+            doc.get_mut("tool"),
+            &["pyspace", "dev-dependencies"],
+            &target,
+        );
+
+    if removed > 0 {
+        std::fs::write(&manifest_path, doc.to_string()).map_err(|e| ProjectError::Io {
+            path: manifest_path,
+            source: e,
+        })?;
+    }
+    Ok(removed)
+}
+
+fn remove_from_array(item: Option<&mut toml_edit::Item>, path: &[&str], target: &str) -> usize {
+    let mut current = item;
+    for key in path {
+        current = current
+            .and_then(|i| i.as_table_like_mut())
+            .and_then(|t| t.get_mut(key));
+    }
+    let Some(arr) = current
+        .and_then(|i| i.as_value_mut())
+        .and_then(|v| v.as_array_mut())
+    else {
+        return 0;
+    };
+    let mut removed = 0;
+    let mut i = 0;
+    while i < arr.len() {
+        let matches = arr
+            .get(i)
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| requirement_name(s) == target);
+        if matches {
+            arr.remove(i);
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -251,6 +380,41 @@ dev-dependencies = ["ruff"]
         init(dir.path(), "proj").unwrap();
         let contents = std::fs::read_to_string(dir.path().join(".python-version")).unwrap();
         assert_eq!(contents, "3.11\n");
+    }
+
+    #[test]
+    fn requirement_name_extracts() {
+        assert_eq!(requirement_name("requests"), "requests");
+        assert_eq!(requirement_name("requests[security]>=2.0"), "requests");
+        assert_eq!(
+            requirement_name("Flask~=2.0; python_version>'3.8'"),
+            "flask"
+        );
+        assert_eq!(requirement_name("zope.interface"), "zope-interface");
+    }
+
+    #[test]
+    fn add_and_remove_dependency_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), "proj").unwrap();
+
+        add_dependency(dir.path(), "requests>=2.0", false).unwrap();
+        add_dependency(dir.path(), "pytest", true).unwrap();
+        add_dependency(dir.path(), "requests>=2.0", false).unwrap(); // idempotent
+
+        let project = parse(dir.path()).unwrap();
+        assert_eq!(project.project.dependencies, ["requests>=2.0"]);
+        assert_eq!(project.pyspace.dev_dependencies, ["pytest"]);
+
+        // Manifest still valid TOML & other content preserved
+        let text = std::fs::read_to_string(dir.path().join("pyproject.toml")).unwrap();
+        assert!(text.contains("requires-python"));
+
+        assert_eq!(remove_dependency(dir.path(), "requests").unwrap(), 1);
+        assert_eq!(remove_dependency(dir.path(), "pytest").unwrap(), 1);
+        let project = parse(dir.path()).unwrap();
+        assert!(project.project.dependencies.is_empty());
+        assert!(project.pyspace.dev_dependencies.is_empty());
     }
 
     #[test]
