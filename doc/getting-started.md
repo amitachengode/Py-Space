@@ -1,0 +1,67 @@
+# Getting started
+
+## Install
+
+Py-Space is not yet published to crates.io. Build it from source:
+
+```sh
+git clone <repo-url> pyspace && cd pyspace
+cargo build --release
+# binary lands in target/release/pyspace — put it on your PATH
+```
+
+For development, `cargo run -- <args>` works from the repo root.
+
+## Your first project
+
+```sh
+mkdir myproject && cd myproject
+pyspace init                  # creates pyproject.toml + .python-version
+pyspace python                # see discovered interpreters + selection
+pyspace venv                  # create .venv
+pyspace add requests          # add a dep: edits manifest, locks, syncs
+pyspace run python -c "import requests; print(requests.__version__)"
+```
+
+That is the whole loop: **edit manifest → lock → sync → run**.
+
+## Day-to-day workflow
+
+```sh
+pyspace add httpx              # add + re-lock + install
+pyspace add pytest --dev       # dev dependency ([tool.pyspace] dev-dependencies)
+pyspace remove httpx           # remove + re-lock + sync (uninstalls)
+pyspace lock                   # re-resolve and rewrite pyspace.lock only
+pyspace sync                   # install exactly what the lockfile says
+pyspace run pytest             # run any command inside .venv
+pyspace info requests          # inspect a package on PyPI
+pyspace cache status           # inspect ~/.cache/pyspace
+```
+
+## Choosing a Python
+
+`pyspace venv` picks an interpreter in this order:
+
+1. `PYSPACE_PYTHON` environment variable (a path or spec like `3.12`)
+2. `.python-version` file in the project (written by `pyspace init`)
+3. The selected default: CPython, highest version found on PATH,
+   `~/.pyenv/versions/*`, or uv's Python directory
+
+`pyspace venv --python 3.12` overrides for that invocation; `pyspace venv
+--clear` recreates the environment from scratch.
+
+## Where things live
+
+| Path | Contents |
+| --- | --- |
+| `pyproject.toml` | PEP 621 manifest + `[tool.pyspace]` settings |
+| `pyspace.lock` | Resolved pins + distribution files (TOML, v1) |
+| `.python-version` | Interpreter spec for `init`/`venv` |
+| `.venv/` | The project virtualenv (`--without-pip`) |
+| `.pyspace/venv.json` | Which interpreter built `.venv` |
+| `~/.cache/pyspace/` | Global cache: wheels, index metadata, build envs |
+| `.gitignore` | Managed `# >>> pyspace >>>` block (see below) |
+
+`.venv/`, `__pycache__/`, `*.py[cod]`, `.pyspace/`, `*.egg-info/` and common
+tool caches are covered automatically by the managed block that `init`,
+`venv`, and `sync` maintain — your own `.gitignore` lines are preserved.

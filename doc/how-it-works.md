@@ -1,0 +1,87 @@
+# How it works
+
+Architecture notes for users who want to understand (or debug) what
+pyspace is doing. Implementation lives in `src/`:
+
+| Module | Responsibility |
+| --- | --- |
+| `project` | Find project root, parse/edit `pyproject.toml` |
+| `python` | Discover interpreters, select one per precedence rules |
+| `venv` | Create `.venv`, persist `.pyspace/venv.json` |
+| `pypi` | PyPI JSON API client + PEP 503 simple-index fallback |
+| `resolve` | PEP 508 requirements → pinned versions |
+| `lock` | TOML lockfile read/write |
+| `install` | Wheel download/verify/extract into site-packages |
+| `build` | PEP 517 sdist → wheel builds |
+| `cache` | Global cache at `~/.cache/pyspace` |
+| `gitignore` | Managed `.gitignore` block |
+
+## Interpreter discovery
+
+`pyspace python` reports every interpreter found on PATH
+(`python3`, `python`, `python3.x`), under `~/.pyenv/versions/`, and in uv's
+Python install dir. Each is queried with `sys.implementation` /
+`version_info`. Selection precedence: `PYSPACE_PYTHON` → `.python-version`
+→ `[tool.pyspace] python` → CPython / highest version.
+
+## Resolution
+
+`pyspace lock` parses every requirement with `pep508_rs` (PEP 508), then
+resolves against the PyPI JSON API with a simple-index HTML fallback for
+indexes/mirrors (`PYPI_INDEX_URL`). For each requirement it picks the
+newest version satisfying the specifier whose files support the target
+`requires-python`, evaluates environment markers, and walks
+`Requires-Dist` transitively. Result: a deterministic pin set written to
+`pyspace.lock`.
+
+Known limitation: PyPI's JSON API only exposes dependency metadata for the
+latest version of each package, so transitive resolution is best-effort
+for non-latest pins.
+
+## Caching
+
+`~/.cache/pyspace` (or `$XDG_CACHE_HOME/pyspace`) holds:
+
+- `wheels/` — downloaded `.whl` files, sha256-verified against index
+  metadata before reuse; also where sdist-built wheels are stored
+- `metadata/` — cached index responses, fresh for 5 minutes
+  (`cache::METADATA_TTL`)
+- `build/` — isolated PEP 517 build environments, unpacked sdists,
+  build outputs, keyed by a hash of the build requirements
+
+`pyspace cache clean` wipes all of it; `status` reports size.
+
+## Wheel installs
+
+`pyspace sync` reads `pyspace.lock`, picks the best distribution file per
+package (wheel preferred), downloads it hash-verified into the wheel
+cache, and extracts it directly into `.venv/lib/pythonX.Y/site-packages`
+— including `.data/{scheme}` routing and console scripts generated from
+`entry_points.txt` into `.venv/bin`. Afterwards, anything in
+site-packages not present in the lockfile is uninstalled.
+
+## Sdist builds
+
+When a locked package has no compatible wheel, `sync` builds one:
+
+1. Download and unpack the `.tar.gz`/`.zip` sdist (path traversal is
+   rejected during extraction).
+2. Read `[build-system]` from its `pyproject.toml` — `requires`,
+   `build-backend`, `backend-path`. Absent tables fall back to the PEP 517
+   legacy defaults (`setuptools.build_meta:__legacy__`).
+3. Resolve the build requirements with the same resolver and install them
+   as wheels into an isolated build env under the cache (reused across
+   builds via `.complete` markers).
+4. Run the project interpreter on an embedded PEP 517 driver script that
+   calls `build_wheel()` and returns the wheel filename.
+5. Cache the built wheel (with a `.built` marker keyed to the sdist) and
+   install it like any other wheel.
+
+Backend stderr (last ~15 lines) is surfaced on failure.
+
+## `pyspace run`
+
+Spawns the command with `.venv/bin` prepended to `PATH`, `VIRTUAL_ENV`
+pointing at `.venv`, and `PYTHONNOUSERSITE=1`. The child's exit code is
+propagated, so `pyspace run pytest` behaves like `pytest` in a shell with
+an activated venv.

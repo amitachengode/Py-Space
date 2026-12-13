@@ -55,8 +55,9 @@ pyspace run python -c "import requests; print(requests.__version__)"
 
 ## Development
 
-Rust codebase. See `agents/` for the vibecoding rules, instructions, and
-prompt specs used to build this project.
+Rust codebase. See [`doc/`](doc/README.md) for detailed usage guides, and
+`agents/` for the vibecoding rules, instructions, and prompt specs used to
+build this project.
 
 ```sh
 cargo fmt
