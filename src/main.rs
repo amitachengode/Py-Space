@@ -76,6 +76,8 @@ async fn main() -> Result<()> {
             // Validate the requirement parses before touching the manifest.
             let req: pep508_rs::Requirement = pep508_rs::Requirement::parse(&args.package, &cwd)
                 .map_err(|e| anyhow::anyhow!("invalid requirement: {e}"))?;
+            let python_spec = project::load(&cwd)?.pyspace.python.clone();
+            ensure_venv(&root, python_spec.as_deref())?;
             if args.dry_run {
                 println!(
                     "would add `{}` ({}) to {}",
@@ -121,6 +123,8 @@ async fn main() -> Result<()> {
         Commands::Remove(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
+            let python_spec = project::load(&cwd)?.pyspace.python.clone();
+            ensure_venv(&root, python_spec.as_deref())?;
             let removed = project::remove_dependency(&root, &args.package)?;
             if removed == 0 {
                 println!("`{}` not found in manifest", args.package);
@@ -264,6 +268,24 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Create `.venv` when missing so `add`/`remove` work on a fresh project.
+/// Honors `[tool.pyspace] python` / `.python-version` via `select_with`.
+fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> Result<()> {
+    if venv::exists(root) {
+        return Ok(());
+    }
+    let interpreter = python::select_with(root, python_spec)?;
+    let v = venv::create(root, &interpreter)?;
+    gitignore::ensure(root)?;
+    println!(
+        "Created venv at {} using {} ({})",
+        v.path.display(),
+        interpreter.path.display(),
+        v.interpreter_version
+    );
+    Ok(())
 }
 
 fn human_bytes(bytes: u64) -> String {
