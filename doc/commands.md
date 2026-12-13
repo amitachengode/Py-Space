@@ -38,15 +38,16 @@ managed `.gitignore` block is ensured.
 
 Add a PEP 508 requirement string (e.g. `requests>=2.31`,
 `httpx; python_version >= "3.10"`) to `pyproject.toml` — preserving your
-formatting — then re-lock and sync. `--dev` targets
-`[tool.pyspace] dev-dependencies`. `--dry-run` validates the requirement
-and reports what would happen without touching anything.
+formatting — then re-lock and sync. `.venv` is created automatically if
+missing. `--dev` targets `[tool.pyspace] dev-dependencies`. `--dry-run`
+validates the requirement and reports what would happen without touching
+anything; if locking or syncing fails the manifest edit is rolled back.
 
 ## `pyspace remove <name>`
 
 Remove matching entries from `dependencies`/`dev-dependencies` (matched by
-normalized name), then re-lock and sync. Packages no longer in the lockfile
-are uninstalled from `.venv`.
+normalized name), then re-lock and sync. `.venv` is created automatically
+if missing. Packages no longer in the lockfile are uninstalled from `.venv`.
 
 ## `pyspace lock [--upgrade]`
 
