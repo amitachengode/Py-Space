@@ -8,6 +8,7 @@ mod project;
 mod pypi;
 mod python;
 mod resolve;
+mod ui;
 mod venv;
 
 use anyhow::Result;
@@ -371,6 +372,7 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         };
         install::install_wheel(&wheel, &site_packages, &venv_bin)
             .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
+        println!("{}", ui::ok(format!("[+] {} == {}", pkg.name, pkg.version)));
         installed += 1;
     }
 
@@ -384,7 +386,7 @@ async fn sync_project(dry_run: bool) -> Result<()> {
     for name in install::installed_packages(&site_packages)? {
         if !locked.contains(&name) && install::uninstall(&site_packages, &venv_bin, &name)? {
             removed += 1;
-            println!("  removed {name}");
+            println!("{}", ui::err(format!("[-] {name}")));
         }
     }
     if removed > 0 {
