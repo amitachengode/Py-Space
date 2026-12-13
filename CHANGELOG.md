@@ -16,3 +16,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace show` — print parsed project manifest info
 - `src/project` module: project-root discovery and PEP 621 manifest parsing
   (`[project]`, `[project.optional-dependencies]`, `[tool.pyspace]`)
+- `src/python` module: interpreter discovery (PATH, pyenv, uv pythons),
+  version querying, `PYSPACE_PYTHON`/`.python-version` selection
+- `pyspace python` — list discovered interpreters and the selected one
