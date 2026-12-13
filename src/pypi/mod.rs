@@ -236,7 +236,11 @@ impl PyPiClient {
             downloaded += chunk.len() as u64;
             pb.set_position(downloaded);
         }
-        pb.finish_with_message(format!("downloaded {} ({downloaded} bytes)", file.filename));
+        pb.finish_and_clear();
+        println!(
+            "{}",
+            crate::ui::ok(format!("[+] {} ({downloaded} bytes)", file.filename))
+        );
 
         if let (Some(expected), Some(h)) = (&file.sha256, hasher) {
             use sha2::Digest;
@@ -259,16 +263,17 @@ fn download_bar(file: &DistFile, total: Option<u64>) -> indicatif::ProgressBar {
     let (pb, template) = match total {
         Some(n) => (
             indicatif::ProgressBar::new(n),
-            "{msg} {bar:40.cyan/blue} {bytes}/{total_bytes} ({bytes_per_sec}, ETA {eta})",
+            "{msg:<38}{bar:30.green/bright_black} {bytes}/{total_bytes} {bytes_per_sec} ETA {eta}",
         ),
         None => (
             indicatif::ProgressBar::new_spinner(),
-            "{msg} {spinner:.green} {bytes} ({bytes_per_sec})",
+            "{msg:<38}{spinner:.green} {bytes} ({bytes_per_sec})",
         ),
     };
     pb.set_style(
         indicatif::ProgressStyle::with_template(template)
-            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar()),
+            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar())
+            .progress_chars("=:"),
     );
     pb.set_message(file.filename.clone());
     if !std::io::stderr().is_terminal() {
