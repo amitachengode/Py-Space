@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 11 — sdist build & install support
 
@@ -29,8 +29,8 @@ install it like a regular wheel.
 
 ## Acceptance criteria
 
-- [ ] A pure-Python sdist-only package installs and imports correctly
+- [x] A pure-Python sdist-only package installs and imports correctly
       (pick a real small one, e.g., an old `pytz` sdist or similar — verify
       availability first)
-- [ ] Build failures produce clear errors with backend output surfaced
-- [ ] `cargo clippy -- -D warnings` clean
+- [x] Build failures produce clear errors with backend output surfaced
+- [x] `cargo clippy -- -D warnings` clean

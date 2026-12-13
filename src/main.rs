@@ -1,3 +1,4 @@
+mod build;
 mod cache;
 mod cli;
 mod install;
@@ -301,18 +302,37 @@ async fn sync_project(dry_run: bool) -> Result<()> {
     let venv_bin = venv_root.join("bin");
     let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
     let cache_dir = cache::wheels_dir();
+    let interpreter = venv::recorded_interpreter(&root)
+        .map(|i| crate::python::Interpreter {
+            path: venv_root.join("bin/python"),
+            version: i.version,
+            implementation: i.implementation,
+        })
+        .or_else(|| python::select_with(&root, None).ok());
     let mut installed = 0;
     for pkg in &lockfile.package {
         let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
         let dist = install::select_dist(&dists)
             .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
-        if dist.packagetype != "bdist_wheel" {
-            anyhow::bail!(
-                "{} has no wheel (only sdist) — sdist support is prompt 11",
-                pkg.name
-            );
-        }
-        let wheel = install::fetch(&client, dist, &cache_dir).await?;
+        let wheel = if dist.packagetype == "bdist_wheel" {
+            install::fetch(&client, dist, &cache_dir).await?
+        } else {
+            // sdist → PEP 517 build into a wheel first.
+            let interp = interpreter
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("no interpreter for sdist build"))?;
+            println!("  building {} from sdist", pkg.name);
+            build::build_wheel(
+                &client,
+                dist,
+                &cache_dir,
+                &cache::root().join("build"),
+                &interp.path,
+                &interp.version,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?
+        };
         install::install_wheel(&wheel, &site_packages, &venv_bin)?;
         installed += 1;
     }
