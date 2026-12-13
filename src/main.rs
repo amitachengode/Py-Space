@@ -1,3 +1,4 @@
+mod cache;
 mod cli;
 mod install;
 mod lock;
@@ -85,8 +86,8 @@ async fn main() -> Result<()> {
             let venv_root = venv::venv_path(&root);
             let site_packages = install::site_packages(&venv_root)?;
             let venv_bin = venv_root.join("bin");
-            let client = pypi::PyPiClient::new(None)?;
-            let cache_dir = dirs_cache_dir().join("wheels");
+            let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
+            let cache_dir = cache::wheels_dir();
             let mut installed = 0;
             for pkg in &lockfile.package {
                 let dists: Vec<pypi::DistFile> =
@@ -143,7 +144,7 @@ async fn main() -> Result<()> {
             let project = project::load(&cwd)?;
             let root = project::find_project_root(&cwd)?;
             let interpreter = python::select_with(&root, project.pyspace.python.as_deref())?;
-            let client = pypi::PyPiClient::new(None)?;
+            let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
             let mut reqs = project.project.dependencies.clone();
             reqs.extend(project.pyspace.dev_dependencies.iter().cloned());
             let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
@@ -177,7 +178,8 @@ async fn main() -> Result<()> {
         }
         Commands::Info(args) => {
             use pypi::MetadataSource;
-            let client = pypi::PyPiClient::new(args.index_url.clone())?;
+            let client = pypi::PyPiClient::new(args.index_url.clone())?
+                .with_metadata_cache(cache::metadata_dir());
             let meta = MetadataSource::package_metadata(&client, &args.package).await?;
             println!("name: {}", meta.name);
             println!("versions: {}", meta.releases.len());
@@ -206,14 +208,32 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+        Commands::Cache(args) => {
+            match args.action {
+                cli::CacheAction::Clean => {
+                    let freed = cache::clean()?;
+                    println!("Cache cleaned ({} freed)", human_bytes(freed));
+                }
+                cli::CacheAction::Status => {
+                    let (wheels, total, bytes) = cache::stats();
+                    println!("cache: {}", cache::root().display());
+                    println!("  wheels: {wheels}");
+                    println!("  entries: {total}");
+                    println!("  size: {}", human_bytes(bytes));
+                }
+            }
+            Ok(())
+        }
     }
 }
 
-/// Global cache root: `$XDG_CACHE_HOME/pyspace` or `~/.cache/pyspace`.
-fn dirs_cache_dir() -> std::path::PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("pyspace")
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
 }
