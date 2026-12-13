@@ -34,8 +34,14 @@ async fn main() -> Result<()> {
                     .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
                     .unwrap_or_else(|| "project".to_string())
             });
-            let path = project::init(&std::env::current_dir()?, &name)?;
-            gitignore::ensure(&std::env::current_dir()?)?;
+            let cwd = std::env::current_dir()?;
+            // Pin .python-version to the interpreter that would actually be
+            // selected, so the file never claims a version we can't use.
+            let python_version = python::select(&cwd)
+                .map(|i| format!("{}.{}", i.version.major, i.version.minor))
+                .unwrap_or_else(|_| "3.12".to_string());
+            let path = project::init(&cwd, &name, &python_version)?;
+            gitignore::ensure(&cwd)?;
             println!("Created {}", path.display());
             Ok(())
         }
