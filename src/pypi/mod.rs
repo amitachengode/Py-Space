@@ -238,8 +238,10 @@ impl PyPiClient {
         }
         pb.finish_and_clear();
         println!(
-            "{}",
-            crate::ui::ok(format!("[+] {} ({downloaded} bytes)", file.filename))
+            "{} {} ({} bytes)",
+            crate::ui::ok("[+]"),
+            file.filename,
+            downloaded
         );
 
         if let (Some(expected), Some(h)) = (&file.sha256, hasher) {
