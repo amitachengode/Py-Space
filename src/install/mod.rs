@@ -34,13 +34,99 @@ pub fn site_packages(venv_root: &Path) -> Result<PathBuf, InstallError> {
     found.ok_or_else(|| InstallError::NoVenv(venv_root.to_path_buf()))
 }
 
-/// Pick the best distribution file for installation: prefer wheels, then
-/// the first sdist (caller decides whether sdists are supported).
-pub fn select_dist(files: &[DistFile]) -> Option<&DistFile> {
+/// Pick the best distribution file for installation: the first wheel
+/// compatible with the target interpreter, then an sdist, then anything.
+pub fn select_dist<'a>(
+    files: &'a [DistFile],
+    interpreter: &crate::python::Interpreter,
+) -> Option<&'a DistFile> {
     files
         .iter()
-        .find(|f| f.packagetype == "bdist_wheel")
+        .find(|f| f.packagetype == "bdist_wheel" && wheel_supported(&f.filename, interpreter))
+        .or_else(|| files.iter().find(|f| f.packagetype == "sdist"))
         .or_else(|| files.first())
+}
+
+/// Wheel filename tag check: `{dist}-{version}(-{build})?-{pytag}-{abitag}-{plattag}`.
+/// Compressed tag sets (`py2.py3`) are supported member-wise.
+pub fn wheel_supported(filename: &str, interpreter: &crate::python::Interpreter) -> bool {
+    let stem = filename.strip_suffix(".whl").unwrap_or(filename);
+    let parts: Vec<&str> = stem.rsplit('-').collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let (plat, abi, pytag) = (parts[0], parts[1], parts[2]);
+
+    if !tag_set(plat).iter().any(|m| platform_member_ok(m)) {
+        return false;
+    }
+
+    let v = &interpreter.version;
+    let impl_tag = match interpreter.implementation.as_str() {
+        "cpython" => Some(format!("cp{}{}", v.major, v.minor)),
+        "pypy" => Some(format!("pp{}{}", v.major, v.minor)),
+        _ => None,
+    };
+
+    // abi3 wheels are forward-compatible: cp3N-abi3 works on any 3.x >= N.
+    let has_abi3 = tag_set(abi).iter().any(|t| t == "abi3");
+
+    let py_ok = tag_set(pytag).iter().any(|t| {
+        t == "py3"
+            || t.starts_with("py3") && t[3..].chars().all(|c| c.is_ascii_digit())
+            || impl_tag.as_deref() == Some(t.as_str())
+            || (has_abi3 && abi3_python_tag_ok(t, v))
+    });
+    let abi_ok = tag_set(abi)
+        .iter()
+        .any(|t| t == "none" || t == "abi3" || impl_tag.as_deref() == Some(t.as_str()));
+    py_ok && abi_ok
+}
+
+/// `cp3N` python tag compatible via abi3 when N <= interpreter minor.
+fn abi3_python_tag_ok(tag: &str, v: &crate::python::Version) -> bool {
+    let Some(rest) = tag.strip_prefix("cp") else {
+        return false;
+    };
+    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // cp{major}{minor...}: first digit is the major version.
+    let (major, minor) = rest.split_at(1);
+    major.parse::<u32>() == Ok(v.major) && minor.parse::<u32>().is_ok_and(|m| m <= v.minor)
+}
+
+fn tag_set(field: &str) -> Vec<String> {
+    field.split('.').map(str::to_string).collect()
+}
+
+/// One member of a (possibly compressed) platform tag, e.g.
+/// `manylinux_2_17_x86_64`, `macosx_11_0_arm64`, `win_amd64`, `any`.
+fn platform_member_ok(member: &str) -> bool {
+    if member == "any" {
+        return true;
+    }
+    let arch = std::env::consts::ARCH;
+    if cfg!(target_os = "linux") {
+        let tag_arch = if arch == "x86" { "i686" } else { arch };
+        (member.starts_with("manylinux")
+            || member.starts_with("musllinux")
+            || member.starts_with("linux_"))
+            && member.ends_with(&format!("_{tag_arch}"))
+    } else if cfg!(target_os = "macos") {
+        let tag_arch = if arch == "aarch64" { "arm64" } else { arch };
+        member.starts_with("macosx_")
+            && (member.ends_with(&format!("_{tag_arch}")) || member.ends_with("_universal2"))
+    } else if cfg!(target_os = "windows") {
+        let tag = match arch {
+            "x86_64" => "win_amd64",
+            "x86" => "win32",
+            _ => return false,
+        };
+        member == tag
+    } else {
+        false
+    }
 }
 
 /// Download `file` into `cache_dir`, verify sha256, and return the path.
@@ -302,6 +388,18 @@ pub fn installed_packages(site_packages: &Path) -> std::io::Result<Vec<String>> 
 mod tests {
     use super::*;
 
+    fn interp() -> crate::python::Interpreter {
+        crate::python::Interpreter {
+            path: std::path::PathBuf::from("/usr/bin/python3"),
+            version: crate::python::Version {
+                major: 3,
+                minor: 12,
+                patch: 0,
+            },
+            implementation: "cpython".into(),
+        }
+    }
+
     #[test]
     fn selects_wheel_over_sdist() {
         let files = vec![
@@ -320,7 +418,68 @@ mod tests {
                 packagetype: "bdist_wheel".into(),
             },
         ];
-        assert_eq!(select_dist(&files).unwrap().packagetype, "bdist_wheel");
+        assert_eq!(
+            select_dist(&files, &interp()).unwrap().packagetype,
+            "bdist_wheel"
+        );
+    }
+
+    #[test]
+    fn wheel_tag_compatibility() {
+        let i = interp();
+        // Generic pure-python wheel: always fine.
+        assert!(wheel_supported("a-1-py3-none-any.whl", &i));
+        // Compressed tag set containing py3.
+        assert!(wheel_supported("a-1-py2.py3-none-any.whl", &i));
+        // Exact CPython tag.
+        assert!(wheel_supported(
+            "a-1-cp312-cp312-manylinux_2_17_x86_64.whl",
+            &i
+        ));
+        // abi3 stable ABI.
+        assert!(wheel_supported(
+            "a-1-cp37-abi3-manylinux2014_x86_64.whl",
+            &i
+        ));
+        // Wrong platform: macOS wheel on Linux must be rejected.
+        assert!(!wheel_supported(
+            "a-1-cp312-cp312-macosx_10_13_x86_64.whl",
+            &i
+        ));
+        assert!(!wheel_supported("a-1-py3-none-win_amd64.whl", &i));
+        // Wrong python implementation tag.
+        assert!(!wheel_supported(
+            "a-1-pp310-pypy310_pp73-manylinux_2_17_x86_64.whl",
+            &i
+        ));
+        // cp313 abi is not cp312.
+        assert!(!wheel_supported(
+            "a-1-cp312-cp313-manylinux_2_17_x86_64.whl",
+            &i
+        ));
+    }
+
+    #[test]
+    fn select_dist_skips_incompatible_wheel() {
+        let files = vec![
+            DistFile {
+                filename: "a-1-cp312-cp312-macosx_11_0_arm64.whl".into(),
+                url: String::new(),
+                sha256: None,
+                requires_python: None,
+                packagetype: "bdist_wheel".into(),
+            },
+            DistFile {
+                filename: "a-1.tar.gz".into(),
+                url: String::new(),
+                sha256: None,
+                requires_python: None,
+                packagetype: "sdist".into(),
+            },
+        ];
+        // On Linux the macOS wheel is skipped; sdist wins.
+        let picked = select_dist(&files, &interp()).unwrap();
+        assert_eq!(picked.packagetype, "sdist");
     }
 
     #[test]

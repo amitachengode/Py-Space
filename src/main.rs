@@ -347,27 +347,24 @@ async fn sync_project(dry_run: bool) -> Result<()> {
             version: i.version,
             implementation: i.implementation,
         })
-        .or_else(|| python::select_with(&root, None).ok());
+        .or_else(|| python::select_with(&root, None).ok())
+        .ok_or_else(|| anyhow::anyhow!("no interpreter for install"))?;
     let mut installed = 0;
     for pkg in &lockfile.package {
         let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
-        let dist = install::select_dist(&dists)
+        let dist = install::select_dist(&dists, &interpreter)
             .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
         let wheel = if dist.packagetype == "bdist_wheel" {
             install::fetch(&client, dist, &cache_dir).await?
         } else {
             // sdist → PEP 517 build into a wheel first.
-            let interp = interpreter
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no interpreter for sdist build"))?;
             println!("  building {} from sdist", pkg.name);
             build::build_wheel(
                 &client,
                 dist,
                 &cache_dir,
                 &cache::root().join("build"),
-                &interp.path,
-                &interp.version,
+                &interpreter,
             )
             .await
             .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?

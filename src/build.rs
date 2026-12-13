@@ -253,7 +253,7 @@ fn env_hash(bs: &BuildSystem) -> String {
 async fn ensure_build_env(
     client: &PyPiClient,
     bs: &BuildSystem,
-    python: &crate::python::Version,
+    interpreter: &crate::python::Interpreter,
     env_root: &Path,
     wheel_cache: &Path,
 ) -> Result<PathBuf, BuildError> {
@@ -264,10 +264,10 @@ async fn ensure_build_env(
         return Ok(site);
     }
 
-    let resolution = resolve::resolve(client, &build_requires(bs), python).await?;
+    let resolution = resolve::resolve(client, &build_requires(bs), &interpreter.version).await?;
     let bin = env.join("bin");
     for (name, pkg) in &resolution.packages {
-        let dist = install::select_dist(&pkg.files)
+        let dist = install::select_dist(&pkg.files, interpreter)
             .ok_or_else(|| BuildError::Backend((*name).clone(), "no dist files".into()))?;
         if dist.packagetype != "bdist_wheel" {
             return Err(BuildError::Backend(
@@ -290,8 +290,7 @@ pub async fn build_wheel(
     sdist: &DistFile,
     wheel_cache: &Path,
     env_root: &Path,
-    python_exe: &Path,
-    python_version: &crate::python::Version,
+    interpreter: &crate::python::Interpreter,
 ) -> Result<PathBuf, BuildError> {
     // Reuse a previously built wheel when present.
     let marker = wheel_cache.join(format!("{}.built", sdist.filename));
@@ -315,7 +314,7 @@ pub async fn build_wheel(
 
     // 2. Build-system requires.
     let bs = read_build_system(&srcdir)?;
-    let build_site = ensure_build_env(client, &bs, python_version, env_root, wheel_cache).await?;
+    let build_site = ensure_build_env(client, &bs, interpreter, env_root, wheel_cache).await?;
 
     // 3. Drive the backend.
     let outdir = env_root.join("wheel-out");
@@ -327,7 +326,7 @@ pub async fn build_wheel(
     std::fs::create_dir_all(env_root)?;
     std::fs::write(&driver, PEP517_DRIVER)?;
 
-    let mut cmd = std::process::Command::new(python_exe);
+    let mut cmd = std::process::Command::new(&interpreter.path);
     cmd.arg(&driver)
         .arg(&srcdir)
         .arg(&outdir)
