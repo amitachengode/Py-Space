@@ -135,6 +135,7 @@ pub async fn fetch(
     client: &PyPiClient,
     file: &DistFile,
     cache_dir: &Path,
+    label: &str,
 ) -> Result<PathBuf, InstallError> {
     std::fs::create_dir_all(cache_dir)?;
     let dest = cache_dir.join(&file.filename);
@@ -147,7 +148,7 @@ pub async fn fetch(
         std::fs::remove_file(&dest)?;
     }
 
-    client.download(file, &dest).await?;
+    client.download(file, &dest, label).await?;
     Ok(dest)
 }
 
