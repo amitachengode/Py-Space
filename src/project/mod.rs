@@ -112,8 +112,9 @@ pub fn parse(root: &Path) -> Result<PyProject, ProjectError> {
 }
 
 /// Scaffold a minimal pyproject.toml and `.python-version` in `dir`.
+/// `python_version` is the `major.minor` pin written to `.python-version`.
 /// Errors if pyproject.toml already exists.
-pub fn init(dir: &Path, name: &str) -> Result<PathBuf, ProjectError> {
+pub fn init(dir: &Path, name: &str, python_version: &str) -> Result<PathBuf, ProjectError> {
     let manifest_path = dir.join("pyproject.toml");
     if manifest_path.exists() {
         return Err(ProjectError::Io {
@@ -133,9 +134,9 @@ pub fn init(dir: &Path, name: &str) -> Result<PathBuf, ProjectError> {
         source: e,
     })?;
 
-    let python_version = dir.join(".python-version");
-    if !python_version.exists() {
-        let _ = std::fs::write(&python_version, "3.12\n");
+    let version_file = dir.join(".python-version");
+    if !version_file.exists() {
+        let _ = std::fs::write(&version_file, format!("{python_version}\n"));
     }
 
     Ok(manifest_path)
@@ -333,7 +334,7 @@ dev-dependencies = ["ruff"]
     #[test]
     fn init_creates_manifest_and_python_version() {
         let dir = tempfile::tempdir().unwrap();
-        let path = init(dir.path(), "newproj").unwrap();
+        let path = init(dir.path(), "newproj", "3.12").unwrap();
         assert!(path.exists());
         assert!(dir.path().join(".python-version").exists());
 
@@ -368,7 +369,7 @@ dev-dependencies = ["ruff"]
     #[test]
     fn init_uses_custom_name() {
         let dir = tempfile::tempdir().unwrap();
-        init(dir.path(), "my-proj").unwrap();
+        init(dir.path(), "my-proj", "3.12").unwrap();
         let project = parse(dir.path()).unwrap();
         assert_eq!(project.project.name, "my-proj");
     }
@@ -377,7 +378,7 @@ dev-dependencies = ["ruff"]
     fn init_preserves_existing_python_version() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".python-version"), "3.11\n").unwrap();
-        init(dir.path(), "proj").unwrap();
+        init(dir.path(), "proj", "3.12").unwrap();
         let contents = std::fs::read_to_string(dir.path().join(".python-version")).unwrap();
         assert_eq!(contents, "3.11\n");
     }
@@ -396,7 +397,7 @@ dev-dependencies = ["ruff"]
     #[test]
     fn add_and_remove_dependency_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
-        init(dir.path(), "proj").unwrap();
+        init(dir.path(), "proj", "3.12").unwrap();
 
         add_dependency(dir.path(), "requests>=2.0", false).unwrap();
         add_dependency(dir.path(), "pytest", true).unwrap();
@@ -420,8 +421,8 @@ dev-dependencies = ["ruff"]
     #[test]
     fn init_refuses_to_overwrite() {
         let dir = tempfile::tempdir().unwrap();
-        init(dir.path(), "a").unwrap();
-        let err = init(dir.path(), "b").unwrap_err();
+        init(dir.path(), "a", "3.12").unwrap();
+        let err = init(dir.path(), "b", "3.12").unwrap_err();
         assert!(matches!(err, ProjectError::Io { .. }));
     }
 }
