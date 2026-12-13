@@ -28,7 +28,7 @@ extract project name, version, dependencies, and optional-dependencies groups.
 
 ## Acceptance criteria
 
-- [ ] Unit tests for parsing a representative `pyproject.toml` (inline fixture)
-- [ ] `find_project_root` tested with nested tempdir fixture
-- [ ] Missing/invalid `pyproject.toml` produces a clear typed error
-- [ ] `cargo clippy -- -D warnings` and `cargo test` clean
+- [x] Unit tests for parsing a representative `pyproject.toml` (inline fixture)
+- [x] `find_project_root` tested with nested tempdir fixture
+- [x] Missing/invalid `pyproject.toml` produces a clear typed error
+- [x] `cargo clippy -- -D warnings` and `cargo test` clean

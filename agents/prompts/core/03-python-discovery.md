@@ -27,7 +27,7 @@ for venv creation.
 
 ## Acceptance criteria
 
-- [ ] Unit tests for version-string parsing and `.python-version` reading
-- [ ] Discovery function returns at least the system python in test env
-- [ ] Graceful handling when no interpreters found (typed error)
-- [ ] `cargo clippy -- -D warnings` and `cargo test` clean
+- [x] Unit tests for version-string parsing and `.python-version` reading
+- [x] Discovery function returns at least the system python in test env
+- [x] Graceful handling when no interpreters found (typed error)
+- [x] `cargo clippy -- -D warnings` and `cargo test` clean

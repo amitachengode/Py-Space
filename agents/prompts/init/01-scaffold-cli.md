@@ -25,7 +25,7 @@ prints help and has subcommand stubs.
 
 ## Acceptance criteria
 
-- [ ] `cargo build` succeeds
-- [ ] `cargo clippy -- -D warnings` clean
-- [ ] `cargo run -- --help` lists all subcommands
-- [ ] `cargo fmt --check` clean
+- [x] `cargo build` succeeds
+- [x] `cargo clippy -- -D warnings` clean
+- [x] `cargo run -- --help` lists all subcommands
+- [x] `cargo fmt --check` clean

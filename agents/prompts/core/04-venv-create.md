@@ -28,8 +28,8 @@ discovered interpreter, and records which interpreter was used.
 
 ## Acceptance criteria
 
-- [ ] `pyspace venv` creates a working `.venv` (verify `python -c 'import sys'`
+- [x] `pyspace venv` creates a working `.venv` (verify `python -c 'import sys'`
       inside it reports the venv)
-- [ ] Second run without `--clear` errors cleanly; with `--clear` recreates
-- [ ] Typed errors for missing interpreter / failed `venv` module
-- [ ] `cargo clippy -- -D warnings` clean
+- [x] Second run without `--clear` errors cleanly; with `--clear` recreates
+- [x] Typed errors for missing interpreter / failed `venv` module
+- [x] `cargo clippy -- -D warnings` clean
