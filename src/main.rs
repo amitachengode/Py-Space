@@ -1,6 +1,7 @@
 mod build;
 mod cache;
 mod cli;
+mod config;
 mod gitignore;
 mod install;
 mod lock;
@@ -41,7 +42,7 @@ async fn main() -> Result<()> {
                 .map(|i| format!("{}.{}", i.version.major, i.version.minor))
                 .unwrap_or_else(|_| "3.12".to_string());
             let path = project::init(&cwd, &name, &python_version)?;
-            gitignore::ensure(&cwd, &gitignore_extras(&cwd))?;
+            gitignore::ensure(&cwd, &gitignore_extras(&cwd, &[]))?;
             println!("Created {}", path.display());
             Ok(())
         }
@@ -198,7 +199,10 @@ async fn main() -> Result<()> {
             }
             let interpreter = python::select_with(&root, args.python.as_deref())?;
             let v = venv::create(&root, &interpreter)?;
-            gitignore::ensure(&root, &gitignore_extras(&root))?;
+            gitignore::ensure(
+                &root,
+                &gitignore_extras(&root, &locked_package_names(&root)),
+            )?;
             println!(
                 "Created venv at {} using {} ({})",
                 v.path.display(),
@@ -284,7 +288,7 @@ fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> Result<()> 
     }
     let interpreter = python::select_with(root, python_spec)?;
     let v = venv::create(root, &interpreter)?;
-    gitignore::ensure(root, &gitignore_extras(root))?;
+    gitignore::ensure(root, &gitignore_extras(root, &locked_package_names(root)))?;
     println!(
         "Created venv at {} using {} ({})",
         v.path.display(),
@@ -294,11 +298,40 @@ fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> Result<()> 
     Ok(())
 }
 
-/// Extra `.gitignore` patterns for the managed block: user patterns
-/// from `[tool.pyspace] gitignore` in pyproject.toml.
-fn gitignore_extras(root: &std::path::Path) -> Vec<String> {
-    project::load(root)
-        .map(|p| p.pyspace.gitignore.clone())
+/// Extra `.gitignore` patterns for the managed block: per-package rules
+/// from the global config (`~/.config/pyspace/config.toml`) for locked
+/// dependencies, plus project patterns from `[tool.pyspace] gitignore`.
+fn gitignore_extras(root: &std::path::Path, locked: &[String]) -> Vec<String> {
+    let mut extras = Vec::new();
+    let global = config::load();
+    for pkg in locked {
+        if let Some(patterns) = global.gitignore.get(&pypi::normalize_name(pkg)) {
+            for pat in patterns {
+                if !extras.contains(pat) {
+                    extras.push(pat.clone());
+                }
+            }
+        }
+    }
+    if let Ok(p) = project::load(root) {
+        for pat in &p.pyspace.gitignore {
+            if !extras.contains(pat) {
+                extras.push(pat.clone());
+            }
+        }
+    }
+    extras
+}
+
+/// Normalized package names from `pyspace.lock` (empty when absent).
+fn locked_package_names(root: &std::path::Path) -> Vec<String> {
+    lock::read(root)
+        .map(|l| {
+            l.package
+                .iter()
+                .map(|p| pypi::normalize_name(&p.name))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -339,7 +372,12 @@ async fn sync_project(dry_run: bool) -> Result<()> {
     let root = project::find_project_root(&cwd)?;
     let python_spec = project::load(&cwd)?.pyspace.python.clone();
     let lockfile = lock::read(&root)?;
-    gitignore::ensure(&root, &gitignore_extras(&root))?;
+    let locked_names: Vec<String> = lockfile
+        .package
+        .iter()
+        .map(|p| pypi::normalize_name(&p.name))
+        .collect();
+    gitignore::ensure(&root, &gitignore_extras(&root, &locked_names))?;
     if dry_run {
         println!("would install {} packages:", lockfile.package.len());
         for pkg in &lockfile.package {
