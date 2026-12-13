@@ -146,10 +146,9 @@ async fn main() -> Result<()> {
             }
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
+            let python_spec = project::load(&cwd)?.pyspace.python.clone();
+            ensure_venv(&root, python_spec.as_deref())?;
             let venv_root = venv::venv_path(&root);
-            if !venv::exists(&root) {
-                anyhow::bail!("no .venv found — run `pyspace venv` and `pyspace sync` first");
-            }
             let venv_bin = venv_root.join("bin");
             let path_env = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![venv_bin.clone()];
@@ -326,9 +325,7 @@ async fn lock_project() -> Result<()> {
 async fn sync_project(dry_run: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let root = project::find_project_root(&cwd)?;
-    if !venv::exists(&root) {
-        anyhow::bail!("no .venv found — run `pyspace venv` first");
-    }
+    let python_spec = project::load(&cwd)?.pyspace.python.clone();
     let lockfile = lock::read(&root)?;
     gitignore::ensure(&root)?;
     if dry_run {
@@ -338,6 +335,7 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         }
         return Ok(());
     }
+    ensure_venv(&root, python_spec.as_deref())?;
     let venv_root = venv::venv_path(&root);
     let site_packages = install::site_packages(&venv_root)?;
     let venv_bin = venv_root.join("bin");

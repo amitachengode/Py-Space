@@ -59,16 +59,17 @@ effect — `lock` always resolves to the newest compatible versions.
 ## `pyspace sync [--dry-run]`
 
 Install everything pinned in `pyspace.lock` into `.venv`, then uninstall
-anything installed that is no longer locked. Packages with no wheel are
-built from their sdist via PEP 517 (see
+anything installed that is no longer locked. `.venv` is created
+automatically if missing (`--dry-run` never creates one). Packages with no
+wheel are built from their sdist via PEP 517 (see
 [how-it-works](how-it-works.md#sdist-builds)). `--dry-run` lists what would
 be installed.
 
 ## `pyspace run <command> [args...]`
 
 Run any command with `.venv/bin` first on `PATH` and `VIRTUAL_ENV` set —
-console scripts installed by packages work directly, and the child exit
-code is propagated.
+`.venv` is created automatically if missing. Console scripts installed by
+packages work directly, and the child exit code is propagated.
 
 ```sh
 pyspace run python script.py
