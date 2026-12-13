@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 12 — .gitignore management for Python artifacts
 
@@ -45,10 +45,10 @@ generally) produce, so users never accidentally commit `.venv`,
 
 ## Acceptance criteria
 
-- [ ] Fresh `pyspace init && pyspace venv` → `.gitignore` contains managed
+- [x] Fresh `pyspace init && pyspace venv` → `.gitignore` contains managed
       block covering `.venv/`, `__pycache__/`, `*.py[cod]`
-- [ ] Re-running any wired command does not duplicate entries
-- [ ] User's own `.gitignore` lines/comments are preserved byte-for-byte
+- [x] Re-running any wired command does not duplicate entries
+- [x] User's own `.gitignore` lines/comments are preserved byte-for-byte
       outside the block
-- [ ] Removing entries inside the managed block → they are re-added on next run
-- [ ] `cargo clippy -- -D warnings` and `cargo test` clean
+- [x] Removing entries inside the managed block → they are re-added on next run
+- [x] `cargo clippy -- -D warnings` and `cargo test` clean

@@ -49,3 +49,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unpack `.tar.gz`/`.zip`, resolve `[build-system]` requires into an
   isolated build env under the cache, drive `build_wheel` with an
   embedded Python script; built wheels cached for reuse
+- managed `.gitignore` block (`# >>> pyspace >>>`) covering `.venv/`,
+  `__pycache__/`, `*.py[cod]`, `.pyspace/`, egg-info and tool caches —
+  ensured by `init`, `venv`, and `sync`; user content preserved
