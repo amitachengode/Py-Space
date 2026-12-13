@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 08 — Global package cache
 
@@ -26,8 +26,8 @@ fast and offline-friendly.
 
 ## Acceptance criteria
 
-- [ ] Second `pyspace sync` of same package performs zero network downloads
+- [x] Second `pyspace sync` of same package performs zero network downloads
       (verify via logs/`--verbose`)
-- [ ] `pyspace cache clean` empties cache
-- [ ] Corrupt cache entries detected (hash check) and re-fetched
-- [ ] `cargo clippy -- -D warnings` and `cargo test` clean
+- [x] `pyspace cache clean` empties cache
+- [x] Corrupt cache entries detected (hash check) and re-fetched
+- [x] `cargo clippy -- -D warnings` and `cargo test` clean

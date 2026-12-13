@@ -88,6 +88,8 @@ pub struct PyPiClient {
     index_url: String,
     /// JSON API base URL — `Some` only when the index is pypi.org
     json_api: Option<String>,
+    /// Optional on-disk metadata cache dir (see `crate::cache`).
+    metadata_cache: Option<std::path::PathBuf>,
 }
 
 impl PyPiClient {
@@ -114,7 +116,14 @@ impl PyPiClient {
             http,
             index_url,
             json_api,
+            metadata_cache: None,
         })
+    }
+
+    /// Enable disk caching of JSON API responses in `dir`.
+    pub fn with_metadata_cache(mut self, dir: std::path::PathBuf) -> Self {
+        self.metadata_cache = Some(dir);
+        self
     }
 
     /// GET with up to 3 attempts on 5xx/timeouts, linear backoff.
@@ -170,40 +179,24 @@ impl PyPiClient {
     }
 
     async fn fetch_json(&self, name: &str, api: &str) -> Result<PackageMetadata, PyPiError> {
+        // Serve fresh cached metadata without hitting the network.
+        if self.metadata_cache.is_some()
+            && crate::cache::metadata_fresh(name)
+            && let Ok(Some(text)) = crate::cache::read_metadata(name)
+            && let Ok(resp) = serde_json::from_str::<JsonResponse>(&text)
+        {
+            return Ok(json_response_to_metadata(resp));
+        }
+
         let url = format!("{api}/{name}/json");
         let resp = self.get(&url).await?;
-        let body: JsonResponse = resp.json().await?;
-
-        let mut releases: BTreeMap<String, Vec<DistFile>> = BTreeMap::new();
-        for (version, files) in body.releases {
-            let dists = files
-                .into_iter()
-                .filter_map(|f| {
-                    Some(DistFile {
-                        filename: f.filename?,
-                        url: f.url?,
-                        sha256: f.digests.and_then(|d| d.sha256).or(f.sha256_digest),
-                        requires_python: f.requires_python,
-                        packagetype: f.packagetype.unwrap_or_else(|| "sdist".into()),
-                    })
-                })
-                .collect();
-            releases.insert(version, dists);
+        let text = resp.text().await?;
+        if self.metadata_cache.is_some() {
+            let _ = crate::cache::write_metadata(name, &text);
         }
-
-        let latest = body.info.version.clone();
-        let requires_dist = body.info.requires_dist.unwrap_or_default();
-        let mut requires_dist_by_version = BTreeMap::new();
-        if let Some(v) = latest {
-            requires_dist_by_version.insert(v, requires_dist.clone());
-        }
-
-        Ok(PackageMetadata {
-            name: body.info.name,
-            releases,
-            requires_dist,
-            requires_dist_by_version,
-        })
+        let body: JsonResponse = serde_json::from_str(&text)
+            .map_err(|e| PyPiError::Parse(name.to_string(), e.to_string()))?;
+        Ok(json_response_to_metadata(body))
     }
 
     async fn fetch_simple(&self, name: &str) -> Result<PackageMetadata, PyPiError> {
@@ -240,6 +233,39 @@ impl PyPiClient {
         }
         tokio::fs::write(dest, &bytes).await?;
         Ok(bytes.len() as u64)
+    }
+}
+
+fn json_response_to_metadata(body: JsonResponse) -> PackageMetadata {
+    let mut releases: BTreeMap<String, Vec<DistFile>> = BTreeMap::new();
+    for (version, files) in body.releases {
+        let dists = files
+            .into_iter()
+            .filter_map(|f| {
+                Some(DistFile {
+                    filename: f.filename?,
+                    url: f.url?,
+                    sha256: f.digests.and_then(|d| d.sha256).or(f.sha256_digest),
+                    requires_python: f.requires_python,
+                    packagetype: f.packagetype.unwrap_or_else(|| "sdist".into()),
+                })
+            })
+            .collect();
+        releases.insert(version, dists);
+    }
+
+    let latest = body.info.version.clone();
+    let requires_dist = body.info.requires_dist.unwrap_or_default();
+    let mut requires_dist_by_version = BTreeMap::new();
+    if let Some(v) = latest {
+        requires_dist_by_version.insert(v, requires_dist.clone());
+    }
+
+    PackageMetadata {
+        name: body.info.name,
+        releases,
+        requires_dist,
+        requires_dist_by_version,
     }
 }
 

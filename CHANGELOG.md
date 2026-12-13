@@ -36,3 +36,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace sync` — installs locked wheels into `.venv` site-packages:
   download with sha256 verification, cache dir reuse, `.data/` scheme
   routing (purelib/platlib/scripts), INSTALLER provenance marker
+- `src/cache` module + `pyspace cache clean|status`: global cache at
+  `$XDG_CACHE_HOME/pyspace` — wheel store with hash-verified reuse and
+  JSON metadata cache with 5-minute TTL

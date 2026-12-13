@@ -29,6 +29,8 @@ pub enum Commands {
     Python(PythonArgs),
     /// Show package metadata from the package index
     Info(InfoArgs),
+    /// Manage the global package cache
+    Cache(CacheArgs),
 }
 
 #[derive(Args, Debug)]
@@ -96,6 +98,20 @@ pub struct InfoArgs {
     /// Package index URL (default: PyPI, or PYPI_INDEX_URL)
     #[arg(long)]
     pub index_url: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CacheArgs {
+    #[command(subcommand)]
+    pub action: CacheAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CacheAction {
+    /// Remove all cached wheels and metadata
+    Clean,
+    /// Show cache contents summary
+    Status,
 }
 
 /// Temporary stub for commands not yet implemented.
