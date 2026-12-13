@@ -42,11 +42,11 @@
 
 ## Gotchas
 
-- The root `.gitignore` is Python-flavored and contains `venv/`, `env/` —
-  these match **any** directory with that name, including `src/venv/`.
-  Negations for `src/` module dirs live at the bottom of `.gitignore`.
-  When adding a new `src/` submodule, run `git check-ignore -v src/<mod>/`
-  before committing.
+- `.gitignore` is Rust-flavored now, but still ignores Python venv
+  artifacts (`.venv/`, `__pycache__/`). Do NOT add a bare `venv/` or
+  `env/` rule — it would shadow `src/venv/` and `src/env/`. When adding a
+  new `src/` submodule, run `git check-ignore -v src/<mod>/` before
+  committing.
 
 ## Dependencies
 
