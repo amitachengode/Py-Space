@@ -1,0 +1,452 @@
+//! PEP 517 sdist → wheel builds.
+//!
+//! When the lockfile pins a package that only publishes an sdist, we:
+//! 1. download and unpack the sdist,
+//! 2. read `[build-system]` from its `pyproject.toml` (PEP 518),
+//! 3. resolve + install the declared build requirements into an isolated
+//!    build environment under the global cache,
+//! 4. drive the build backend's `build_wheel` hook with a small embedded
+//!    Python script running on the project interpreter.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use sha2::Digest;
+use thiserror::Error;
+
+use crate::install::{self, InstallError};
+use crate::pypi::{DistFile, PyPiClient};
+use crate::resolve::{self, ResolveError};
+
+#[derive(Debug, Error)]
+pub enum BuildError {
+    #[error("failed to unpack sdist `{0}`: {1}")]
+    Unpack(String, String),
+    #[error("sdist `{0}` has no pyproject.toml or setup.py")]
+    NoBuildConfig(String),
+    #[error("failed to parse build-system table: {0}")]
+    BadBuildSystem(String),
+    #[error("build dependency resolution failed: {0}")]
+    Resolve(#[from] ResolveError),
+    #[error("failed to install build dependencies: {0}")]
+    InstallDeps(#[from] InstallError),
+    #[error("build backend failed for `{0}`: {1}")]
+    Backend(String, String),
+    #[error("build backend produced no wheel in output dir")]
+    NoWheelProduced,
+    #[error("filesystem error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// PEP 518 `[build-system]` table.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct BuildSystem {
+    requires: Option<Vec<String>>,
+    #[serde(default = "default_backend")]
+    build_backend: String,
+    #[serde(default)]
+    backend_path: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PyprojectBuildSystem {
+    #[serde(rename = "build-system")]
+    build_system: Option<BuildSystem>,
+}
+
+fn default_backend() -> String {
+    "setuptools.build_meta:__legacy__".to_string()
+}
+
+impl Default for BuildSystem {
+    fn default() -> Self {
+        Self {
+            requires: None,
+            build_backend: default_backend(),
+            backend_path: Vec::new(),
+        }
+    }
+}
+
+/// Effective build requirements (PEP 517 fallback when unspecified).
+fn build_requires(bs: &BuildSystem) -> Vec<String> {
+    bs.requires
+        .clone()
+        .unwrap_or_else(|| vec!["setuptools>=40.8.0".to_string()])
+}
+
+/// Read `[build-system]` from `<srcdir>/pyproject.toml`. Missing file or
+/// table falls back to the PEP 517 legacy defaults.
+fn read_build_system(srcdir: &Path) -> Result<BuildSystem, BuildError> {
+    let manifest = srcdir.join("pyproject.toml");
+    let text = match std::fs::read_to_string(&manifest) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BuildSystem::default()),
+        Err(e) => return Err(e.into()),
+    };
+    let doc: PyprojectBuildSystem =
+        toml::from_str(&text).map_err(|e| BuildError::BadBuildSystem(e.to_string()))?;
+    let Some(bs) = doc.build_system else {
+        return Ok(BuildSystem::default());
+    };
+    Ok(bs)
+}
+
+/// Unpack a `.tar.gz`/`.zip` sdist archive into `dest`, returning the
+/// directory containing the actual source tree.
+fn unpack_sdist(archive: &Path, dest: &Path) -> Result<PathBuf, BuildError> {
+    let name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
+        let f = std::fs::File::open(archive)?;
+        let gz = flate2::read::GzDecoder::new(f);
+        let mut ar = tar::Archive::new(gz);
+        unpack_tar(&mut ar, dest).map_err(|e| BuildError::Unpack(name.clone(), e.to_string()))?;
+    } else if name.ends_with(".zip") {
+        let f = std::fs::File::open(archive)?;
+        let mut z =
+            zip::ZipArchive::new(f).map_err(|e| BuildError::Unpack(name.clone(), e.to_string()))?;
+        unpack_zip(&mut z, dest).map_err(|e| BuildError::Unpack(name.clone(), e.to_string()))?;
+    } else {
+        return Err(BuildError::Unpack(
+            name,
+            "unsupported sdist format (want .tar.gz or .zip)".into(),
+        ));
+    }
+    find_source_dir(dest).ok_or_else(|| BuildError::NoBuildConfig(name))
+}
+
+/// Extract tar entries, stripping a single common top-level component is
+/// NOT done here — sdists already nest under `name-version/`.
+fn unpack_tar<R: Read>(ar: &mut tar::Archive<R>, dest: &Path) -> std::io::Result<()> {
+    for entry in ar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        let rel = sanitize(&path);
+        let Some(rel) = rel else { continue };
+        let out = dest.join(&rel);
+        if entry.header().entry_type().is_dir() {
+            std::fs::create_dir_all(&out)?;
+        } else {
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            let mut f = std::fs::File::create(&out)?;
+            std::io::copy(&mut entry, &mut f)?;
+        }
+    }
+    Ok(())
+}
+
+fn unpack_zip(z: &mut zip::ZipArchive<std::fs::File>, dest: &Path) -> zip::result::ZipResult<()> {
+    for i in 0..z.len() {
+        let mut entry = z.by_index(i)?;
+        let name = entry.name()?.into_owned();
+        if name.ends_with('/') {
+            continue;
+        }
+        let Some(rel) = sanitize(std::path::Path::new(&name)) else {
+            continue;
+        };
+        let out = dest.join(&rel);
+        if let Some(p) = out.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut f = std::fs::File::create(&out)?;
+        std::io::copy(&mut entry, &mut f)?;
+    }
+    Ok(())
+}
+
+/// Reject absolute paths and `..` components (zip-slip / tar-slip).
+fn sanitize(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Locate the actual source directory: a single top-level dir wins;
+/// otherwise the dir holding `pyproject.toml`/`setup.py`.
+fn find_source_dir(dest: &Path) -> Option<PathBuf> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dest)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    if entries.len() == 1 {
+        return Some(entries.remove(0));
+    }
+    if dest.join("pyproject.toml").exists() || dest.join("setup.py").exists() {
+        return Some(dest.to_path_buf());
+    }
+    // Multiple top-level dirs: look for the one containing build files.
+    for d in &entries {
+        if d.join("pyproject.toml").exists() || d.join("setup.py").exists() {
+            return Some(d.clone());
+        }
+    }
+    entries.into_iter().next()
+}
+
+/// Embedded PEP 517 driver. Args: srcdir, outdir, build_site, backend,
+/// then backend-path entries (relative to srcdir). Prints the built wheel
+/// basename on the last stdout line.
+const PEP517_DRIVER: &str = r#"
+import importlib
+import os
+import sys
+
+srcdir, outdir, build_site, backend_spec = sys.argv[1:5]
+backend_paths = sys.argv[5:]
+
+sys.path.insert(0, build_site)
+for p in backend_paths:
+    sys.path.insert(0, os.path.join(srcdir, p))
+
+os.chdir(srcdir)
+module_name, _, obj_path = backend_spec.partition(":")
+backend = importlib.import_module(module_name)
+for part in obj_path.split("."):
+    if part:
+        backend = getattr(backend, part)
+
+os.makedirs(outdir, exist_ok=True)
+filename = backend.build_wheel(outdir)
+print("PYSPACE_WHEEL=" + os.path.basename(os.path.abspath(filename)))
+"#;
+
+/// Deterministic hash for build-env reuse.
+fn env_hash(bs: &BuildSystem) -> String {
+    let mut h = sha2::Sha256::new();
+    h.update(bs.build_backend.as_bytes());
+    for r in &build_requires(bs) {
+        h.update(b"\0");
+        h.update(r.as_bytes());
+    }
+    for p in &bs.backend_path {
+        h.update(b"\x01");
+        h.update(p.as_bytes());
+    }
+    h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Ensure the isolated build env for `bs` exists: resolve build requires,
+/// download wheels, install into `<env>/site-packages`.
+async fn ensure_build_env(
+    client: &PyPiClient,
+    bs: &BuildSystem,
+    python: &crate::python::Version,
+    env_root: &Path,
+    wheel_cache: &Path,
+) -> Result<PathBuf, BuildError> {
+    let env = env_root.join(env_hash(bs));
+    let site = env.join("site-packages");
+    let done = env.join(".complete");
+    if done.exists() && site.is_dir() {
+        return Ok(site);
+    }
+
+    let resolution = resolve::resolve(client, &build_requires(bs), python).await?;
+    let bin = env.join("bin");
+    for (name, pkg) in &resolution.packages {
+        let dist = install::select_dist(&pkg.files)
+            .ok_or_else(|| BuildError::Backend((*name).clone(), "no dist files".into()))?;
+        if dist.packagetype != "bdist_wheel" {
+            return Err(BuildError::Backend(
+                (*name).clone(),
+                "build dependency has no wheel".into(),
+            ));
+        }
+        let wheel = install::fetch(client, dist, wheel_cache).await?;
+        install::install_wheel(&wheel, &site, &bin)?;
+    }
+    std::fs::create_dir_all(&env)?;
+    std::fs::write(&done, "")?;
+    Ok(site)
+}
+
+/// Build a wheel from an sdist `DistFile`. Returns the path to the built
+/// `.whl` inside `wheel_cache` (cached across runs via a marker file).
+pub async fn build_wheel(
+    client: &PyPiClient,
+    sdist: &DistFile,
+    wheel_cache: &Path,
+    env_root: &Path,
+    python_exe: &Path,
+    python_version: &crate::python::Version,
+) -> Result<PathBuf, BuildError> {
+    // Reuse a previously built wheel when present.
+    let marker = wheel_cache.join(format!("{}.built", sdist.filename));
+    if let Ok(text) = std::fs::read_to_string(&marker)
+        && let Some(name) = text.lines().next()
+    {
+        let candidate = wheel_cache.join(name);
+        if candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+
+    // 1. Download + unpack.
+    let archive = install::fetch(client, sdist, wheel_cache).await?;
+    let unpack_root = env_root.join("sdist-src");
+    if unpack_root.exists() {
+        std::fs::remove_dir_all(&unpack_root)?;
+    }
+    std::fs::create_dir_all(&unpack_root)?;
+    let srcdir = unpack_sdist(&archive, &unpack_root)?;
+
+    // 2. Build-system requires.
+    let bs = read_build_system(&srcdir)?;
+    let build_site = ensure_build_env(client, &bs, python_version, env_root, wheel_cache).await?;
+
+    // 3. Drive the backend.
+    let outdir = env_root.join("wheel-out");
+    if outdir.exists() {
+        std::fs::remove_dir_all(&outdir)?;
+    }
+    std::fs::create_dir_all(&outdir)?;
+    let driver = env_root.join("pep517_driver.py");
+    std::fs::create_dir_all(env_root)?;
+    std::fs::write(&driver, PEP517_DRIVER)?;
+
+    let mut cmd = std::process::Command::new(python_exe);
+    cmd.arg(&driver)
+        .arg(&srcdir)
+        .arg(&outdir)
+        .arg(&build_site)
+        .arg(&bs.build_backend);
+    for p in &bs.backend_path {
+        cmd.arg(p);
+    }
+    let output = cmd.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let tail: String = stderr
+            .lines()
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Err(BuildError::Backend(sdist.filename.clone(), tail));
+    }
+    let wheel_name = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("PYSPACE_WHEEL="))
+        .ok_or(BuildError::NoWheelProduced)?
+        .to_string();
+    let built = outdir.join(&wheel_name);
+    if !built.exists() {
+        return Err(BuildError::NoWheelProduced);
+    }
+
+    // 4. Move into the wheel cache + marker for reuse.
+    std::fs::create_dir_all(wheel_cache)?;
+    let dest = wheel_cache.join(&wheel_name);
+    std::fs::rename(&built, &dest).or_else(|_| {
+        std::fs::copy(&built, &dest)?;
+        std::fs::remove_file(&built)
+    })?;
+    std::fs::write(&marker, &wheel_name)?;
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_rejects_traversal() {
+        assert_eq!(
+            sanitize(Path::new("a/b/c.py")),
+            Some(PathBuf::from("a/b/c.py"))
+        );
+        assert_eq!(sanitize(Path::new("./a.py")), Some(PathBuf::from("a.py")));
+        assert_eq!(sanitize(Path::new("../evil.py")), None);
+        assert_eq!(sanitize(Path::new("/abs/x.py")), None);
+        assert_eq!(sanitize(Path::new("a/../../x")), None);
+    }
+
+    #[test]
+    fn find_source_dir_prefers_single_top_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("pkg-1.0");
+        std::fs::create_dir_all(inner.join("src")).unwrap();
+        assert_eq!(find_source_dir(dir.path()), Some(inner));
+    }
+
+    #[test]
+    fn find_source_dir_finds_pyproject() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pyproject.toml"), "[project]\nname=\"x\"\n").unwrap();
+        assert_eq!(find_source_dir(dir.path()), Some(dir.path().to_path_buf()));
+    }
+
+    #[test]
+    fn build_system_defaults_without_pyproject() {
+        let dir = tempfile::tempdir().unwrap();
+        let bs = read_build_system(dir.path()).unwrap();
+        assert_eq!(bs.build_backend, "setuptools.build_meta:__legacy__");
+        assert_eq!(build_requires(&bs), vec!["setuptools>=40.8.0"]);
+    }
+
+    #[test]
+    fn build_system_parses_hatchling() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n",
+        )
+        .unwrap();
+        let bs = read_build_system(dir.path()).unwrap();
+        assert_eq!(bs.build_backend, "hatchling.build");
+        assert_eq!(bs.requires.as_deref(), Some(&["hatchling".to_string()][..]));
+    }
+
+    #[test]
+    fn unpack_tar_gz_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        // Build a .tar.gz in memory.
+        let archive_path = dir.path().join("pkg-1.0.tar.gz");
+        {
+            let f = std::fs::File::create(&archive_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tw = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            let data = b"print('hi')\n";
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tw.append_data(&mut header, "pkg-1.0/setup.py", &data[..])
+                .unwrap();
+            tw.finish().unwrap();
+        }
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = unpack_sdist(&archive_path, &dest).unwrap();
+        assert_eq!(src, dest.join("pkg-1.0"));
+        assert!(src.join("setup.py").exists());
+    }
+}

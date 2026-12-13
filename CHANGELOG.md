@@ -45,3 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace run <cmd>` — executes inside `.venv` (PATH + VIRTUAL_ENV),
   exit-code passthrough, console-script wrappers generated at install
   time from entry_points.txt
+- sdist support — packages without wheels are built via PEP 517/518:
+  unpack `.tar.gz`/`.zip`, resolve `[build-system]` requires into an
+  isolated build env under the cache, drive `build_wheel` with an
+  embedded Python script; built wheels cached for reuse
