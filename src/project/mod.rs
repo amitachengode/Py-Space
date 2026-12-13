@@ -213,6 +213,47 @@ dev-dependencies = ["ruff"]
     }
 
     #[test]
+    fn errors_on_malformed_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project\nname = = = bad",
+        )
+        .unwrap();
+        let err = parse(dir.path()).unwrap_err();
+        assert!(matches!(err, ProjectError::Parse { .. }));
+    }
+
+    #[test]
+    fn errors_on_empty_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[project]\nname = \"   \"\n",
+        )
+        .unwrap();
+        let err = parse(dir.path()).unwrap_err();
+        assert!(matches!(err, ProjectError::MissingName));
+    }
+
+    #[test]
+    fn init_uses_custom_name() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), "my-proj").unwrap();
+        let project = parse(dir.path()).unwrap();
+        assert_eq!(project.project.name, "my-proj");
+    }
+
+    #[test]
+    fn init_preserves_existing_python_version() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".python-version"), "3.11\n").unwrap();
+        init(dir.path(), "proj").unwrap();
+        let contents = std::fs::read_to_string(dir.path().join(".python-version")).unwrap();
+        assert_eq!(contents, "3.11\n");
+    }
+
+    #[test]
     fn init_refuses_to_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         init(dir.path(), "a").unwrap();
