@@ -263,7 +263,7 @@ fn download_bar(file: &DistFile, total: Option<u64>) -> indicatif::ProgressBar {
     let (pb, template) = match total {
         Some(n) => (
             indicatif::ProgressBar::new(n),
-            "{msg:<38}{bar:30.green/bright_black} {bytes}/{total_bytes} {bytes_per_sec} ETA {eta}",
+            "{msg:<38}{bar:30.green/black.bright} {bytes}/{total_bytes} {bytes_per_sec} ETA {eta}",
         ),
         None => (
             indicatif::ProgressBar::new_spinner(),
@@ -273,7 +273,7 @@ fn download_bar(file: &DistFile, total: Option<u64>) -> indicatif::ProgressBar {
     pb.set_style(
         indicatif::ProgressStyle::with_template(template)
             .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar())
-            .progress_chars("=:"),
+            .progress_chars("--"),
     );
     pb.set_message(file.filename.clone());
     if !std::io::stderr().is_terminal() {
