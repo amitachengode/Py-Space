@@ -1,6 +1,7 @@
 mod build;
 mod cache;
 mod cli;
+mod gitignore;
 mod install;
 mod lock;
 mod project;
@@ -33,6 +34,7 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|| "project".to_string())
             });
             let path = project::init(&std::env::current_dir()?, &name)?;
+            gitignore::ensure(&std::env::current_dir()?)?;
             println!("Created {}", path.display());
             Ok(())
         }
@@ -171,6 +173,7 @@ async fn main() -> Result<()> {
             }
             let interpreter = python::select_with(&root, args.python.as_deref())?;
             let v = venv::create(&root, &interpreter)?;
+            gitignore::ensure(&root)?;
             println!(
                 "Created venv at {} using {} ({})",
                 v.path.display(),
@@ -290,6 +293,7 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         anyhow::bail!("no .venv found — run `pyspace venv` first");
     }
     let lockfile = lock::read(&root)?;
+    gitignore::ensure(&root)?;
     if dry_run {
         println!("would install {} packages:", lockfile.package.len());
         for pkg in &lockfile.package {
