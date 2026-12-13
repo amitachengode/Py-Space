@@ -1,0 +1,442 @@
+use std::collections::BTreeMap;
+use std::pin::Pin;
+use std::str::FromStr;
+
+use pep440_rs::{Version, VersionSpecifiers};
+use pep508_rs::marker::MarkerEnvironment;
+use pep508_rs::{Requirement, VersionOrUrl};
+use thiserror::Error;
+
+use crate::pypi::{DistFile, MetadataSource, PackageMetadata, PyPiError};
+
+#[derive(Debug, Error)]
+pub enum ResolveError {
+    #[error("invalid requirement `{0}`: {1}")]
+    BadRequirement(String, String),
+    #[error("URL requirements are not supported yet: `{0}`")]
+    UrlRequirement(String),
+    #[error("package `{0}` not found on index")]
+    PackageNotFound(String),
+    #[error("no version of `{0}` satisfies `{1}`")]
+    NoCandidate(String, String),
+    #[error("conflicting requirements for `{0}`: {1}")]
+    Conflict(String, String),
+    #[error("index error: {0}")]
+    Index(#[from] PyPiError),
+}
+
+/// A fully-resolved package pin (map key holds the normalized name).
+#[derive(Debug, Clone)]
+pub struct ResolvedPackage {
+    pub version: String,
+    /// Distribution files published for this version.
+    pub files: Vec<DistFile>,
+}
+
+#[derive(Debug, Default)]
+pub struct Resolution {
+    /// normalized name -> pin
+    pub packages: BTreeMap<String, ResolvedPackage>,
+}
+
+/// Marker environment for the target interpreter. Platform fields describe
+/// the build host — correct for local venvs.
+pub fn marker_env(python: &crate::python::Version) -> MarkerEnvironment {
+    let full = format!("{}.{}.{}", python.major, python.minor, python.patch);
+    let short = format!("{}.{}", python.major, python.minor);
+    pep508_rs::marker::MarkerEnvironmentBuilder {
+        implementation_name: "cpython",
+        implementation_version: &full,
+        os_name: "posix",
+        platform_machine: if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        },
+        platform_python_implementation: "CPython",
+        platform_release: "",
+        platform_system: if cfg!(target_os = "macos") {
+            "Darwin"
+        } else {
+            "Linux"
+        },
+        platform_version: "",
+        python_full_version: &full,
+        python_version: &short,
+        sys_platform: if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            "linux"
+        },
+    }
+    .try_into()
+    .expect("marker env builder with static values")
+}
+
+fn parse_req(raw: &str) -> Result<Requirement, ResolveError> {
+    Requirement::parse(raw, std::path::Path::new("/"))
+        .map_err(|e| ResolveError::BadRequirement(raw.to_string(), e.to_string()))
+}
+
+fn req_name(req: &Requirement) -> String {
+    crate::pypi::normalize_name(req.name.as_ref())
+}
+
+/// Does `version_str` satisfy the requirement's specifier?
+fn specifier_matches(req: &Requirement, version_str: &str) -> bool {
+    match &req.version_or_url {
+        None => true,
+        Some(VersionOrUrl::VersionSpecifier(specs)) => Version::from_str(version_str)
+            .map(|v| specs.contains(&v))
+            .unwrap_or(false),
+        Some(VersionOrUrl::Url(_)) => false,
+    }
+}
+
+/// Does any file for this version support the target python?
+fn python_compatible(files: &[DistFile], python: &crate::python::Version) -> bool {
+    let py = format!("{}.{}.{}", python.major, python.minor, python.patch);
+    let Ok(pv) = Version::from_str(&py) else {
+        return true;
+    };
+    files.iter().any(|f| {
+        let Some(rp) = &f.requires_python else {
+            return true;
+        };
+        match VersionSpecifiers::from_str(rp) {
+            Ok(specs) => specs.contains(&pv),
+            Err(_) => true, // unparseable requires-python: don't filter
+        }
+    })
+}
+
+/// Fetch (or reuse cached) metadata for a package name.
+async fn get_meta<M: MetadataSource + ?Sized>(
+    state: &mut ResolveState<'_, '_, M>,
+    name: &str,
+) -> Result<PackageMetadata, ResolveError> {
+    if let Some(m) = state.meta_cache.get(name) {
+        return Ok(m.clone());
+    }
+    let meta = state
+        .source
+        .package_metadata(name)
+        .await
+        .map_err(|e| match e {
+            PyPiError::NotFound(_) => ResolveError::PackageNotFound(name.to_string()),
+            other => ResolveError::Index(other),
+        })?;
+    state.meta_cache.insert(name.to_string(), meta.clone());
+    Ok(meta)
+}
+
+/// Candidate versions for `req`, newest first (PEP 440 order).
+async fn candidate_versions<M: MetadataSource + ?Sized>(
+    state: &mut ResolveState<'_, '_, M>,
+    req: &Requirement,
+) -> Result<Vec<String>, ResolveError> {
+    let name = req_name(req);
+    let meta = get_meta(state, &name).await?;
+
+    let mut versions: Vec<String> = meta
+        .releases
+        .iter()
+        .filter(|(v, files)| specifier_matches(req, v) && python_compatible(files, state.python))
+        .map(|(v, _)| v.clone())
+        .collect();
+    versions.sort_by(|a, b| match (Version::from_str(a), Version::from_str(b)) {
+        (Ok(va), Ok(vb)) => vb.cmp(&va),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    });
+    Ok(versions)
+}
+
+/// Dependencies of `meta` at `version`, parsed. Per-version entries win;
+/// otherwise the latest-version `requires_dist` applies only to the newest
+/// release (JSON API limitation).
+fn deps_of(meta: &PackageMetadata, version: &str) -> Vec<Requirement> {
+    let raw = meta
+        .requires_dist_by_version
+        .get(version)
+        .cloned()
+        .or_else(|| {
+            let latest = meta.releases.keys().next_back()?;
+            (latest == version).then(|| meta.requires_dist.clone())
+        })
+        .unwrap_or_default();
+    raw.iter().filter_map(|s| parse_req(s).ok()).collect()
+}
+
+struct ResolveState<'a, 'b, M: MetadataSource + ?Sized> {
+    source: &'a M,
+    python: &'b crate::python::Version,
+    env: &'b MarkerEnvironment,
+    chosen: BTreeMap<String, ResolvedPackage>,
+    meta_cache: BTreeMap<String, PackageMetadata>,
+}
+
+/// Resolve `requirements` (PEP 508 strings) for `python`. Deterministic:
+/// candidates are tried newest-first and output is sorted by name.
+pub async fn resolve<M>(
+    source: &M,
+    requirements: &[String],
+    python: &crate::python::Version,
+) -> Result<Resolution, ResolveError>
+where
+    M: MetadataSource + ?Sized + Sync + Send,
+{
+    let env = marker_env(python);
+    let mut state = ResolveState {
+        source,
+        python,
+        env: &env,
+        chosen: BTreeMap::new(),
+        meta_cache: BTreeMap::new(),
+    };
+    let mut queue: Vec<Requirement> = requirements
+        .iter()
+        .map(|r| parse_req(r))
+        .collect::<Result<_, _>>()?;
+    resolve_queue(&mut state, &mut queue).await?;
+    Ok(Resolution {
+        packages: state.chosen,
+    })
+}
+
+fn resolve_queue<'a, 'b, M>(
+    state: &'a mut ResolveState<'b, 'b, M>,
+    queue: &'a mut Vec<Requirement>,
+) -> Pin<Box<dyn std::future::Future<Output = Result<(), ResolveError>> + Send + 'a>>
+where
+    M: MetadataSource + ?Sized + Sync + Send + 'b,
+{
+    Box::pin(async move {
+        while let Some(req) = queue.pop() {
+            if matches!(req.version_or_url, Some(VersionOrUrl::Url(_))) {
+                return Err(ResolveError::UrlRequirement(req.to_string()));
+            }
+            // Markers are evaluated with the requiring package's extras
+            // already bound by the caller pushing filtered deps — here we
+            // evaluate the requirement's own marker in the target env.
+            if !req.evaluate_markers(state.env, &req.extras) {
+                continue;
+            }
+
+            let name = req_name(&req);
+            if let Some(existing) = state.chosen.get(&name) {
+                if specifier_matches(&req, &existing.version) {
+                    continue;
+                }
+                return Err(ResolveError::Conflict(
+                    name,
+                    format!("already pinned to {}", existing.version),
+                ));
+            }
+
+            let versions = candidate_versions(state, &req).await?;
+            if versions.is_empty() {
+                return Err(ResolveError::NoCandidate(
+                    name.clone(),
+                    req.version_or_url
+                        .as_ref()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "*".into()),
+                ));
+            }
+
+            // Extras requested of THIS package gate its `extra ==` deps.
+            let parent_extras = req.extras.clone();
+            let mut last_err = None;
+            let mut pinned = false;
+            for version in versions {
+                let meta = get_meta(state, &name).await?;
+                let snapshot = state.chosen.clone();
+                let mut sub_queue: Vec<Requirement> = deps_of(&meta, &version)
+                    .into_iter()
+                    .filter(|d| d.evaluate_markers(state.env, &parent_extras))
+                    .collect();
+
+                match resolve_queue(state, &mut sub_queue).await {
+                    Ok(()) => {
+                        state.chosen.insert(
+                            name.clone(),
+                            ResolvedPackage {
+                                version: version.clone(),
+                                files: meta.releases.get(&version).cloned().unwrap_or_default(),
+                            },
+                        );
+                        pinned = true;
+                        break;
+                    }
+                    Err(e) => {
+                        state.chosen = snapshot; // backtrack
+                        last_err = Some(e);
+                    }
+                }
+            }
+            if !pinned {
+                return Err(
+                    last_err.unwrap_or_else(|| ResolveError::NoCandidate(name.clone(), "*".into()))
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pypi::{DistFile, PyPiError};
+    use std::collections::BTreeMap;
+
+    /// In-memory metadata source for offline tests.
+    struct MockSource {
+        packages: BTreeMap<String, PackageMetadata>,
+    }
+
+    impl MockSource {
+        fn new() -> Self {
+            Self {
+                packages: BTreeMap::new(),
+            }
+        }
+        fn add(&mut self, name: &str, versions: &[(&str, &[&str])]) {
+            // versions: (version, requires_dist entries)
+            let mut releases = BTreeMap::new();
+            let mut by_ver = BTreeMap::new();
+            for (v, deps) in versions {
+                releases.insert(
+                    v.to_string(),
+                    vec![DistFile {
+                        filename: format!("{name}-{v}-py3-none-any.whl"),
+                        url: String::new(),
+                        sha256: None,
+                        requires_python: None,
+                        packagetype: "bdist_wheel".into(),
+                    }],
+                );
+                by_ver.insert(v.to_string(), deps.iter().map(|s| s.to_string()).collect());
+            }
+            self.packages.insert(
+                name.to_string(),
+                PackageMetadata {
+                    name: name.to_string(),
+                    releases,
+                    requires_dist: versions
+                        .last()
+                        .map(|(_, d)| d.iter().map(|s| s.to_string()).collect())
+                        .unwrap_or_default(),
+                    requires_dist_by_version: by_ver,
+                },
+            );
+        }
+    }
+
+    impl MetadataSource for MockSource {
+        async fn package_metadata(&self, name: &str) -> Result<PackageMetadata, PyPiError> {
+            let normalized = crate::pypi::normalize_name(name);
+            self.packages
+                .get(&normalized)
+                .or_else(|| self.packages.get(name))
+                .cloned()
+                .ok_or_else(|| PyPiError::NotFound(name.to_string()))
+        }
+    }
+
+    fn py() -> crate::python::Version {
+        crate::python::Version {
+            major: 3,
+            minor: 12,
+            patch: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn resolves_simple_chain() {
+        let mut src = MockSource::new();
+        src.add("a", &[("1.0", &[])]);
+        src.add("b", &[("2.0", &["a>=1.0"]), ("1.0", &[])]);
+        let res = resolve(&src, &["b".into()], &py()).await.unwrap();
+        assert_eq!(res.packages["a"].version, "1.0");
+        assert_eq!(res.packages["b"].version, "2.0");
+    }
+
+    #[tokio::test]
+    async fn respects_version_specifiers() {
+        let mut src = MockSource::new();
+        src.add("a", &[("2.0", &[]), ("1.0", &[])]);
+        let res = resolve(&src, &["a<2".into()], &py()).await.unwrap();
+        assert_eq!(res.packages["a"].version, "1.0");
+    }
+
+    #[tokio::test]
+    async fn conflict_is_error() {
+        let mut src = MockSource::new();
+        src.add("a", &[("1.0", &[]), ("2.0", &[])]);
+        src.add("b", &[("1.0", &["a==1.0"])]);
+        src.add("c", &[("1.0", &["a==2.0"])]);
+        let err = resolve(&src, &["b".into(), "c".into()], &py())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ResolveError::Conflict(..) | ResolveError::NoCandidate(..)
+        ));
+    }
+
+    #[tokio::test]
+    async fn markers_filter_deps() {
+        let mut src = MockSource::new();
+        src.add("a", &[("1.0", &[])]);
+        src.add(
+            "b",
+            &[(
+                "1.0",
+                &["a; python_version >= '3.10'", "a; python_version < '3.0'"],
+            )],
+        );
+        let res = resolve(&src, &["b".into()], &py()).await.unwrap();
+        assert!(res.packages.contains_key("a"));
+    }
+
+    #[tokio::test]
+    async fn filters_by_requires_python() {
+        let mut src = MockSource::new();
+        src.add("a", &[("2.0", &[]), ("1.0", &[])]);
+        // Mark 2.0's files as requiring python >=3.13 (target is 3.12).
+        let meta = src.packages.get_mut("a").unwrap();
+        for f in meta.releases.get_mut("2.0").unwrap() {
+            f.requires_python = Some(">=3.13".into());
+        }
+        let res = resolve(&src, &["a".into()], &py()).await.unwrap();
+        assert_eq!(res.packages["a"].version, "1.0");
+    }
+
+    #[tokio::test]
+    async fn unknown_package_errors() {
+        let src = MockSource::new();
+        let err = resolve(&src, &["nope".into()], &py()).await.unwrap_err();
+        assert!(matches!(err, ResolveError::PackageNotFound(_)));
+    }
+
+    #[tokio::test]
+    async fn deterministic_output() {
+        let mut src = MockSource::new();
+        src.add("a", &[("1.0", &[])]);
+        src.add("b", &[("1.0", &["a"])]);
+        src.add("c", &[("1.0", &["a", "b"])]);
+        let r1 = resolve(&src, &["c".into(), "b".into()], &py())
+            .await
+            .unwrap();
+        let r2 = resolve(&src, &["b".into(), "c".into()], &py())
+            .await
+            .unwrap();
+        assert_eq!(
+            r1.packages.keys().collect::<Vec<_>>(),
+            r2.packages.keys().collect::<Vec<_>>()
+        );
+    }
+}
