@@ -94,22 +94,14 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
-# per-package rules for locked deps, e.g.:
-# streamlit/secrets.toml
-# streamlit/credentials.toml
 # user patterns from [tool.pyspace] gitignore
 # <<< pyspace <<<
 ```
 
-The block has three layers:
+The block has two layers:
 
 1. **Canonical entries** — the fixed Python-artifact list above.
-2. **Per-package rules** — a small built-in registry maps known packages
-   to patterns they need ignored (currently `streamlit` →
-   `streamlit/secrets.toml`, `streamlit/credentials.toml`). A pattern is
-   added only while that package is in `pyspace.lock`, and removed
-   automatically when it leaves the lockfile.
-3. **User patterns** — `[tool.pyspace] gitignore` in `pyproject.toml`.
+2. **User patterns** — `[tool.pyspace] gitignore` in `pyproject.toml`.
 
 Rules:
 
