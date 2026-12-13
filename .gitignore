@@ -226,3 +226,7 @@ __marimo__/
 # Added by cargo
 
 /target
+
+# Rust source module dir (not a Python venv)
+!src/venv/
+!src/venv/**
