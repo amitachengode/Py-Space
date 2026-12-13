@@ -1,6 +1,7 @@
 mod cli;
 mod project;
 mod python;
+mod venv;
 
 use anyhow::Result;
 use clap::Parser;
@@ -65,7 +66,33 @@ async fn main() -> Result<()> {
         Commands::Remove(args) => cli::stub("remove", &args),
         Commands::Sync(args) => cli::stub("sync", &args),
         Commands::Run(args) => cli::run_stub(&args),
-        Commands::Venv(args) => cli::stub("venv", &args),
+        Commands::Venv(args) => {
+            let cwd = std::env::current_dir()?;
+            let root = project::find_project_root(&cwd)?;
+            if venv::exists(&root)
+                && !args.clear
+                && let Some(prev) = venv::recorded_interpreter(&root)
+            {
+                println!(
+                    "Existing venv uses {} ({})",
+                    prev.path.display(),
+                    prev.version
+                );
+            }
+            if args.clear {
+                venv::clear(&root)?;
+            }
+            let interpreter = python::select_with(&root, args.python.as_deref())?;
+            let v = venv::create(&root, &interpreter)?;
+            println!(
+                "Created venv at {} using {} ({})",
+                v.path.display(),
+                interpreter.path.display(),
+                v.interpreter_version
+            );
+            println!("Venv python: {}", v.python.display());
+            Ok(())
+        }
         Commands::Lock(args) => cli::stub("lock", &args),
         Commands::Python(args) => {
             let _ = args;

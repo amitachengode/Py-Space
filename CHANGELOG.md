@@ -19,3 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `src/python` module: interpreter discovery (PATH, pyenv, uv pythons),
   version querying, `PYSPACE_PYTHON`/`.python-version` selection
 - `pyspace python` — list discovered interpreters and the selected one
+- `pyspace venv` — create `.venv` via `python -m venv --without-pip`;
+  `--python` interpreter selection, `--clear` recreate, interpreter recorded
+  in `.pyspace/venv.json`
