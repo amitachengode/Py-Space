@@ -12,6 +12,7 @@ Docs that guide AI-agent sessions building Py-Space.
   checklist, hard rules, definition of done
 - `instructions/prompt-selection.md` — how to pick the next prompt
 - `instructions/verification.md` — commands that must pass before done
+- `instructions/testing.md` — test layers, offline rules, mocking, fixtures
 - `instructions/git-and-releases.md` — commit policy, SemVer versioning,
   changelog, tagging
 - `instructions/releases.md` — full release procedure: checks → bump →

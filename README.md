@@ -41,6 +41,7 @@ pyspace run python -c "import requests; print(requests.__version__)"
 | `pyspace lock` | Resolve and write the lockfile |
 | `pyspace sync` | Install locked dependencies into `.venv` |
 | `pyspace run <cmd>` | Run a command inside the environment |
+| `pyspace show` | Show project manifest info |
 
 ## Development
 

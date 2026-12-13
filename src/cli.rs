@@ -1,0 +1,98 @@
+use clap::{Args, Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "pyspace", version, about = "A fast Python project manager", long_about = None)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+#[derive(Subcommand)]
+pub enum Commands {
+    /// Scaffold a new Python project
+    Init(InitArgs),
+    /// Add a dependency
+    Add(AddArgs),
+    /// Remove a dependency
+    Remove(RemoveArgs),
+    /// Install locked dependencies into .venv
+    Sync(SyncArgs),
+    /// Run a command inside the project environment
+    Run(RunArgs),
+    /// Create the project virtualenv
+    Venv(VenvArgs),
+    /// Resolve dependencies and write the lockfile
+    Lock(LockArgs),
+    /// Show the current project's manifest info
+    Show(ShowArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct InitArgs {
+    /// Project name (defaults to directory name)
+    pub name: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct AddArgs {
+    /// Package requirement, e.g. `requests` or `requests>=2.0`
+    pub package: String,
+    /// Add to dev dependencies
+    #[arg(long)]
+    pub dev: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RemoveArgs {
+    /// Package name to remove
+    pub package: String,
+}
+
+#[derive(Args, Debug)]
+pub struct SyncArgs {
+    /// Show what would be installed without doing it
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Command and arguments to run inside the environment
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+    pub command: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct VenvArgs {
+    /// Python interpreter path or version
+    #[arg(long)]
+    pub python: Option<String>,
+    /// Recreate the virtualenv if it already exists
+    #[arg(long)]
+    pub clear: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct LockArgs {
+    /// Upgrade all dependencies to latest compatible versions
+    #[arg(long)]
+    pub upgrade: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ShowArgs {}
+
+/// Temporary stub for commands not yet implemented.
+pub fn stub(command: &str, args: &impl std::fmt::Debug) -> anyhow::Result<()> {
+    println!("`pyspace {command}` is not implemented yet.\nArgs: {args:?}");
+    Ok(())
+}
+
+/// `run` prints usage-style help instead of a debug dump.
+pub fn run_stub(args: &RunArgs) -> anyhow::Result<()> {
+    println!(
+        "`pyspace run` is not implemented yet.\nWould run: {}",
+        args.command.join(" ")
+    );
+    Ok(())
+}

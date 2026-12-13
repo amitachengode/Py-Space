@@ -36,9 +36,12 @@ For each prompt that produces user-facing changes:
    entry under `Unreleased` in the same commit as the change.
 3. **Definition of done:** all verification commands green → final commit
    marking the prompt `STATUS: done`.
-4. **After merge to `main`:** delete the feature branch
-   (`git branch -d feat/<slug>`). Never delete `main`, never delete a branch
-   with unmerged work (`-d` enforces this — do not use `-D`).
+4. **After everything is verified:** if the agent judges the prompt complete
+   per its acceptance criteria, it may merge the branch into `main` itself
+   (fast-forward or merge commit matching repo style) and then delete the
+   feature branch (`git branch -d feat/<slug>`). Never delete `main`, never
+   delete a branch with unmerged work (`-d` enforces this — do not use `-D`),
+   and never merge if verification is red or the user asked to review first.
 5. **At release time** (per `instructions/releases.md`): move changelog
    entries into the versioned section and tag `vX.Y.Z`.
 
@@ -55,9 +58,9 @@ For each prompt that produces user-facing changes:
 
 - Push to remote without explicit user request
 - Create GitHub releases or publish to crates.io
-- Merge branches — the user merges; agents only prepare the branch and may
-  fast-forward locally if asked
-- Delete branches other than their own completed feature branches
+- Merge anything other than your own completed prompt branch; never merge
+  with failing verification or uncommitted leftovers
+- Delete branches other than your own completed feature branches
 
 ## Versioning
 
