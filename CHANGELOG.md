@@ -39,3 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `src/cache` module + `pyspace cache clean|status`: global cache at
   `$XDG_CACHE_HOME/pyspace` — wheel store with hash-verified reuse and
   JSON metadata cache with 5-minute TTL
+- `pyspace add`/`remove` — toml_edit-based manifest updates (deps +
+  `[tool.pyspace] dev-dependencies`), re-lock and sync; sync now
+  uninstalls packages absent from the lockfile; `add --dry-run`

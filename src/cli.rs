@@ -46,6 +46,9 @@ pub struct AddArgs {
     /// Add to dev dependencies
     #[arg(long)]
     pub dev: bool,
+    /// Show what would change without writing anything
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
@@ -112,12 +115,6 @@ pub enum CacheAction {
     Clean,
     /// Show cache contents summary
     Status,
-}
-
-/// Temporary stub for commands not yet implemented.
-pub fn stub(command: &str, args: &impl std::fmt::Debug) -> anyhow::Result<()> {
-    println!("`pyspace {command}` is not implemented yet.\nArgs: {args:?}");
-    Ok(())
 }
 
 /// `run` prints usage-style help instead of a debug dump.

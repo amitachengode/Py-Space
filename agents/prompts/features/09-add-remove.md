@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 09 — `pyspace add` / `pyspace remove`
 
@@ -29,8 +29,8 @@ inverse.
 
 ## Acceptance criteria
 
-- [ ] `pyspace add requests` on fresh project → importable in `.venv`,
+- [x] `pyspace add requests` on fresh project → importable in `.venv`,
       `pyproject.toml` + lockfile updated
-- [ ] `pyspace remove requests` → gone from manifest, lock, site-packages
-- [ ] `--dry-run` changes nothing on disk
-- [ ] `cargo clippy -- -D warnings` clean
+- [x] `pyspace remove requests` → gone from manifest, lock, site-packages
+- [x] `--dry-run` changes nothing on disk
+- [x] `cargo clippy -- -D warnings` clean
