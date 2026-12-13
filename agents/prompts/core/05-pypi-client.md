@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 05 — PyPI index client
 
@@ -31,8 +31,8 @@ dependency metadata (`Requires-Dist`).
 
 ## Acceptance criteria
 
-- [ ] Unit tests for parsing JSON responses and simple-index HTML fixtures
+- [x] Unit tests for parsing JSON responses and simple-index HTML fixtures
       (no live network in tests)
-- [ ] `#[ignore]`d live test hitting real PyPI, manually verified once
-- [ ] Timeout + retry-with-backoff on transient failures
-- [ ] `cargo clippy -- -D warnings` and `cargo test` clean
+- [x] `#[ignore]`d live test hitting real PyPI, manually verified once
+- [x] Timeout + retry-with-backoff on transient failures
+- [x] `cargo clippy -- -D warnings` and `cargo test` clean
