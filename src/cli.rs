@@ -23,6 +23,8 @@ pub enum Commands {
     Venv(VenvArgs),
     /// Resolve dependencies and write the lockfile
     Lock(LockArgs),
+    /// Show the current project's manifest info
+    Show(ShowArgs),
 }
 
 #[derive(Args, Debug)]
@@ -76,6 +78,9 @@ pub struct LockArgs {
     #[arg(long)]
     pub upgrade: bool,
 }
+
+#[derive(Args, Debug)]
+pub struct ShowArgs {}
 
 /// Temporary stub for commands not yet implemented.
 pub fn stub(command: &str, args: &impl std::fmt::Debug) -> anyhow::Result<()> {

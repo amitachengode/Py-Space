@@ -12,3 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rust CLI scaffold (`pyspace`) with clap subcommands: `init`, `add`,
   `remove`, `sync`, `run`, `venv`, `lock` — all stubs pending implementation
 - tracing-based logging (`RUST_LOG` aware), anyhow error handling
+- `pyspace init` — scaffold `pyproject.toml` + `.python-version`
+- `pyspace show` — print parsed project manifest info
+- `src/project` module: project-root discovery and PEP 621 manifest parsing
+  (`[project]`, `[project.optional-dependencies]`, `[tool.pyspace]`)

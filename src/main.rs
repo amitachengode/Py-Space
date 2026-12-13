@@ -1,4 +1,5 @@
 mod cli;
+mod project;
 
 use anyhow::Result;
 use clap::Parser;
@@ -16,7 +17,49 @@ async fn main() -> Result<()> {
     let cli = cli::Cli::parse();
 
     match cli.command {
-        Commands::Init(args) => cli::stub("init", &args),
+        Commands::Init(args) => {
+            let name = args.name.unwrap_or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|s| s.to_string_lossy().into_owned()))
+                    .unwrap_or_else(|| "project".to_string())
+            });
+            let path = project::init(&std::env::current_dir()?, &name)?;
+            println!("Created {}", path.display());
+            Ok(())
+        }
+        Commands::Show(args) => {
+            let _ = args;
+            let project = project::load(&std::env::current_dir()?)?;
+            println!("name: {}", project.project.name);
+            println!(
+                "version: {}",
+                project.project.version.as_deref().unwrap_or("(none)")
+            );
+            println!("root: {}", project.root.display());
+            println!("manifest: {}", project.manifest_path.display());
+            println!(
+                "python: {}",
+                project.pyspace.python.as_deref().unwrap_or("(default)")
+            );
+            println!("dependencies: {}", project.project.dependencies.len());
+            for dep in &project.project.dependencies {
+                println!("  - {dep}");
+            }
+            for (group, deps) in &project.project.optional_dependencies {
+                println!("optional[{group}]:");
+                for dep in deps {
+                    println!("  - {dep}");
+                }
+            }
+            if !project.pyspace.dev_dependencies.is_empty() {
+                println!("dev-dependencies:");
+                for dep in &project.pyspace.dev_dependencies {
+                    println!("  - {dep}");
+                }
+            }
+            Ok(())
+        }
         Commands::Add(args) => cli::stub("add", &args),
         Commands::Remove(args) => cli::stub("remove", &args),
         Commands::Sync(args) => cli::stub("sync", &args),
