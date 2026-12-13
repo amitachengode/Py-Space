@@ -73,11 +73,10 @@ async fn main() -> Result<()> {
         Commands::Add(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
+            // Validate the requirement parses before touching the manifest.
+            let req: pep508_rs::Requirement = pep508_rs::Requirement::parse(&args.package, &cwd)
+                .map_err(|e| anyhow::anyhow!("invalid requirement: {e}"))?;
             if args.dry_run {
-                // Validate the requirement parses, then report only.
-                let req: pep508_rs::Requirement =
-                    pep508_rs::Requirement::parse(&args.package, &cwd)
-                        .map_err(|e| anyhow::anyhow!("invalid requirement: {e}"))?;
                 println!(
                     "would add `{}` ({}) to {}",
                     req,
@@ -90,6 +89,11 @@ async fn main() -> Result<()> {
                 );
                 return Ok(());
             }
+            // Snapshot the manifest so a failed lock/sync can roll the edit
+            // back without touching pre-existing entries for the same
+            // package (remove_dependency would delete those too).
+            let manifest_backup =
+                std::fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
             project::add_dependency(&root, &args.package, args.dev)?;
             println!(
                 "Added `{}` to {}",
@@ -100,8 +104,19 @@ async fn main() -> Result<()> {
                     "dependencies"
                 }
             );
-            lock_project().await?;
-            sync_project(false).await
+            // If locking/syncing fails, roll the manifest edit back so a
+            // bad requirement doesn't leave pyproject.toml permanently
+            // broken.
+            let result = async {
+                lock_project().await?;
+                sync_project(false).await
+            }
+            .await;
+            if let Err(e) = result {
+                let _ = std::fs::write(root.join("pyproject.toml"), &manifest_backup);
+                return Err(e.context("add failed; manifest edit rolled back"));
+            }
+            Ok(())
         }
         Commands::Remove(args) => {
             let cwd = std::env::current_dir()?;
