@@ -22,3 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace venv` — create `.venv` via `python -m venv --without-pip`;
   `--python` interpreter selection, `--clear` recreate, interpreter recorded
   in `.pyspace/venv.json`
+- `src/pypi` module: PyPI JSON API client with simple-index fallback,
+  PEP 503 name normalization, retry/backoff, `MetadataSource` trait for
+  resolver testing, sha256-verified download plumbing (installer TODO)
+- `pyspace info <pkg>` — show package versions and file metadata from the index

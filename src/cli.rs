@@ -27,6 +27,8 @@ pub enum Commands {
     Show(ShowArgs),
     /// List discovered Python interpreters
     Python(PythonArgs),
+    /// Show package metadata from the package index
+    Info(InfoArgs),
 }
 
 #[derive(Args, Debug)]
@@ -86,6 +88,15 @@ pub struct ShowArgs {}
 
 #[derive(Args, Debug)]
 pub struct PythonArgs {}
+
+#[derive(Args, Debug)]
+pub struct InfoArgs {
+    /// Package name to look up
+    pub package: String,
+    /// Package index URL (default: PyPI, or PYPI_INDEX_URL)
+    #[arg(long)]
+    pub index_url: Option<String>,
+}
 
 /// Temporary stub for commands not yet implemented.
 pub fn stub(command: &str, args: &impl std::fmt::Debug) -> anyhow::Result<()> {

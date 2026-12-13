@@ -1,5 +1,6 @@
 mod cli;
 mod project;
+mod pypi;
 mod python;
 mod venv;
 
@@ -107,6 +108,37 @@ async fn main() -> Result<()> {
             match python::select(&cwd) {
                 Ok(sel) => println!("selected: {} ({})", sel.path.display(), sel.version),
                 Err(e) => println!("selected: none ({e})"),
+            }
+            Ok(())
+        }
+        Commands::Info(args) => {
+            use pypi::MetadataSource;
+            let client = pypi::PyPiClient::new(args.index_url.clone())?;
+            let meta = MetadataSource::package_metadata(&client, &args.package).await?;
+            println!("name: {}", meta.name);
+            println!("versions: {}", meta.releases.len());
+            for (version, files) in meta.releases.iter().rev().take(10) {
+                let wheels = files
+                    .iter()
+                    .filter(|f| f.packagetype == "bdist_wheel")
+                    .count();
+                println!("  {version}  ({} files, {wheels} wheels)", files.len());
+            }
+            if meta.releases.len() > 10 {
+                println!("  ... and {} more", meta.releases.len() - 10);
+            }
+            if let Some((latest, files)) = meta.releases.iter().next_back() {
+                println!("latest: {latest}");
+                for f in files.iter().take(5) {
+                    let rp = f.requires_python.as_deref().unwrap_or("any");
+                    println!("  {}  requires-python: {rp}", f.filename);
+                }
+            }
+            if !meta.requires_dist.is_empty() {
+                println!("requires-dist (latest):");
+                for dep in &meta.requires_dist {
+                    println!("  - {dep}");
+                }
             }
             Ok(())
         }

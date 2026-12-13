@@ -43,6 +43,7 @@ pyspace run python -c "import requests; print(requests.__version__)"
 | `pyspace run <cmd>` | Run a command inside the environment |
 | `pyspace show` | Show project manifest info |
 | `pyspace python` | List discovered Python interpreters |
+| `pyspace info <pkg>` | Show package metadata from PyPI |
 
 ## Development
 
