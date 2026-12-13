@@ -25,6 +25,8 @@ pub enum Commands {
     Lock(LockArgs),
     /// Show the current project's manifest info
     Show(ShowArgs),
+    /// List discovered Python interpreters
+    Python(PythonArgs),
 }
 
 #[derive(Args, Debug)]
@@ -81,6 +83,9 @@ pub struct LockArgs {
 
 #[derive(Args, Debug)]
 pub struct ShowArgs {}
+
+#[derive(Args, Debug)]
+pub struct PythonArgs {}
 
 /// Temporary stub for commands not yet implemented.
 pub fn stub(command: &str, args: &impl std::fmt::Debug) -> anyhow::Result<()> {

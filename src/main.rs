@@ -1,5 +1,6 @@
 mod cli;
 mod project;
+mod python;
 
 use anyhow::Result;
 use clap::Parser;
@@ -66,5 +67,21 @@ async fn main() -> Result<()> {
         Commands::Run(args) => cli::run_stub(&args),
         Commands::Venv(args) => cli::stub("venv", &args),
         Commands::Lock(args) => cli::stub("lock", &args),
+        Commands::Python(args) => {
+            let _ = args;
+            let interpreters = python::discover();
+            if interpreters.is_empty() {
+                println!("No Python interpreters found.");
+            }
+            for i in &interpreters {
+                println!("{}  {}  {}", i.version, i.implementation, i.path.display());
+            }
+            let cwd = std::env::current_dir()?;
+            match python::select(&cwd) {
+                Ok(sel) => println!("selected: {} ({})", sel.path.display(), sel.version),
+                Err(e) => println!("selected: none ({e})"),
+            }
+            Ok(())
+        }
     }
 }

@@ -1,0 +1,253 @@
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum PythonError {
+    #[error("no Python interpreters found on this system")]
+    NotFound,
+    #[error("interpreter at {path} failed to report a version: {source}")]
+    VersionQuery {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("interpreter at {path} returned unparseable version output: {output}")]
+    BadVersion { path: PathBuf, output: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Interpreter {
+    pub path: PathBuf,
+    pub version: Version,
+    /// e.g. "cpython", "pypy"
+    pub implementation: String,
+}
+
+/// Query an interpreter for `(implementation, major, minor, patch)`.
+fn query(interpreter: &Path) -> Result<(String, Version), PythonError> {
+    let output = Command::new(interpreter)
+        .args([
+            "-c",
+            "import sys; print(sys.implementation.name, *sys.version_info[:3])",
+        ])
+        .output()
+        .map_err(|e| PythonError::VersionQuery {
+            path: interpreter.to_path_buf(),
+            source: e,
+        })?;
+    if !output.status.success() {
+        return Err(PythonError::BadVersion {
+            path: interpreter.to_path_buf(),
+            output: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut it = text.split_whitespace();
+    let implementation = it.next().unwrap_or("unknown").to_lowercase();
+    let version = Version {
+        major: it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+        minor: it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+        patch: it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+    };
+    Ok((implementation, version))
+}
+
+fn which_all(name: &str) -> Vec<PathBuf> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let mut found = Vec::new();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            found.push(candidate);
+        }
+    }
+    found
+}
+
+/// Discover all Python interpreters on PATH plus known version-manager dirs.
+pub fn discover() -> Vec<Interpreter> {
+    let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for name in ["python3", "python"] {
+        candidates.extend(which_all(name));
+    }
+    // Common versioned names on PATH: python3.12, python3.11, ...
+    for minor in (8..=14).rev() {
+        candidates.extend(which_all(&format!("python3.{minor}")));
+    }
+
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home {
+        for entry in [
+            home.join(".pyenv/versions"),
+            home.join(".local/share/uv/python"),
+        ] {
+            if let Ok(read) = std::fs::read_dir(&entry) {
+                for e in read.flatten() {
+                    let bin = e.path().join("bin/python");
+                    if bin.is_file() {
+                        candidates.insert(bin);
+                    }
+                }
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .filter_map(|path| match query(&path) {
+            Ok((implementation, version)) => Some(Interpreter {
+                path,
+                version,
+                implementation,
+            }),
+            Err(e) => {
+                tracing::debug!("skipping interpreter {:?}: {}", path, e);
+                None
+            }
+        })
+        .collect()
+}
+
+/// Read a `.python-version` file (single line, e.g. "3.12").
+pub fn read_python_version_file(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(".python-version")).ok()?;
+    let line = text.lines().next()?.trim();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line.to_string())
+    }
+}
+
+/// Select the best interpreter: `PYSPACE_PYTHON` env → `.python-version` →
+/// highest-versioned CPython → highest-versioned anything.
+pub fn select(project_root: &Path) -> Result<Interpreter, PythonError> {
+    let interpreters = discover();
+    if interpreters.is_empty() {
+        return Err(PythonError::NotFound);
+    }
+
+    // Explicit env var: path or "major.minor" spec.
+    if let Some(spec) = std::env::var_os("PYSPACE_PYTHON") {
+        let spec = spec.to_string_lossy();
+        if let Some(found) = match_spec(&interpreters, &spec) {
+            return Ok(found);
+        }
+    }
+
+    // .python-version file in project root.
+    if let Some(spec) = read_python_version_file(project_root)
+        && let Some(found) = match_spec(&interpreters, &spec)
+    {
+        return Ok(found);
+    }
+
+    // Default: prefer CPython, then highest version.
+    let mut sorted = interpreters;
+    sorted.sort_by(|a, b| {
+        let a_cpython = a.implementation == "cpython";
+        let b_cpython = b.implementation == "cpython";
+        b_cpython
+            .cmp(&a_cpython)
+            .then(b.version.cmp(&a.version))
+            .then(a.path.cmp(&b.path))
+    });
+    sorted.pop().ok_or(PythonError::NotFound)
+}
+
+fn match_spec(interpreters: &[Interpreter], spec: &str) -> Option<Interpreter> {
+    let spec = spec.trim();
+    // Exact path?
+    let as_path = PathBuf::from(spec);
+    if as_path.is_absolute()
+        && as_path.is_file()
+        && let Ok((implementation, version)) = query(&as_path)
+    {
+        return Some(Interpreter {
+            path: as_path,
+            version,
+            implementation,
+        });
+    }
+    // Version spec like "3.12" or "3"?
+    let wanted: Vec<u32> = spec.split('.').filter_map(|p| p.parse().ok()).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    interpreters
+        .iter()
+        .filter(|i| {
+            let v = [i.version.major, i.version.minor, i.version.patch];
+            wanted.iter().enumerate().all(|(idx, &w)| v[idx] == w)
+        })
+        .max_by(|a, b| a.version.cmp(&b.version))
+        .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_python_version_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_python_version_file(dir.path()), None);
+        std::fs::write(dir.path().join(".python-version"), "3.12\n").unwrap();
+        assert_eq!(
+            read_python_version_file(dir.path()).as_deref(),
+            Some("3.12")
+        );
+    }
+
+    #[test]
+    fn discover_finds_at_least_one_interpreter() {
+        // Test env always has python3; if not, skip rather than fail hard.
+        let found = discover();
+        if which_all("python3").is_empty() && which_all("python").is_empty() {
+            return;
+        }
+        assert!(!found.is_empty());
+        assert!(found.iter().all(|i| i.version.major >= 3));
+    }
+
+    #[test]
+    fn select_returns_interpreter() {
+        match select(Path::new("/nonexistent")) {
+            Ok(i) => assert!(i.path.is_file()),
+            Err(PythonError::NotFound) => {}
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+
+    #[test]
+    fn match_spec_by_version() {
+        let fake = vec![Interpreter {
+            path: PathBuf::from("/usr/bin/python3.11"),
+            version: Version {
+                major: 3,
+                minor: 11,
+                patch: 9,
+            },
+            implementation: "cpython".into(),
+        }];
+        assert!(match_spec(&fake, "3.11").is_some());
+        assert!(match_spec(&fake, "3.12").is_none());
+        assert!(match_spec(&fake, "bogus").is_none());
+    }
+}
