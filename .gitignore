@@ -28,3 +28,6 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 *.egg-info/
+
+# Local scratch/test projects for pyspace itself
+tmp/
