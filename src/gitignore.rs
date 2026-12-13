@@ -21,34 +21,6 @@ pub const ENTRIES: &[&str] = &[
 const BEGIN: &str = "# >>> pyspace >>>";
 const END: &str = "# <<< pyspace <<<";
 
-/// Per-package ignore patterns for known tools. Keys are normalized
-/// package names; the patterns are merged into the managed block when
-/// the package appears in `pyspace.lock`. This is curated data shipped
-/// with pyspace — packages themselves carry no ignore metadata.
-const PACKAGE_ENTRIES: &[(&str, &[&str])] = &[
-    // Streamlit reads `./streamlit/secrets.toml` (and credentials.toml
-    // for auth) relative to the app — both hold secrets.
-    (
-        "streamlit",
-        &["streamlit/secrets.toml", "streamlit/credentials.toml"],
-    ),
-];
-
-/// Ignore patterns contributed by `packages` (normalized names) via the
-/// built-in [`PACKAGE_ENTRIES`] registry.
-pub fn package_patterns(packages: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (pkg, patterns) in PACKAGE_ENTRIES {
-        if packages
-            .iter()
-            .any(|p| crate::pypi::normalize_name(p) == *pkg)
-        {
-            out.extend(patterns.iter().map(|s| (*s).to_string()));
-        }
-    }
-    out
-}
-
 /// Ensure `.gitignore` in `project_root` contains the managed block with
 /// all canonical entries plus `extras` (per-package and user-configured
 /// patterns). Returns the entries that were missing and have been added
@@ -204,13 +176,5 @@ mod tests {
         ensure(dir.path(), &[]).unwrap();
         let text = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
         assert!(!text.contains("streamlit/secrets.toml"));
-    }
-
-    #[test]
-    fn package_patterns_matches_normalized_names() {
-        // Names are normalized internally — case/underscore variants match.
-        let patterns = package_patterns(&["Streamlit".to_string()]);
-        assert!(patterns.contains(&"streamlit/secrets.toml".to_string()));
-        assert!(package_patterns(&["requests".to_string()]).is_empty());
     }
 }
