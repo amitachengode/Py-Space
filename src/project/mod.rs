@@ -34,6 +34,10 @@ pub struct PySpaceConfig {
     /// until PEP 735 dependency-groups support is added.
     #[serde(default, rename = "dev-dependencies")]
     pub dev_dependencies: Vec<String>,
+    /// Extra `.gitignore` patterns merged into the managed `# >>> pyspace >>>`
+    /// block (e.g. `gitignore = ["secrets.toml"]` under `[tool.pyspace]`).
+    #[serde(default)]
+    pub gitignore: Vec<String>,
 }
 
 /// The `[project]` table of a PEP 621 pyproject.toml.

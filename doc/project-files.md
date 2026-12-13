@@ -24,6 +24,9 @@ python = "3.12"            # interpreter spec for venv creation
 dev-dependencies = [
     "pytest>=8",
 ]
+gitignore = [              # extra patterns for the managed block
+    "my-secrets.env",
+]
 ```
 
 - `pyspace add`/`remove` edit this file with `toml_edit`, so comments and
@@ -32,6 +35,8 @@ dev-dependencies = [
   requested — group install support is not implemented yet.
 - `[tool.pyspace] python` is the preferred interpreter spec; it is
   overridden by `PYSPACE_PYTHON` and `--python`.
+- `[tool.pyspace] gitignore` adds extra patterns to the managed
+  `.gitignore` block (see below).
 
 ## `pyspace.lock`
 
@@ -89,8 +94,22 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+# per-package rules for locked deps, e.g.:
+# streamlit/secrets.toml
+# streamlit/credentials.toml
+# user patterns from [tool.pyspace] gitignore
 # <<< pyspace <<<
 ```
+
+The block has three layers:
+
+1. **Canonical entries** — the fixed Python-artifact list above.
+2. **Per-package rules** — a small built-in registry maps known packages
+   to patterns they need ignored (currently `streamlit` →
+   `streamlit/secrets.toml`, `streamlit/credentials.toml`). A pattern is
+   added only while that package is in `pyspace.lock`, and removed
+   automatically when it leaves the lockfile.
+3. **User patterns** — `[tool.pyspace] gitignore` in `pyproject.toml`.
 
 Rules:
 
