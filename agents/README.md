@@ -7,6 +7,7 @@ Docs that guide AI-agent sessions building Py-Space.
 - `rules/core/project.md` — what the project is, stack, layout, principles
 - `rules/rust/rust.md` — Rust/tooling conventions
 - `rules/workflow/vibecoding.md` — how agent sessions should operate
+- `rules/workflow/readme.md` — when and how to keep `README.md` updated
 - `instructions/INSTRUCTIONS.md` — **start here each session**: startup
   checklist, hard rules, definition of done
 - `instructions/prompt-selection.md` — how to pick the next prompt
