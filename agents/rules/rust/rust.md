@@ -40,6 +40,14 @@
 - Network-dependent tests must be marked `#[ignore]` or gated behind a feature;
   CI must pass offline.
 
+## Gotchas
+
+- The root `.gitignore` is Python-flavored and contains `venv/`, `env/` —
+  these match **any** directory with that name, including `src/venv/`.
+  Negations for `src/` module dirs live at the bottom of `.gitignore`.
+  When adding a new `src/` submodule, run `git check-ignore -v src/<mod>/`
+  before committing.
+
 ## Dependencies
 
 - Prefer versions published at least 7 days ago; pin exact versions in
