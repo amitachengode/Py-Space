@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 07 — Lockfile format & sync
 
@@ -34,8 +34,8 @@ to install exactly the locked set into `.venv`.
 
 ## Acceptance criteria
 
-- [ ] `pyspace lock && pyspace sync` on a test project installs a real package
+- [x] `pyspace lock && pyspace sync` on a test project installs a real package
       (e.g., `certifi` or `six`) importable inside `.venv`
-- [ ] Lockfile round-trips deterministically
-- [ ] Hash mismatch on download → hard error
-- [ ] `cargo clippy -- -D warnings` and `cargo test` clean
+- [x] Lockfile round-trips deterministically
+- [x] Hash mismatch on download → hard error
+- [x] `cargo clippy -- -D warnings` and `cargo test` clean

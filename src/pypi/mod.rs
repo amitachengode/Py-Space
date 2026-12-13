@@ -213,6 +213,34 @@ impl PyPiClient {
         let html = resp.text().await?;
         parse_simple_index(&html, &norm).map_err(|e| PyPiError::Parse(name.to_string(), e))
     }
+    /// Download a distribution file to `dest`, verifying sha256 when the
+    /// index provided one. Returns bytes written.
+    pub async fn download(
+        &self,
+        file: &DistFile,
+        dest: &std::path::Path,
+    ) -> Result<u64, PyPiError> {
+        let resp = self.get(&file.url).await?;
+        let bytes = resp.bytes().await?;
+
+        if let Some(expected) = &file.sha256 {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(&bytes);
+            let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if actual != *expected {
+                return Err(PyPiError::Parse(
+                    file.filename.clone(),
+                    format!("sha256 mismatch: expected {expected}, got {actual}"),
+                ));
+            }
+        }
+
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(dest, &bytes).await?;
+        Ok(bytes.len() as u64)
+    }
 }
 
 impl MetadataSource for PyPiClient {

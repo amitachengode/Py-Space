@@ -31,6 +31,9 @@ pub struct ResolvedPackage {
     pub version: String,
     /// Distribution files published for this version.
     pub files: Vec<DistFile>,
+    /// `Requires-Dist` entries for this version (best effort; may be empty
+    /// when the index doesn't expose per-version deps).
+    pub requires_dist: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -265,6 +268,10 @@ where
                             ResolvedPackage {
                                 version: version.clone(),
                                 files: meta.releases.get(&version).cloned().unwrap_or_default(),
+                                requires_dist: deps_of(&meta, &version)
+                                    .iter()
+                                    .map(|r| r.to_string())
+                                    .collect(),
                             },
                         );
                         pinned = true;

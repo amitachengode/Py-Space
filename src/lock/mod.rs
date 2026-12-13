@@ -1,0 +1,196 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::pypi::DistFile;
+use crate::resolve::Resolution;
+
+pub const LOCK_FILE: &str = "pyspace.lock";
+pub const LOCK_VERSION: u32 = 1;
+
+#[derive(Debug, Error)]
+pub enum LockError {
+    #[error("lockfile I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("failed to serialize lockfile: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("failed to parse lockfile: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("unsupported lockfile version {0} (expected {LOCK_VERSION})")]
+    UnsupportedVersion(u32),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Lockfile {
+    pub version: u32,
+    /// PEP 440 specifier the lock was resolved for, e.g. ">=3.9"
+    #[serde(default)]
+    pub requires_python: Option<String>,
+    #[serde(default)]
+    pub package: Vec<LockedPackage>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LockedPackage {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub requires_dist: Vec<String>,
+    #[serde(default)]
+    pub files: Vec<LockedFile>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LockedFile {
+    pub filename: String,
+    pub url: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub requires_python: Option<String>,
+    #[serde(default)]
+    pub packagetype: String,
+}
+
+impl From<&DistFile> for LockedFile {
+    fn from(f: &DistFile) -> Self {
+        Self {
+            filename: f.filename.clone(),
+            url: f.url.clone(),
+            sha256: f.sha256.clone(),
+            requires_python: f.requires_python.clone(),
+            packagetype: f.packagetype.clone(),
+        }
+    }
+}
+
+impl From<&LockedFile> for DistFile {
+    fn from(f: &LockedFile) -> Self {
+        Self {
+            filename: f.filename.clone(),
+            url: f.url.clone(),
+            sha256: f.sha256.clone(),
+            requires_python: f.requires_python.clone(),
+            packagetype: f.packagetype.clone(),
+        }
+    }
+}
+
+pub fn lock_path(project_root: &Path) -> PathBuf {
+    project_root.join(LOCK_FILE)
+}
+
+/// Build a lockfile from a resolution.
+pub fn from_resolution(resolution: &Resolution, requires_python: Option<String>) -> Lockfile {
+    let mut package: Vec<LockedPackage> = resolution
+        .packages
+        .iter()
+        .map(|(name, pkg)| LockedPackage {
+            name: name.clone(),
+            version: pkg.version.clone(),
+            requires_dist: pkg.requires_dist.clone(),
+            files: pkg.files.iter().map(LockedFile::from).collect(),
+        })
+        .collect();
+    package.sort_by(|a, b| a.name.cmp(&b.name));
+    Lockfile {
+        version: LOCK_VERSION,
+        requires_python,
+        package,
+    }
+}
+
+pub fn write(lock: &Lockfile, project_root: &Path) -> Result<PathBuf, LockError> {
+    let path = lock_path(project_root);
+    let text = toml::to_string_pretty(lock)?;
+    std::fs::write(&path, text).map_err(|e| LockError::Io {
+        path: path.clone(),
+        source: e,
+    })?;
+    Ok(path)
+}
+
+pub fn read(project_root: &Path) -> Result<Lockfile, LockError> {
+    let path = lock_path(project_root);
+    let text = std::fs::read_to_string(&path).map_err(|e| LockError::Io {
+        path: path.clone(),
+        source: e,
+    })?;
+    let lock: Lockfile = toml::from_str(&text)?;
+    if lock.version != LOCK_VERSION {
+        return Err(LockError::UnsupportedVersion(lock.version));
+    }
+    Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resolve::ResolvedPackage;
+    use std::collections::BTreeMap;
+
+    fn sample_resolution() -> Resolution {
+        let mut packages = BTreeMap::new();
+        packages.insert(
+            "requests".to_string(),
+            ResolvedPackage {
+                version: "2.9.2".into(),
+                requires_dist: vec!["urllib3<3".into()],
+                files: vec![DistFile {
+                    filename: "requests-2.9.2-py3-none-any.whl".into(),
+                    url: "https://files.pythonhosted.org/x".into(),
+                    sha256: Some("deadbeef".into()),
+                    requires_python: Some(">=3.8".into()),
+                    packagetype: "bdist_wheel".into(),
+                }],
+            },
+        );
+        Resolution { packages }
+    }
+
+    #[test]
+    fn roundtrip() {
+        let res = sample_resolution();
+        let lock = from_resolution(&res, Some(">=3.9".into()));
+
+        let dir = tempfile::tempdir().unwrap();
+        write(&lock, dir.path()).unwrap();
+        let back = read(dir.path()).unwrap();
+
+        assert_eq!(back.version, LOCK_VERSION);
+        assert_eq!(back.requires_python.as_deref(), Some(">=3.9"));
+        assert_eq!(back.package.len(), 1);
+        let pkg = &back.package[0];
+        assert_eq!(pkg.name, "requests");
+        assert_eq!(pkg.version, "2.9.2");
+        assert_eq!(pkg.requires_dist, ["urllib3<3"]);
+        assert_eq!(pkg.files[0].sha256.as_deref(), Some("deadbeef"));
+    }
+
+    #[test]
+    fn deterministic_serialization() {
+        let res = sample_resolution();
+        let lock = from_resolution(&res, None);
+        let a = toml::to_string_pretty(&lock).unwrap();
+        let b = toml::to_string_pretty(&lock).unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn rejects_wrong_version() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(LOCK_FILE),
+            "version = 99\n[[package]]\nname=\"x\"\nversion=\"1\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            read(dir.path()),
+            Err(LockError::UnsupportedVersion(99))
+        ));
+    }
+}
