@@ -6,7 +6,7 @@
 
 Let users declare `.gitignore` patterns that pyspace merges into the
 managed `# >>> pyspace >>>` block — globally per package and per
-project — so tool conventions (e.g. `streamlit/secrets.toml`) can be
+project — so tool conventions (e.g. an app's secrets file) can be
 ignored without hand-editing `.gitignore`.
 
 ## Context
@@ -20,7 +20,7 @@ package knowledge in *user* config files:
 
   ```toml
   [gitignore]
-  streamlit = ["streamlit/secrets.toml", "streamlit/credentials.toml"]
+  myapp = ["myapp/secrets.toml", "myapp/credentials.toml"]
   ```
 
 - Per project: `[tool.pyspace] gitignore = [...]` in `pyproject.toml`

@@ -5,7 +5,7 @@
 //!
 //! ```toml
 //! [gitignore]
-//! streamlit = ["streamlit/secrets.toml", "streamlit/credentials.toml"]
+//! myapp = ["myapp/secrets.toml", "myapp/credentials.toml"]
 //! ```
 
 use std::collections::BTreeMap;
@@ -73,12 +73,12 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(
             &path,
-            "[gitignore]\nStreamlit = [\"secrets.toml\"]\nrequests = [\".netrc\"]\n",
+            "[gitignore]\nMy_App = [\"secrets.toml\"]\nrequests = [\".netrc\"]\n",
         )
         .unwrap();
         let cfg = load_from(&path);
         assert_eq!(
-            cfg.gitignore.get("streamlit"),
+            cfg.gitignore.get("my-app"),
             Some(&vec!["secrets.toml".to_string()])
         );
         assert_eq!(

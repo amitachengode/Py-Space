@@ -171,10 +171,10 @@ mod tests {
     #[test]
     fn extras_drop_when_package_removed() {
         let dir = tempfile::tempdir().unwrap();
-        let extras = vec!["streamlit/secrets.toml".to_string()];
+        let extras = vec!["myapp/state/secrets.env".to_string()];
         ensure(dir.path(), &extras).unwrap();
         ensure(dir.path(), &[]).unwrap();
         let text = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
-        assert!(!text.contains("streamlit/secrets.toml"));
+        assert!(!text.contains("myapp/state/secrets.env"));
     }
 }
