@@ -31,3 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   extras propagation — offline-testable via `MetadataSource`
 - `pyspace lock` now resolves project dependencies and prints the pin set
   (lockfile writing lands next)
+- `pyspace.lock` TOML lockfile format (v1) with per-package files, hashes,
+  and requires-dist
+- `pyspace sync` — installs locked wheels into `.venv` site-packages:
+  download with sha256 verification, cache dir reuse, `.data/` scheme
+  routing (purelib/platlib/scripts), INSTALLER provenance marker

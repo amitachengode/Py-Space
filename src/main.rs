@@ -1,4 +1,6 @@
 mod cli;
+mod install;
+mod lock;
 mod project;
 mod pypi;
 mod python;
@@ -66,7 +68,47 @@ async fn main() -> Result<()> {
         }
         Commands::Add(args) => cli::stub("add", &args),
         Commands::Remove(args) => cli::stub("remove", &args),
-        Commands::Sync(args) => cli::stub("sync", &args),
+        Commands::Sync(args) => {
+            let cwd = std::env::current_dir()?;
+            let root = project::find_project_root(&cwd)?;
+            if !venv::exists(&root) {
+                anyhow::bail!("no .venv found — run `pyspace venv` first");
+            }
+            let lockfile = lock::read(&root)?;
+            if args.dry_run {
+                println!("would install {} packages:", lockfile.package.len());
+                for pkg in &lockfile.package {
+                    println!("  {} == {}", pkg.name, pkg.version);
+                }
+                return Ok(());
+            }
+            let venv_root = venv::venv_path(&root);
+            let site_packages = install::site_packages(&venv_root)?;
+            let venv_bin = venv_root.join("bin");
+            let client = pypi::PyPiClient::new(None)?;
+            let cache_dir = dirs_cache_dir().join("wheels");
+            let mut installed = 0;
+            for pkg in &lockfile.package {
+                let dists: Vec<pypi::DistFile> =
+                    pkg.files.iter().map(pypi::DistFile::from).collect();
+                let dist = install::select_dist(&dists)
+                    .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
+                if dist.packagetype != "bdist_wheel" {
+                    anyhow::bail!(
+                        "{} has no wheel (only sdist) — sdist support is prompt 11",
+                        pkg.name
+                    );
+                }
+                let wheel = install::fetch(&client, dist, &cache_dir).await?;
+                install::install_wheel(&wheel, &site_packages, &venv_bin)?;
+                installed += 1;
+            }
+            println!(
+                "Installed {installed} packages into {}",
+                site_packages.display()
+            );
+            Ok(())
+        }
         Commands::Run(args) => cli::run_stub(&args),
         Commands::Venv(args) => {
             let cwd = std::env::current_dir()?;
@@ -105,9 +147,15 @@ async fn main() -> Result<()> {
             let mut reqs = project.project.dependencies.clone();
             reqs.extend(project.pyspace.dev_dependencies.iter().cloned());
             let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
-            println!("resolved {} packages:", resolution.packages.len());
-            for (name, pkg) in &resolution.packages {
-                println!("  {name} == {} ({} files)", pkg.version, pkg.files.len());
+            let lockfile = lock::from_resolution(&resolution, None);
+            let path = lock::write(&lockfile, &root)?;
+            println!(
+                "Wrote {} with {} packages",
+                path.display(),
+                lockfile.package.len()
+            );
+            for pkg in &lockfile.package {
+                println!("  {} == {}", pkg.name, pkg.version);
             }
             Ok(())
         }
@@ -159,4 +207,13 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// Global cache root: `$XDG_CACHE_HOME/pyspace` or `~/.cache/pyspace`.
+fn dirs_cache_dir() -> std::path::PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("pyspace")
 }
