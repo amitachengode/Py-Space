@@ -26,3 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PEP 503 name normalization, retry/backoff, `MetadataSource` trait for
   resolver testing, sha256-verified download plumbing (installer TODO)
 - `pyspace info <pkg>` — show package versions and file metadata from the index
+- `src/resolve` module: PEP 508 requirement parsing (pep508_rs), marker
+  evaluation, DFS resolver with backtracking, requires-python filtering,
+  extras propagation — offline-testable via `MetadataSource`
+- `pyspace lock` now resolves project dependencies and prints the pin set
+  (lockfile writing lands next)
