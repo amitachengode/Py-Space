@@ -21,6 +21,7 @@ Docs that guide AI-agent sessions building Py-Space.
 - `prompts/core/` — core subsystems (manifest → interpreter → venv → PyPI →
   resolver → lock/install; roughly dependency-ordered)
 - `prompts/features/` — user-facing commands and later enhancements
+  (08 cache, 09 add/remove, 10 run, 11 sdist, 12 gitignore management)
 
 ## How to use
 
