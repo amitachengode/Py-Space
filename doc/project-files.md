@@ -98,10 +98,21 @@ __pycache__/
 # <<< pyspace <<<
 ```
 
-The block has two layers:
+The block has three layers:
 
 1. **Canonical entries** — the fixed Python-artifact list above.
-2. **User patterns** — `[tool.pyspace] gitignore` in `pyproject.toml`.
+2. **Global per-package rules** — `$XDG_CONFIG_HOME/pyspace/config.toml`
+   (fallback `~/.config/pyspace/config.toml`):
+
+   ```toml
+   [gitignore]
+   streamlit = ["streamlit/secrets.toml", "streamlit/credentials.toml"]
+   ```
+
+   A package's patterns are added only while it is in `pyspace.lock`,
+   and dropped when it leaves the lockfile. Package names are
+   case/underscore-insensitive.
+3. **Project patterns** — `[tool.pyspace] gitignore` in `pyproject.toml`.
 
 Rules:
 
