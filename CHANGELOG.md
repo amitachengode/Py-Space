@@ -42,3 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace add`/`remove` — toml_edit-based manifest updates (deps +
   `[tool.pyspace] dev-dependencies`), re-lock and sync; sync now
   uninstalls packages absent from the lockfile; `add --dry-run`
+- `pyspace run <cmd>` — executes inside `.venv` (PATH + VIRTUAL_ENV),
+  exit-code passthrough, console-script wrappers generated at install
+  time from entry_points.txt
