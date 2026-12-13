@@ -352,7 +352,7 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         let dist = install::select_dist(&dists, &interpreter)
             .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
         let wheel = if dist.packagetype == "bdist_wheel" {
-            install::fetch(&client, dist, &cache_dir).await?
+            install::fetch(&client, dist, &cache_dir, &pkg.name).await?
         } else {
             // sdist → PEP 517 build into a wheel first.
             println!("  building {} from sdist", pkg.name);
@@ -362,13 +362,14 @@ async fn sync_project(dry_run: bool) -> Result<()> {
                 &cache_dir,
                 &cache::root().join("build"),
                 &interpreter,
+                &pkg.name,
             )
             .await
             .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?
         };
         install::install_wheel(&wheel, &site_packages, &venv_bin)
             .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
-        println!("{} {} == {}", ui::ok("[+]"), pkg.name, pkg.version);
+        println!("[{}] {} == {}", ui::ok("+"), pkg.name, pkg.version);
     }
 
     // Uninstall anything in site-packages that is not in the lockfile.
@@ -379,7 +380,7 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         .collect();
     for name in install::installed_packages(&site_packages)? {
         if !locked.contains(&name) && install::uninstall(&site_packages, &venv_bin, &name)? {
-            println!("{} {name}", ui::err("[-]"));
+            println!("[{}] {name}", ui::err("-"));
         }
     }
     Ok(())

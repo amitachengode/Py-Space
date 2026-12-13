@@ -213,9 +213,10 @@ impl PyPiClient {
         &self,
         file: &DistFile,
         dest: &std::path::Path,
+        label: &str,
     ) -> Result<u64, PyPiError> {
         let mut resp = self.get(&file.url).await?;
-        let pb = download_bar(file, resp.content_length());
+        let pb = download_bar(label, resp.content_length());
 
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -237,12 +238,7 @@ impl PyPiClient {
             pb.set_position(downloaded);
         }
         pb.finish_and_clear();
-        println!(
-            "{} {} ({} bytes)",
-            crate::ui::ok("[+]"),
-            file.filename,
-            downloaded
-        );
+        println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
 
         if let (Some(expected), Some(h)) = (&file.sha256, hasher) {
             use sha2::Digest;
@@ -260,7 +256,7 @@ impl PyPiClient {
 
 /// Progress bar for a single file download. Hidden when stderr isn't a
 /// terminal (piped output, CI logs).
-fn download_bar(file: &DistFile, total: Option<u64>) -> indicatif::ProgressBar {
+fn download_bar(label: &str, total: Option<u64>) -> indicatif::ProgressBar {
     use std::io::IsTerminal;
     let (pb, template) = match total {
         Some(n) => (
@@ -277,7 +273,7 @@ fn download_bar(file: &DistFile, total: Option<u64>) -> indicatif::ProgressBar {
             .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar())
             .progress_chars("--"),
     );
-    pb.set_message(file.filename.clone());
+    pb.set_message(label.to_string());
     if !std::io::stderr().is_terminal() {
         pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
     }
