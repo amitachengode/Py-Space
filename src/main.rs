@@ -132,7 +132,7 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             println!(
-                "Removed `{}` ({} entr{} )",
+                "Removed `{}` ({} entr{})",
                 args.package,
                 removed,
                 if removed == 1 { "y" } else { "ies" }
@@ -316,9 +316,6 @@ async fn lock_project() -> Result<()> {
         path.display(),
         lockfile.package.len()
     );
-    for pkg in &lockfile.package {
-        println!("  {} == {}", pkg.name, pkg.version);
-    }
     Ok(())
 }
 
@@ -350,7 +347,6 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         })
         .or_else(|| python::select_with(&root, None).ok())
         .ok_or_else(|| anyhow::anyhow!("no interpreter for install"))?;
-    let mut installed = 0;
     for pkg in &lockfile.package {
         let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
         let dist = install::select_dist(&dists, &interpreter)
@@ -372,8 +368,7 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         };
         install::install_wheel(&wheel, &site_packages, &venv_bin)
             .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
-        println!("{}", ui::ok(format!("[+] {} == {}", pkg.name, pkg.version)));
-        installed += 1;
+        println!("{} {} == {}", ui::ok("[+]"), pkg.name, pkg.version);
     }
 
     // Uninstall anything in site-packages that is not in the lockfile.
@@ -382,19 +377,10 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         .iter()
         .map(|p| pypi::normalize_name(&p.name))
         .collect();
-    let mut removed = 0;
     for name in install::installed_packages(&site_packages)? {
         if !locked.contains(&name) && install::uninstall(&site_packages, &venv_bin, &name)? {
-            removed += 1;
-            println!("{}", ui::err(format!("[-] {name}")));
+            println!("{} {name}", ui::err("[-]"));
         }
     }
-    if removed > 0 {
-        println!("Uninstalled {removed} package(s)");
-    }
-    println!(
-        "Installed {installed} packages into {}",
-        site_packages.display()
-    );
     Ok(())
 }
