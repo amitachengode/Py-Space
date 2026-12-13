@@ -27,7 +27,7 @@ Read this file first, every session. It tells you how to work in this repo.
   report — do not silently deviate.
 - Never write secrets, tokens, or credentials into the repo.
 - Network calls in tests are forbidden unless `#[ignore]`d; `cargo test` must
-  pass offline.
+  pass offline — full policy in `instructions/testing.md`.
 
 ## Definition of done
 
