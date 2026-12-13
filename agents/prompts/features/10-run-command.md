@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 10 — `pyspace run`
 
@@ -27,10 +27,10 @@ project context.
 
 ## Acceptance criteria
 
-- [ ] `pyspace run python -c 'import sys; print(sys.prefix)'` prints `.venv`
+- [x] `pyspace run python -c 'import sys; print(sys.prefix)'` prints `.venv`
       path
-- [ ] `pyspace run <installed-console-script>` works (e.g., a package that
+- [x] `pyspace run <installed-console-script>` works (e.g., a package that
       ships an entry point)
-- [ ] Child exit codes propagate
-- [ ] Missing venv → actionable error message
-- [ ] `cargo clippy -- -D warnings` clean
+- [x] Child exit codes propagate
+- [x] Missing venv → actionable error message
+- [x] `cargo clippy -- -D warnings` clean

@@ -116,12 +116,3 @@ pub enum CacheAction {
     /// Show cache contents summary
     Status,
 }
-
-/// `run` prints usage-style help instead of a debug dump.
-pub fn run_stub(args: &RunArgs) -> anyhow::Result<()> {
-    println!(
-        "`pyspace run` is not implemented yet.\nWould run: {}",
-        args.command.join(" ")
-    );
-    Ok(())
-}
