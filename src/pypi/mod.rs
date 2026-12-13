@@ -39,13 +39,20 @@ pub struct DistFile {
 }
 
 /// All known versions of a package plus per-version files.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PackageMetadata {
     pub name: String,
     /// version string -> files published for it
     pub releases: BTreeMap<String, Vec<DistFile>>,
     /// `Requires-Dist` entries for the latest version (JSON API only).
     pub requires_dist: Vec<String>,
+    /// version string -> `Requires-Dist` for that version.
+    ///
+    /// PyPI's JSON API only exposes dependency metadata for the *latest*
+    /// version, so [`PyPiClient`] fills this with at most one entry. Mock
+    /// sources in tests can populate every version. The resolver treats a
+    /// missing entry as "no dependency info" (leaf package).
+    pub requires_dist_by_version: BTreeMap<String, Vec<String>>,
 }
 
 /// Abstraction over package metadata sources so the resolver can be tested
@@ -184,10 +191,18 @@ impl PyPiClient {
             releases.insert(version, dists);
         }
 
+        let latest = body.info.version.clone();
+        let requires_dist = body.info.requires_dist.unwrap_or_default();
+        let mut requires_dist_by_version = BTreeMap::new();
+        if let Some(v) = latest {
+            requires_dist_by_version.insert(v, requires_dist.clone());
+        }
+
         Ok(PackageMetadata {
             name: body.info.name,
             releases,
-            requires_dist: body.info.requires_dist.unwrap_or_default(),
+            requires_dist,
+            requires_dist_by_version,
         })
     }
 
@@ -217,6 +232,7 @@ struct JsonResponse {
 #[derive(Debug, Deserialize)]
 struct JsonInfo {
     name: String,
+    version: Option<String>,
     #[serde(default)]
     requires_dist: Option<Vec<String>>,
 }
@@ -333,6 +349,7 @@ fn parse_simple_index(html: &str, page_url_name: &str) -> Result<PackageMetadata
         name: page_url_name.to_string(),
         releases,
         requires_dist: Vec::new(),
+        requires_dist_by_version: BTreeMap::new(),
     })
 }
 

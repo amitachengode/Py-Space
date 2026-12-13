@@ -2,6 +2,7 @@ mod cli;
 mod project;
 mod pypi;
 mod python;
+mod resolve;
 mod venv;
 
 use anyhow::Result;
@@ -94,7 +95,22 @@ async fn main() -> Result<()> {
             println!("Venv python: {}", v.python.display());
             Ok(())
         }
-        Commands::Lock(args) => cli::stub("lock", &args),
+        Commands::Lock(args) => {
+            let _ = args;
+            let cwd = std::env::current_dir()?;
+            let project = project::load(&cwd)?;
+            let root = project::find_project_root(&cwd)?;
+            let interpreter = python::select_with(&root, project.pyspace.python.as_deref())?;
+            let client = pypi::PyPiClient::new(None)?;
+            let mut reqs = project.project.dependencies.clone();
+            reqs.extend(project.pyspace.dev_dependencies.iter().cloned());
+            let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
+            println!("resolved {} packages:", resolution.packages.len());
+            for (name, pkg) in &resolution.packages {
+                println!("  {name} == {} ({} files)", pkg.version, pkg.files.len());
+            }
+            Ok(())
+        }
         Commands::Python(args) => {
             let _ = args;
             let interpreters = python::discover();

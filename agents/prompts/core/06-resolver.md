@@ -1,4 +1,4 @@
-# STATUS: pending
+# STATUS: done
 
 # Prompt 06 — Dependency resolver
 
@@ -30,8 +30,8 @@ version, resolve a consistent set of pinned versions honoring
 
 ## Acceptance criteria
 
-- [ ] Unit tests: simple chains, version conflicts, `requires-python`
+- [x] Unit tests: simple chains, version conflicts, `requires-python`
       filtering, markers, extras — all offline with mock metadata provider
       (define a `MetadataSource` trait so tests don't hit network)
-- [ ] Resolution is deterministic (same input → same output)
-- [ ] `cargo clippy -- -D warnings` and `cargo test` clean
+- [x] Resolution is deterministic (same input → same output)
+- [x] `cargo clippy -- -D warnings` and `cargo test` clean
