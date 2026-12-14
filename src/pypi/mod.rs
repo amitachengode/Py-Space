@@ -214,9 +214,10 @@ impl PyPiClient {
         file: &DistFile,
         dest: &std::path::Path,
         label: &str,
+        mp: Option<&indicatif::MultiProgress>,
     ) -> Result<u64, PyPiError> {
         let mut resp = self.get(&file.url).await?;
-        let pb = download_bar(label, resp.content_length());
+        let pb = download_bar(label, resp.content_length(), mp);
 
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -256,7 +257,11 @@ impl PyPiClient {
 
 /// Progress bar for a single file download. Hidden when stderr isn't a
 /// terminal (piped output, CI logs).
-fn download_bar(label: &str, total: Option<u64>) -> indicatif::ProgressBar {
+fn download_bar(
+    label: &str,
+    total: Option<u64>,
+    mp: Option<&indicatif::MultiProgress>,
+) -> indicatif::ProgressBar {
     use std::io::IsTerminal;
     let (pb, template) = match total {
         Some(n) => (
@@ -277,7 +282,10 @@ fn download_bar(label: &str, total: Option<u64>) -> indicatif::ProgressBar {
     if !std::io::stderr().is_terminal() {
         pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
     }
-    pb
+    match mp {
+        Some(m) => m.add(pb),
+        None => pb,
+    }
 }
 
 fn json_response_to_metadata(body: JsonResponse) -> PackageMetadata {
