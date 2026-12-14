@@ -92,7 +92,24 @@ pub struct LockArgs {
 pub struct ShowArgs {}
 
 #[derive(Args, Debug)]
-pub struct PythonArgs {}
+pub struct PythonArgs {
+    #[command(subcommand)]
+    pub action: Option<PythonAction>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PythonAction {
+    /// Install a standalone CPython build (e.g. `3.12` or `3.12.1`)
+    Install {
+        /// Version spec: `3`, `3.12`, or `3.12.1`
+        version: String,
+    },
+    /// Pin this project to a Python version (writes `.python-version`)
+    Use {
+        /// Version spec: `3`, `3.12`, or `3.12.1`
+        version: String,
+    },
+}
 
 #[derive(Args, Debug)]
 pub struct InfoArgs {

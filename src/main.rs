@@ -213,22 +213,70 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Lock(_args) => lock_project().await,
-        Commands::Python(args) => {
-            let _ = args;
-            let interpreters = python::discover();
-            if interpreters.is_empty() {
-                println!("No Python interpreters found.");
+        Commands::Python(args) => match args.action {
+            Some(cli::PythonAction::Install { version }) => {
+                let spec = python::install::parse_spec(&version).ok_or_else(|| {
+                    anyhow::anyhow!("invalid version spec `{version}` — use e.g. `3.12`")
+                })?;
+                let i = python::install::install(spec).await?;
+                println!(
+                    "installed {} {} ({})",
+                    i.implementation,
+                    i.version,
+                    i.path.display()
+                );
+                Ok(())
             }
-            for i in &interpreters {
-                println!("{}  {}  {}", i.version, i.implementation, i.path.display());
+            Some(cli::PythonAction::Use { version }) => {
+                let spec = python::install::parse_spec(&version).ok_or_else(|| {
+                    anyhow::anyhow!("invalid version spec `{version}` — use e.g. `3.12`")
+                })?;
+                let matches_spec = |i: &python::Interpreter| match spec {
+                    python::install::Spec::Major(a) => i.version.major == a,
+                    python::install::Spec::Minor(a, b) => {
+                        i.version.major == a && i.version.minor == b
+                    }
+                    python::install::Spec::Patch(a, b, c) => {
+                        i.version.major == a && i.version.minor == b && i.version.patch == c
+                    }
+                };
+                let found = python::discover()
+                    .into_iter()
+                    .filter(matches_spec)
+                    .max_by_key(|i| i.version.clone());
+                let Some(i) = found else {
+                    return Err(anyhow::anyhow!(
+                        "no interpreter matching `{version}` found — try `pyspace python install {version}`"
+                    ));
+                };
+                let cwd = std::env::current_dir()?;
+                let root = project::find_project_root(&cwd).unwrap_or(cwd);
+                let pin = format!("{}.{}", i.version.major, i.version.minor);
+                std::fs::write(root.join(".python-version"), format!("{pin}\n"))?;
+                println!(
+                    "pinned {} to {} ({})",
+                    root.display(),
+                    pin,
+                    i.path.display()
+                );
+                Ok(())
             }
-            let cwd = std::env::current_dir()?;
-            match python::select(&cwd) {
-                Ok(sel) => println!("selected: {} ({})", sel.path.display(), sel.version),
-                Err(e) => println!("selected: none ({e})"),
+            None => {
+                let interpreters = python::discover();
+                if interpreters.is_empty() {
+                    println!("No Python interpreters found.");
+                }
+                for i in &interpreters {
+                    println!("{}  {}  {}", i.version, i.implementation, i.path.display());
+                }
+                let cwd = std::env::current_dir()?;
+                match python::select(&cwd) {
+                    Ok(sel) => println!("selected: {} ({})", sel.path.display(), sel.version),
+                    Err(e) => println!("selected: none ({e})"),
+                }
+                Ok(())
             }
-            Ok(())
-        }
+        },
         Commands::Info(args) => {
             use pypi::MetadataSource;
             let client = pypi::PyPiClient::new(args.index_url.clone())?

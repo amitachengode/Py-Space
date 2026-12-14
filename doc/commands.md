@@ -21,11 +21,26 @@ Print project name, version, root, manifest path, configured Python, and
 all dependency groups (`dependencies`, `optional-dependencies`,
 `dev-dependencies`). Must be run inside a project.
 
-## `pyspace python`
+## `pyspace python [install <spec>] [use <spec>]`
 
-List discovered interpreters (version, implementation, path) and which one
-is currently selected. Discovery covers PATH (`python3`, `python`,
-`python3.x`), `~/.pyenv/versions/*`, and uv's Python directory.
+Bare `pyspace python` lists discovered interpreters (version,
+implementation, path) and which one is currently selected. Discovery
+covers PATH (`python3`, `python`, `python3.x`), `~/.pyenv/versions/*`,
+uv's Python directory, and pyspace-managed installs.
+
+- `python install <spec>` — download a standalone CPython build from
+  [python-build-standalone](https://github.com/astral-sh/python-build-standalone)
+  into `~/.local/share/pyspace/python/` (`$XDG_DATA_HOME` aware).
+  Spec is `3`, `3.12`, or `3.12.1`; the newest matching release is used.
+  Re-running for an installed version is a no-op. Linux x86_64/aarch64
+  and macOS arm64/x86_64 supported; Windows is not yet.
+- `python use <spec>` — pin the project by writing `.python-version`
+  (`major.minor`) after verifying a matching interpreter exists. Errors
+  with a hint to `python install` when nothing matches.
+
+Selection precedence everywhere: explicit spec (`--python` flag or
+`[tool.pyspace] python`) → `PYSPACE_PYTHON` → `.python-version` →
+highest version.
 
 ## `pyspace venv [--python <spec>] [--clear]`
 
