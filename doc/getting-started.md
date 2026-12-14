@@ -42,13 +42,22 @@ pyspace cache status           # inspect ~/.cache/pyspace
 
 `pyspace venv` picks an interpreter in this order:
 
-1. `PYSPACE_PYTHON` environment variable (a path or spec like `3.12`)
-2. `.python-version` file in the project (written by `pyspace init`)
-3. The selected default: CPython, highest version found on PATH,
-   `~/.pyenv/versions/*`, or uv's Python directory
+1. Explicit spec — `pyspace venv --python 3.12` or `[tool.pyspace] python`
+   in `pyproject.toml`
+2. `PYSPACE_PYTHON` environment variable (a path or spec like `3.12`)
+3. `.python-version` file in the project
+4. The selected default: CPython, highest version found
 
-`pyspace venv --python 3.12` overrides for that invocation; `pyspace venv
---clear` recreates the environment from scratch.
+Need a version that isn't installed? pyspace can fetch standalone
+builds itself:
+
+```sh
+pyspace python install 3.12    # download into ~/.local/share/pyspace/python
+pyspace python use 3.12        # pin this project via .python-version
+pyspace venv --clear           # recreate .venv on the pinned version
+```
+
+`pyspace venv --clear` recreates the environment from scratch.
 
 ## Where things live
 
@@ -60,6 +69,8 @@ pyspace cache status           # inspect ~/.cache/pyspace
 | `.venv/` | The project virtualenv (`--without-pip`) |
 | `.pyspace/venv.json` | Which interpreter built `.venv` |
 | `~/.cache/pyspace/` | Global cache: wheels, index metadata, build envs |
+| `~/.local/share/pyspace/python/` | Managed interpreters (`python install`) |
+| `~/.config/pyspace/config.toml` | Global config, incl. per-package gitignore rules |
 | `.gitignore` | Managed `# >>> pyspace >>>` block (see below) |
 
 `.venv/`, `__pycache__/`, `*.py[cod]`, `.pyspace/`, `*.egg-info/` and common

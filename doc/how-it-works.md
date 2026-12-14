@@ -14,15 +14,18 @@ pyspace is doing. Implementation lives in `src/`:
 | `install` | Wheel download/verify/extract into site-packages |
 | `build` | PEP 517 sdist → wheel builds |
 | `cache` | Global cache at `~/.cache/pyspace` |
+| `config` | Global config at `~/.config/pyspace/config.toml` |
 | `gitignore` | Managed `.gitignore` block |
 
 ## Interpreter discovery
 
 `pyspace python` reports every interpreter found on PATH
-(`python3`, `python`, `python3.x`), under `~/.pyenv/versions/`, and in uv's
-Python install dir. Each is queried with `sys.implementation` /
-`version_info`. Selection precedence: `PYSPACE_PYTHON` → `.python-version`
-→ `[tool.pyspace] python` → CPython / highest version.
+(`python3`, `python`, `python3.x`), under `~/.pyenv/versions/`, in uv's
+Python install dir, and in pyspace's managed dir
+(`~/.local/share/pyspace/python`, populated by `pyspace python install`).
+Each is queried with `sys.implementation` / `version_info`. Selection
+precedence: explicit spec (`--python` or `[tool.pyspace] python`) →
+`PYSPACE_PYTHON` → `.python-version` → CPython / highest version.
 
 ## Resolution
 
@@ -54,8 +57,11 @@ for non-latest pins.
 ## Wheel installs
 
 `pyspace sync` reads `pyspace.lock`, picks the best distribution file per
-package (wheel preferred), downloads it hash-verified into the wheel
-cache, and extracts it directly into `.venv/lib/pythonX.Y/site-packages`
+package (wheel tags are matched against the interpreter — wrong-platform
+wheels are skipped in favor of an sdist when needed), skips packages
+whose `{name}-{version}.dist-info` already exists in site-packages,
+downloads the rest hash-verified into the wheel cache with a progress
+bar, and extracts them into `.venv/lib/pythonX.Y/site-packages`
 — including `.data/{scheme}` routing and console scripts generated from
 `entry_points.txt` into `.venv/bin`. Afterwards, anything in
 site-packages not present in the lockfile is uninstalled.
