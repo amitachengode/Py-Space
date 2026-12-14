@@ -363,6 +363,16 @@ pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::
 
 /// List installed package names by scanning `.dist-info` dirs.
 /// Returns normalized names (version part stripped).
+/// True when `site-packages` already has `{name}-{version}.dist-info`
+/// for the normalized package name. A false negative just means we
+/// reinstall — never a correctness issue.
+pub fn is_installed(site_packages: &Path, name: &str, version: &str) -> bool {
+    let norm = crate::pypi::normalize_name(name).replace('-', "_");
+    site_packages
+        .join(format!("{norm}-{version}.dist-info"))
+        .is_dir()
+}
+
 pub fn installed_packages(site_packages: &Path) -> std::io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(site_packages)? {
@@ -400,6 +410,17 @@ mod tests {
             },
             implementation: "cpython".into(),
         }
+    }
+
+    #[test]
+    fn is_installed_checks_dist_info_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path();
+        assert!(!is_installed(site, "typing-extensions", "4.16.0"));
+        std::fs::create_dir(site.join("typing_extensions-4.16.0.dist-info")).unwrap();
+        assert!(is_installed(site, "typing-extensions", "4.16.0"));
+        // Wrong version → not installed.
+        assert!(!is_installed(site, "typing-extensions", "4.15.0"));
     }
 
     #[test]

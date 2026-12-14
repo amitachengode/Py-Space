@@ -425,9 +425,16 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         None => println!("{line}"),
     };
 
+    let mut installed = 0usize;
     for pkg in &lockfile.package {
         if let Some(pb) = &pkg_pb {
             pb.set_message(pkg.name.clone());
+        }
+        if install::is_installed(&site_packages, &pkg.name, &pkg.version) {
+            if let Some(pb) = &pkg_pb {
+                pb.inc(1);
+            }
+            continue;
         }
         let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
         let dist = install::select_dist(&dists, &interpreter)
@@ -454,10 +461,14 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         if let Some(pb) = &pkg_pb {
             pb.inc(1);
         }
+        installed += 1;
         print_line(format!("[{}] {} == {}", ui::ok("+"), pkg.name, pkg.version));
     }
     if let Some(pb) = &pkg_pb {
         pb.finish_and_clear();
+    }
+    if installed == 0 && !lockfile.package.is_empty() {
+        println!("all {} packages up to date", lockfile.package.len());
     }
 
     // Uninstall anything in site-packages that is not in the lockfile.
