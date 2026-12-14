@@ -52,3 +52,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - managed `.gitignore` block (`# >>> pyspace >>>`) covering `.venv/`,
   `__pycache__/`, `*.py[cod]`, `.pyspace/`, egg-info and tool caches —
   ensured by `init`, `venv`, and `sync`; user content preserved
+- Wheel platform-tag filtering — python/abi/platform tags (incl.
+  compressed tag sets and abi3 forward-compat) are matched against the
+  target interpreter, falling back to sdist when no wheel fits
+- Terminal progress bars: per-file download bars and a package-level
+  install bar via `MultiProgress`, plus `[+]`/`[-]` markers (TTY only)
+- `sync` skips packages whose `{name}-{version}.dist-info` already
+  exists; reports `all N packages up to date` when nothing to do
+- `add`/`remove`/`sync`/`run` create `.venv` automatically when missing
+- Resolver excludes pre-releases unless the specifier allows them
+  (pip semantics)
+- `add`/`remove` roll back the manifest edit when lock or sync fails,
+  and validate requirement syntax before writing
+- `pyspace python install <spec>` / `pyspace python use <spec>` —
+  standalone CPython builds from python-build-standalone managed under
+  `~/.local/share/pyspace/python`, with per-project `.python-version`
+  pinning
+- `init` pins `.python-version` to the interpreter that would actually
+  be selected instead of a hardcoded `3.12`
+- `.gitignore` extras: `[tool.pyspace] gitignore` project patterns and
+  per-package rules from `~/.config/pyspace/config.toml` `[gitignore]`
+  (applied while the package is locked)
+- Tag-triggered GitHub release workflow (`.github/workflows/release.yml`)
+  building binaries for Linux/macOS/Windows on `v*` tag pushes

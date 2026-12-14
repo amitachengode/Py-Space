@@ -9,18 +9,22 @@ A fast Python project and environment manager written in Rust — inspired by
 ## Features
 
 - `pyproject.toml`-compatible project management (`init`, `show`, `add`, `remove`)
-- Python interpreter discovery (`python`) and `.venv` creation (`venv`)
+- Python interpreter discovery (`python`), managed standalone installs
+  (`python install`/`use`), and `.venv` creation (`venv`)
 - PEP 508 dependency resolution and a TOML lockfile (`lock`)
-- Wheel installs into `.venv` plus PEP 517 sdist builds (`sync`)
+- Wheel installs into `.venv` — platform-tag aware, skip-if-installed —
+  plus PEP 517 sdist builds (`sync`)
 - `pyspace run` to execute commands inside the project environment
 - Global package cache for wheels, metadata, and build environments (`cache`)
-- Managed `.gitignore` block for Python artifacts
+- Managed `.gitignore` block plus per-package ignore rules via global
+  config (`~/.config/pyspace/config.toml`) and `[tool.pyspace] gitignore`
+- Terminal progress bars for downloads and installs
 
 ## Roadmap
 
 - Parallel downloads/installs, `uv.lock`-style content hashing
 - Editable installs, `pyspace remove` without full re-sync
-- `pip`-style constraint files, `--python` pinning in `pyproject.toml`
+- Windows support for managed Python installs, `python uninstall`
 
 ## Install
 
@@ -49,7 +53,7 @@ pyspace run python -c "import requests; print(requests.__version__)"
 | `pyspace sync` | Install locked dependencies into `.venv` |
 | `pyspace run <cmd>` | Run a command inside the environment |
 | `pyspace show` | Show project manifest info |
-| `pyspace python` | List discovered Python interpreters |
+| `pyspace python` | List interpreters; `install`/`use` manage versions |
 | `pyspace info <pkg>` | Show package metadata from PyPI |
 | `pyspace cache clean/status` | Manage the global package cache |
 

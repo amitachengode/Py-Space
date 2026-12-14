@@ -2,8 +2,9 @@
 
 ## `no virtualenv found at .venv — run pyspace venv first`
 
-`sync`, `run`, and `add`/`remove` (which sync) need `.venv`. Run
-`pyspace venv` in the project root.
+`sync` and `run` create `.venv` automatically, so this error means venv
+creation itself failed — usually no usable interpreter. Check
+`pyspace python` output and `.python-version`.
 
 ## `command '<x>' not found on PATH or in .venv/bin`
 
