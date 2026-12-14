@@ -256,6 +256,7 @@ async fn ensure_build_env(
     interpreter: &crate::python::Interpreter,
     env_root: &Path,
     wheel_cache: &Path,
+    mp: Option<&indicatif::MultiProgress>,
 ) -> Result<PathBuf, BuildError> {
     let env = env_root.join(env_hash(bs));
     let site = env.join("site-packages");
@@ -275,7 +276,7 @@ async fn ensure_build_env(
                 "build dependency has no wheel".into(),
             ));
         }
-        let wheel = install::fetch(client, dist, wheel_cache, name).await?;
+        let wheel = install::fetch(client, dist, wheel_cache, name, mp).await?;
         install::install_wheel(&wheel, &site, &bin)?;
     }
     std::fs::create_dir_all(&env)?;
@@ -292,6 +293,7 @@ pub async fn build_wheel(
     env_root: &Path,
     interpreter: &crate::python::Interpreter,
     pkg_name: &str,
+    mp: Option<&indicatif::MultiProgress>,
 ) -> Result<PathBuf, BuildError> {
     // Reuse a previously built wheel when present.
     let marker = wheel_cache.join(format!("{}.built", sdist.filename));
@@ -305,7 +307,7 @@ pub async fn build_wheel(
     }
 
     // 1. Download + unpack.
-    let archive = install::fetch(client, sdist, wheel_cache, pkg_name).await?;
+    let archive = install::fetch(client, sdist, wheel_cache, pkg_name, mp).await?;
     let unpack_root = env_root.join("sdist-src");
     if unpack_root.exists() {
         std::fs::remove_dir_all(&unpack_root)?;
@@ -315,7 +317,7 @@ pub async fn build_wheel(
 
     // 2. Build-system requires.
     let bs = read_build_system(&srcdir)?;
-    let build_site = ensure_build_env(client, &bs, interpreter, env_root, wheel_cache).await?;
+    let build_site = ensure_build_env(client, &bs, interpreter, env_root, wheel_cache, mp).await?;
 
     // 3. Drive the backend.
     let outdir = env_root.join("wheel-out");

@@ -136,6 +136,7 @@ pub async fn fetch(
     file: &DistFile,
     cache_dir: &Path,
     label: &str,
+    mp: Option<&indicatif::MultiProgress>,
 ) -> Result<PathBuf, InstallError> {
     std::fs::create_dir_all(cache_dir)?;
     let dest = cache_dir.join(&file.filename);
@@ -148,7 +149,7 @@ pub async fn fetch(
         std::fs::remove_file(&dest)?;
     }
 
-    client.download(file, &dest, label).await?;
+    client.download(file, &dest, label, mp).await?;
     Ok(dest)
 }
 

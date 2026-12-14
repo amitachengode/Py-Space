@@ -399,15 +399,44 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         })
         .or_else(|| python::select_with(&root, None).ok())
         .ok_or_else(|| anyhow::anyhow!("no interpreter for install"))?;
+
+    // Package-level progress; per-file download bars join the same
+    // MultiProgress so they render together instead of fighting.
+    use std::io::IsTerminal;
+    let mp = std::io::stderr()
+        .is_terminal()
+        .then(indicatif::MultiProgress::new);
+    let pkg_pb = mp.as_ref().map(|m| {
+        let pb = m.add(indicatif::ProgressBar::new(lockfile.package.len() as u64));
+        pb.set_style(
+            indicatif::ProgressStyle::with_template(
+                "{msg:<24}{bar:30.green/black.bright} {pos}/{len}",
+            )
+            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar())
+            .progress_chars("--"),
+        );
+        pb.set_message("installing");
+        pb
+    });
+    let print_line = |line: String| match &mp {
+        Some(m) => {
+            let _ = m.println(line);
+        }
+        None => println!("{line}"),
+    };
+
     for pkg in &lockfile.package {
+        if let Some(pb) = &pkg_pb {
+            pb.set_message(pkg.name.clone());
+        }
         let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
         let dist = install::select_dist(&dists, &interpreter)
             .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
         let wheel = if dist.packagetype == "bdist_wheel" {
-            install::fetch(&client, dist, &cache_dir, &pkg.name).await?
+            install::fetch(&client, dist, &cache_dir, &pkg.name, mp.as_ref()).await?
         } else {
             // sdist → PEP 517 build into a wheel first.
-            println!("  building {} from sdist", pkg.name);
+            print_line(format!("  building {} from sdist", pkg.name));
             build::build_wheel(
                 &client,
                 dist,
@@ -415,13 +444,20 @@ async fn sync_project(dry_run: bool) -> Result<()> {
                 &cache::root().join("build"),
                 &interpreter,
                 &pkg.name,
+                mp.as_ref(),
             )
             .await
             .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?
         };
         install::install_wheel(&wheel, &site_packages, &venv_bin)
             .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
-        println!("[{}] {} == {}", ui::ok("+"), pkg.name, pkg.version);
+        if let Some(pb) = &pkg_pb {
+            pb.inc(1);
+        }
+        print_line(format!("[{}] {} == {}", ui::ok("+"), pkg.name, pkg.version));
+    }
+    if let Some(pb) = &pkg_pb {
+        pb.finish_and_clear();
     }
 
     // Uninstall anything in site-packages that is not in the lockfile.
@@ -432,7 +468,7 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         .collect();
     for name in install::installed_packages(&site_packages)? {
         if !locked.contains(&name) && install::uninstall(&site_packages, &venv_bin, &name)? {
-            println!("[{}] {name}", ui::err("-"));
+            print_line(format!("[{}] {name}", ui::err("-")));
         }
     }
     Ok(())
