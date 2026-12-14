@@ -16,7 +16,7 @@ For development, `cargo run -- <args>` works from the repo root.
 
 ```sh
 mkdir myproject && cd myproject
-pyspace init                  # creates pyproject.toml + .python-version
+pyspace init                  # pyproject.toml + .python-version + src/main.py
 pyspace python                # see discovered interpreters + selection
 pyspace venv                  # create .venv
 pyspace add requests          # add a dep: edits manifest, locks, syncs
