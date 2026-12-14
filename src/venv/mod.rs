@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::python::{Interpreter, Version};
@@ -20,10 +19,8 @@ pub enum VenvError {
     },
     #[error("venv created but {0} is missing — creation likely failed")]
     MissingInterpreter(PathBuf),
-    #[error("failed to write venv state: {0}")]
+    #[error("failed to remove venv state: {0}")]
     State(#[from] std::io::Error),
-    #[error("failed to serialize venv state: {0}")]
-    Serialize(#[from] serde_json::Error),
 }
 
 #[derive(Debug)]
@@ -33,43 +30,26 @@ pub struct Venv {
     pub interpreter_version: Version,
 }
 
-/// `.venv/pyvenv.cfg` records the base interpreter; we additionally keep
-/// `.pyspace/venv.json` so pyspace can report which interpreter built the
-/// env without parsing cfg.
-#[derive(Debug, Serialize, Deserialize)]
-struct VenvState {
-    interpreter: PathBuf,
-    major: u32,
-    minor: u32,
-    patch: u32,
-    implementation: String,
-}
-
 pub fn venv_path(project_root: &Path) -> PathBuf {
     project_root.join(".venv")
 }
 
-pub fn state_path(project_root: &Path) -> PathBuf {
-    project_root.join(".pyspace/venv.json")
+/// Legacy `.pyspace/` state dir — no longer written, removed on sight.
+fn state_dir(project_root: &Path) -> PathBuf {
+    project_root.join(".pyspace")
 }
 
 pub fn exists(project_root: &Path) -> bool {
     venv_path(project_root).join("pyvenv.cfg").is_file()
 }
 
-/// Read the recorded interpreter for an existing venv.
-pub fn recorded_interpreter(project_root: &Path) -> Option<Interpreter> {
-    let text = std::fs::read_to_string(state_path(project_root)).ok()?;
-    let state: VenvState = serde_json::from_str(&text).ok()?;
-    Some(Interpreter {
-        path: state.interpreter,
-        version: Version {
-            major: state.major,
-            minor: state.minor,
-            patch: state.patch,
-        },
-        implementation: state.implementation,
-    })
+/// Remove legacy `.pyspace/` state if present.
+pub fn remove_state(project_root: &Path) -> Result<(), VenvError> {
+    let state = state_dir(project_root);
+    if state.exists() {
+        std::fs::remove_dir_all(&state)?;
+    }
+    Ok(())
 }
 
 /// Create `.venv` in `project_root` using `interpreter`.
@@ -101,18 +81,8 @@ pub fn create(project_root: &Path, interpreter: &Interpreter) -> Result<Venv, Ve
         return Err(VenvError::MissingInterpreter(python));
     }
 
-    let state = VenvState {
-        interpreter: interpreter.path.clone(),
-        major: interpreter.version.major,
-        minor: interpreter.version.minor,
-        patch: interpreter.version.patch,
-        implementation: interpreter.implementation.clone(),
-    };
-    let state_file = state_path(project_root);
-    if let Some(parent) = state_file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&state_file, serde_json::to_string_pretty(&state)?)?;
+    // Remove legacy `.pyspace/` state left by older versions.
+    remove_state(project_root)?;
 
     Ok(Venv {
         path: venv,
@@ -121,17 +91,13 @@ pub fn create(project_root: &Path, interpreter: &Interpreter) -> Result<Venv, Ve
     })
 }
 
-/// Remove `.venv` and pyspace state. Caller is responsible for consent.
+/// Remove `.venv` and any `.pyspace` state. Caller is responsible for consent.
 pub fn clear(project_root: &Path) -> Result<(), VenvError> {
     let venv = venv_path(project_root);
     if venv.exists() {
         std::fs::remove_dir_all(&venv)?;
     }
-    let state = state_path(project_root);
-    if state.exists() {
-        std::fs::remove_file(state)?;
-    }
-    Ok(())
+    remove_state(project_root)
 }
 
 #[cfg(test)]
@@ -143,7 +109,7 @@ mod tests {
     fn paths_are_under_project_root() {
         let root = Path::new("/proj");
         assert_eq!(venv_path(root), PathBuf::from("/proj/.venv"));
-        assert_eq!(state_path(root), PathBuf::from("/proj/.pyspace/venv.json"));
+        assert_eq!(state_dir(root), PathBuf::from("/proj/.pyspace"));
     }
 
     #[test]

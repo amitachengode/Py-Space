@@ -7,7 +7,7 @@ pyspace is doing. Implementation lives in `src/`:
 | --- | --- |
 | `project` | Find project root, parse/edit `pyproject.toml` |
 | `python` | Discover interpreters, select one per precedence rules |
-| `venv` | Create `.venv`, persist `.pyspace/venv.json` |
+| `venv` | Create `.venv` (the venv's own `bin/python` is the source of truth) |
 | `pypi` | PyPI JSON API client + PEP 503 simple-index fallback |
 | `resolve` | PEP 508 requirements → pinned versions |
 | `lock` | TOML lockfile read/write |
