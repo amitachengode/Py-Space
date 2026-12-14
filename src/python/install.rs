@@ -1,0 +1,389 @@
+//! Install standalone CPython builds from
+//! [python-build-standalone](https://github.com/astral-sh/python-build-standalone)
+//! into a pyspace-managed directory.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use super::{PythonError, Version, query};
+
+const RELEASES_API: &str =
+    "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest";
+
+/// Root for pyspace-managed interpreters:
+/// `$XDG_DATA_HOME/pyspace/python` or `~/.local/share/pyspace/python`.
+pub fn install_root() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("pyspace/python")
+}
+
+/// A parsed version request: `3`, `3.12`, or `3.12.1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spec {
+    Major(u32),
+    Minor(u32, u32),
+    Patch(u32, u32, u32),
+}
+
+/// Parse `major[.minor[.patch]]` — anything else returns `None`.
+pub fn parse_spec(s: &str) -> Option<Spec> {
+    let parts: Vec<u32> = s
+        .trim()
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    match parts.as_slice() {
+        [a] => Some(Spec::Major(*a)),
+        [a, b] => Some(Spec::Minor(*a, *b)),
+        [a, b, c] => Some(Spec::Patch(*a, *b, *c)),
+        _ => None,
+    }
+}
+
+fn spec_matches(spec: Spec, v: &Version) -> bool {
+    match spec {
+        Spec::Major(a) => v.major == a,
+        Spec::Minor(a, b) => v.major == a && v.minor == b,
+        Spec::Patch(a, b, c) => v.major == a && v.minor == b && v.patch == c,
+    }
+}
+
+/// Host triple used in asset names, e.g. `x86_64-unknown-linux-gnu`.
+fn target_triple() -> Result<&'static str, PythonError> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        (os, arch) => Err(PythonError::UnsupportedPlatform(format!("{os}/{arch}"))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct Release {
+    assets: Vec<Asset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+}
+
+/// Extract `(version, is_install_only)` candidates from an asset name
+/// like `cpython-3.12.11+20250612-x86_64-unknown-linux-gnu-install_only.tar.gz`.
+fn parse_asset_name(name: &str) -> Option<(Version, bool)> {
+    let rest = name.strip_prefix("cpython-")?;
+    let (version_str, tail) = rest.split_once('+')?;
+    let install_only = tail.ends_with("-install_only.tar.gz");
+    let mut it = version_str.split('.');
+    let version = Version {
+        major: it.next()?.parse().ok()?,
+        minor: it.next()?.parse().ok()?,
+        patch: it.next()?.parse().ok()?,
+    };
+    Some((version, install_only))
+}
+
+/// Pick the newest `install_only` asset matching `spec` for this host.
+fn pick_asset<'a>(spec: Spec, assets: &'a [Asset], target: &str) -> Option<&'a Asset> {
+    assets
+        .iter()
+        .filter(|a| {
+            parse_asset_name(&a.name)
+                .is_some_and(|(v, only)| only && spec_matches(spec, &v) && a.name.contains(target))
+        })
+        .max_by_key(|a| parse_asset_name(&a.name).map(|(v, _)| v))
+}
+
+/// Download `url` to `dest` with a simple progress bar.
+async fn download_file(url: &str, dest: &Path, label: &str) -> Result<(), PythonError> {
+    let client = reqwest::Client::new();
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| PythonError::Download(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(PythonError::Download(format!(
+            "HTTP {} for {}",
+            resp.status(),
+            url
+        )));
+    }
+
+    use std::io::IsTerminal;
+    let pb = indicatif::ProgressBar::new(resp.content_length().unwrap_or(0));
+    pb.set_style(
+        indicatif::ProgressStyle::with_template(
+            "{msg:<24}{bar:30.green/black.bright} {bytes}/{total_bytes} {bytes_per_sec} ETA {eta}",
+        )
+        .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar())
+        .progress_chars("--"),
+    );
+    pb.set_message(label.to_string());
+    if !std::io::stderr().is_terminal() {
+        pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+    }
+
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| PythonError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    let mut out = std::fs::File::create(dest).map_err(|e| PythonError::Io {
+        path: dest.to_path_buf(),
+        source: e,
+    })?;
+    let mut downloaded = 0u64;
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| PythonError::Download(e.to_string()))?
+    {
+        std::io::Write::write_all(&mut out, &chunk).map_err(|e| PythonError::Io {
+            path: dest.to_path_buf(),
+            source: e,
+        })?;
+        downloaded += chunk.len() as u64;
+        pb.set_position(downloaded);
+    }
+    pb.finish_and_clear();
+    println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
+    Ok(())
+}
+
+/// Extract a `.tar.gz` python-build-standalone archive into `dest`.
+/// The archive's top-level `python/` directory is stripped so `dest`
+/// directly contains `bin/`, `lib/`, etc.
+fn extract_archive(archive: &Path, dest: &Path) -> Result<(), PythonError> {
+    let file = std::fs::File::open(archive).map_err(|e| PythonError::Io {
+        path: archive.to_path_buf(),
+        source: e,
+    })?;
+    let gz = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(gz);
+    for entry in tar
+        .entries()
+        .map_err(|e| PythonError::Extract(e.to_string()))?
+    {
+        let mut entry = entry.map_err(|e| PythonError::Extract(e.to_string()))?;
+        let path = entry
+            .path()
+            .map_err(|e| PythonError::Extract(e.to_string()))?
+            .into_owned();
+        // Strip the leading "python/" component.
+        let rel = match path.strip_prefix("python/") {
+            Ok(r) => r.to_path_buf(),
+            Err(_) => continue, // cpython test data etc. outside python/
+        };
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out = dest.join(&rel);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| PythonError::Io {
+                path: parent.to_path_buf(),
+                source: e,
+            })?;
+        }
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink() {
+            // tar stores the target in linkname, not file contents.
+            if let Ok(Some(target)) = entry.link_name().map(|n| n.map(|c| c.into_owned())) {
+                #[cfg(unix)]
+                {
+                    let _ = std::fs::remove_file(&out);
+                    let _ = std::os::unix::fs::symlink(&target, &out);
+                }
+            }
+            continue;
+        }
+        if entry_type.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| PythonError::Io {
+                path: out.clone(),
+                source: e,
+            })?;
+        } else {
+            let mut f = std::fs::File::create(&out).map_err(|e| PythonError::Io {
+                path: out.clone(),
+                source: e,
+            })?;
+            std::io::copy(&mut entry, &mut f).map_err(|e| PythonError::Io {
+                path: out.clone(),
+                source: e,
+            })?;
+            // Preserve the executable bit — File::create yields 0644.
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Install the newest standalone CPython matching `spec`. Returns the
+/// interpreter path inside the managed install root.
+pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
+    let target = target_triple()?;
+
+    let release: Release = reqwest::Client::new()
+        .get(RELEASES_API)
+        .header("User-Agent", "pyspace")
+        .send()
+        .await
+        .map_err(|e| PythonError::Download(e.to_string()))?
+        .error_for_status()
+        .map_err(|e| PythonError::Download(e.to_string()))?
+        .json()
+        .await
+        .map_err(|e| PythonError::Download(e.to_string()))?;
+
+    let asset = pick_asset(spec, &release.assets, target)
+        .ok_or_else(|| PythonError::NoBuild(spec_version_hint(spec).to_string()))?;
+    let (version, _) = parse_asset_name(&asset.name).unwrap();
+
+    // Already installed?
+    let dest_dir = install_root().join(format!("cpython-{}", version));
+    if dest_dir.join("bin/python3").is_file() {
+        let (implementation, v) = query(&dest_dir.join("bin/python3"))?;
+        return Ok(super::Interpreter {
+            path: dest_dir.join("bin/python3"),
+            version: v,
+            implementation,
+        });
+    }
+
+    let tmp = install_root().join(".tmp-download.tar.gz");
+    download_file(&asset.browser_download_url, &tmp, &asset.name).await?;
+
+    let stage = install_root().join(".staging");
+    if stage.exists() {
+        std::fs::remove_dir_all(&stage).map_err(|e| PythonError::Io {
+            path: stage.clone(),
+            source: e,
+        })?;
+    }
+    std::fs::create_dir_all(&stage).map_err(|e| PythonError::Io {
+        path: stage.clone(),
+        source: e,
+    })?;
+    extract_archive(&tmp, &stage)?;
+    let _ = std::fs::remove_file(&tmp);
+
+    if dest_dir.exists() {
+        std::fs::remove_dir_all(&dest_dir).map_err(|e| PythonError::Io {
+            path: dest_dir.clone(),
+            source: e,
+        })?;
+    }
+    std::fs::create_dir_all(install_root()).map_err(|e| PythonError::Io {
+        path: install_root(),
+        source: e,
+    })?;
+    std::fs::rename(&stage, &dest_dir).map_err(|e| PythonError::Io {
+        path: dest_dir.clone(),
+        source: e,
+    })?;
+
+    let bin = dest_dir.join("bin/python3");
+    let (implementation, v) = query(&bin)?;
+    Ok(super::Interpreter {
+        path: bin,
+        version: v,
+        implementation,
+    })
+}
+
+fn spec_version_hint(spec: Spec) -> String {
+    match spec {
+        Spec::Major(a) => format!("{a}.x"),
+        Spec::Minor(a, b) => format!("{a}.{b}.x"),
+        Spec::Patch(a, b, c) => format!("{a}.{b}.{c}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_specs() {
+        assert_eq!(parse_spec("3"), Some(Spec::Major(3)));
+        assert_eq!(parse_spec("3.12"), Some(Spec::Minor(3, 12)));
+        assert_eq!(parse_spec("3.12.1"), Some(Spec::Patch(3, 12, 1)));
+        assert_eq!(parse_spec("3.12.x"), None);
+        assert_eq!(parse_spec(""), None);
+    }
+
+    #[test]
+    fn asset_name_parsing() {
+        let name = "cpython-3.12.11+20250612-x86_64-unknown-linux-gnu-install_only.tar.gz";
+        let (v, only) = parse_asset_name(name).unwrap();
+        assert_eq!(
+            v,
+            Version {
+                major: 3,
+                minor: 12,
+                patch: 11
+            }
+        );
+        assert!(only);
+        assert!(
+            parse_asset_name(
+                "cpython-3.12.11+20250612-x86_64-unknown-linux-gnu-pgo+lto-full.tar.gz"
+            )
+            .is_some()
+        );
+        assert!(parse_asset_name("random-file.tar.gz").is_none());
+    }
+
+    #[test]
+    fn spec_matching() {
+        let v = Version {
+            major: 3,
+            minor: 12,
+            patch: 11,
+        };
+        assert!(spec_matches(Spec::Major(3), &v));
+        assert!(spec_matches(Spec::Minor(3, 12), &v));
+        assert!(spec_matches(Spec::Patch(3, 12, 11), &v));
+        assert!(!spec_matches(Spec::Patch(3, 12, 10), &v));
+        assert!(!spec_matches(Spec::Minor(3, 13), &v));
+    }
+
+    #[test]
+    fn picks_newest_matching_asset() {
+        let assets = vec![
+            Asset {
+                name: "cpython-3.12.10+20250101-x86_64-unknown-linux-gnu-install_only.tar.gz"
+                    .into(),
+                browser_download_url: String::new(),
+            },
+            Asset {
+                name: "cpython-3.12.11+20250612-x86_64-unknown-linux-gnu-install_only.tar.gz"
+                    .into(),
+                browser_download_url: String::new(),
+            },
+            Asset {
+                name: "cpython-3.13.1+20250612-x86_64-unknown-linux-gnu-install_only.tar.gz".into(),
+                browser_download_url: String::new(),
+            },
+            Asset {
+                name: "cpython-3.12.11+20250612-aarch64-unknown-linux-gnu-install_only.tar.gz"
+                    .into(),
+                browser_download_url: String::new(),
+            },
+        ];
+        let picked = pick_asset(Spec::Minor(3, 12), &assets, "x86_64-unknown-linux-gnu").unwrap();
+        assert!(picked.name.contains("3.12.11"));
+        assert!(pick_asset(Spec::Minor(3, 14), &assets, "x86_64-unknown-linux-gnu").is_none());
+    }
+}

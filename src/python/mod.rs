@@ -1,3 +1,5 @@
+pub mod install;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +17,19 @@ pub enum PythonError {
     },
     #[error("interpreter at {path} returned unparseable version output: {output}")]
     BadVersion { path: PathBuf, output: String },
+    #[error("unsupported platform for managed Python installs: {0}")]
+    UnsupportedPlatform(String),
+    #[error("no standalone Python build found matching {0}")]
+    NoBuild(String),
+    #[error("download failed: {0}")]
+    Download(String),
+    #[error("archive extraction failed: {0}")]
+    Extract(String),
+    #[error("I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,6 +119,16 @@ pub fn discover() -> Vec<Interpreter> {
                         candidates.insert(bin);
                     }
                 }
+            }
+        }
+    }
+
+    // pyspace-managed interpreters.
+    if let Ok(read) = std::fs::read_dir(install::install_root()) {
+        for e in read.flatten() {
+            let bin = e.path().join("bin/python3");
+            if bin.is_file() {
+                candidates.insert(bin);
             }
         }
     }
