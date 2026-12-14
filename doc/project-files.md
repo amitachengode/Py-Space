@@ -73,12 +73,6 @@ The project virtualenv, created with `python -m venv --without-pip`.
 Contains no pip — pyspace installs wheels directly. `.venv/bin/python` is
 what `pyspace run` puts on `PATH`.
 
-## `.pyspace/venv.json`
-
-Machine-local state recording which interpreter built `.venv`
-(path, version, implementation). **Git-ignored** — it is not portable
-across machines.
-
 ## `.gitignore` managed block
 
 `init`, `venv`, and `sync` maintain this block, updating it in place on
@@ -89,7 +83,6 @@ every run:
 .venv/
 __pycache__/
 *.py[cod]
-.pyspace/
 *.egg-info/
 .pytest_cache/
 .mypy_cache/

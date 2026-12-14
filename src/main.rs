@@ -186,7 +186,7 @@ async fn main() -> Result<()> {
             let root = project::find_project_root(&cwd)?;
             if venv::exists(&root)
                 && !args.clear
-                && let Some(prev) = venv::recorded_interpreter(&root)
+                && let Ok(prev) = python::describe(&venv::venv_path(&root).join("bin/python"))
             {
                 println!(
                     "Existing venv uses {} ({})",
@@ -331,6 +331,7 @@ async fn main() -> Result<()> {
 /// Create `.venv` when missing so `add`/`remove` work on a fresh project.
 /// Honors `[tool.pyspace] python` / `.python-version` via `select_with`.
 fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> Result<()> {
+    venv::remove_state(root)?;
     if venv::exists(root) {
         return Ok(());
     }
@@ -439,12 +440,8 @@ async fn sync_project(dry_run: bool) -> Result<()> {
     let venv_bin = venv_root.join("bin");
     let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
     let cache_dir = cache::wheels_dir();
-    let interpreter = venv::recorded_interpreter(&root)
-        .map(|i| crate::python::Interpreter {
-            path: venv_root.join("bin/python"),
-            version: i.version,
-            implementation: i.implementation,
-        })
+    let interpreter = python::describe(&venv_root.join("bin/python"))
+        .ok()
         .or_else(|| python::select_with(&root, None).ok())
         .ok_or_else(|| anyhow::anyhow!("no interpreter for install"))?;
 

@@ -46,7 +46,7 @@ canonical. To exclude something anyway, put a negation outside the block.
 
 ```sh
 pyspace cache clean     # wipe wheels, metadata, build envs
-rm -rf .venv .pyspace   # recreate the environment
+rm -rf .venv          # recreate the environment
 pyspace venv && pyspace sync
 ```
 

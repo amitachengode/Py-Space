@@ -53,6 +53,16 @@ pub struct Interpreter {
     pub implementation: String,
 }
 
+/// Describe the interpreter at `path` (version + implementation).
+pub fn describe(path: &Path) -> Result<Interpreter, PythonError> {
+    let (implementation, version) = query(path)?;
+    Ok(Interpreter {
+        path: path.to_path_buf(),
+        version,
+        implementation,
+    })
+}
+
 /// Query an interpreter for `(implementation, major, minor, patch)`.
 fn query(interpreter: &Path) -> Result<(String, Version), PythonError> {
     let output = Command::new(interpreter)

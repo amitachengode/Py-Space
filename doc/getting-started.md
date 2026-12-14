@@ -67,12 +67,11 @@ pyspace venv --clear           # recreate .venv on the pinned version
 | `pyspace.lock` | Resolved pins + distribution files (TOML, v1) |
 | `.python-version` | Interpreter spec for `init`/`venv` |
 | `.venv/` | The project virtualenv (`--without-pip`) |
-| `.pyspace/venv.json` | Which interpreter built `.venv` |
 | `~/.cache/pyspace/` | Global cache: wheels, index metadata, build envs |
 | `~/.local/share/pyspace/python/` | Managed interpreters (`python install`) |
 | `~/.config/pyspace/config.toml` | Global config, incl. per-package gitignore rules |
 | `.gitignore` | Managed `# >>> pyspace >>>` block (see below) |
 
-`.venv/`, `__pycache__/`, `*.py[cod]`, `.pyspace/`, `*.egg-info/` and common
+`.venv/`, `__pycache__/`, `*.py[cod]`, `*.egg-info/` and common
 tool caches are covered automatically by the managed block that `init`,
 `venv`, and `sync` maintain — your own `.gitignore` lines are preserved.

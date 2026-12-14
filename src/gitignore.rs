@@ -2,7 +2,7 @@
 //!
 //! Pyspace keeps a canonical list of ignores inside a marked block so
 //! re-runs update in place and user content outside the block is never
-//! touched. `.pyspace/` holds machine-local venv state, so it is ignored.
+//! touched.
 
 use std::path::Path;
 
@@ -11,7 +11,6 @@ pub const ENTRIES: &[&str] = &[
     ".venv/",
     "__pycache__/",
     "*.py[cod]",
-    ".pyspace/",
     "*.egg-info/",
     ".pytest_cache/",
     ".mypy_cache/",

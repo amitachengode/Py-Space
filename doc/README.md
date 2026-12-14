@@ -10,7 +10,7 @@ Detailed guides for using `pyspace`. For the one-page overview see the
   first project, day-to-day workflow
 - [Command reference](commands.md) — every subcommand, flags, and examples
 - [Project files](project-files.md) — `pyproject.toml`, `pyspace.lock`,
-  `.pyspace/`, `.python-version`, and the managed `.gitignore` block
+  `.python-version`, and the managed `.gitignore` block
 - [How it works](how-it-works.md) — interpreter discovery, resolution,
   caching, wheel installs, and sdist builds
 - [Troubleshooting](troubleshooting.md) — common errors and fixes
