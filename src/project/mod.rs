@@ -143,6 +143,18 @@ pub fn init(dir: &Path, name: &str, python_version: &str) -> Result<PathBuf, Pro
         let _ = std::fs::write(&version_file, format!("{python_version}\n"));
     }
 
+    // Starter entry point — src layout, won't clobber an existing file.
+    let main_py = dir.join("src/main.py");
+    if !main_py.exists() {
+        if let Some(parent) = main_py.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &main_py,
+            "def main() -> None:\n    print(\"Hello from pyspace!\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
+        );
+    }
+
     Ok(manifest_path)
 }
 

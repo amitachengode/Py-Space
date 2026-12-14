@@ -6,10 +6,11 @@ the package index for all commands that talk to PyPI.
 
 ## `pyspace init [name]`
 
-Scaffold a project: writes `pyproject.toml` (PEP 621) and
-`.python-version`, and ensures the managed `.gitignore` block exists.
-Refuses to overwrite an existing `pyproject.toml`. `name` defaults to the
-current directory name.
+Scaffold a project: writes `pyproject.toml` (PEP 621),
+`.python-version`, a starter `src/main.py` (not overwritten if present),
+and ensures the managed `.gitignore` block exists. Refuses to
+overwrite an existing `pyproject.toml`. `name` defaults to the current
+directory name.
 
 ```sh
 pyspace init my-api
