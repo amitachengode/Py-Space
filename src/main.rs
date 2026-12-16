@@ -149,22 +149,37 @@ async fn main() -> Result<()> {
         }
         Commands::Sync(args) => sync_project(args.dry_run).await,
         Commands::Run(args) => {
-            if args.command.is_empty() {
-                anyhow::bail!("usage: pyspace run <command> [args...]");
-            }
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
             let python_spec = project::load(&cwd)?.pyspace.python.clone();
             ensure_venv(&root, python_spec.as_deref())?;
             let venv_root = venv::venv_path(&root);
+
+            // No command → run the project's entry point, src/main.py.
+            let command: Vec<std::ffi::OsString> = if args.command.is_empty() {
+                let main_py = root.join("src/main.py");
+                if !main_py.is_file() {
+                    anyhow::bail!(
+                        "no command given and {} does not exist — usage: pyspace run <command> [args...]",
+                        main_py.display()
+                    );
+                }
+                vec![
+                    venv_root.join("bin/python").into_os_string(),
+                    main_py.into_os_string(),
+                ]
+            } else {
+                args.command.iter().map(std::ffi::OsString::from).collect()
+            };
+
             let venv_bin = venv_root.join("bin");
             let path_env = std::env::var_os("PATH").unwrap_or_default();
             let mut paths = vec![venv_bin.clone()];
             paths.extend(std::env::split_paths(&path_env));
             let new_path = std::env::join_paths(paths)?;
 
-            let status = std::process::Command::new(&args.command[0])
-                .args(&args.command[1..])
+            let status = std::process::Command::new(&command[0])
+                .args(&command[1..])
                 .env("PATH", new_path)
                 .env("VIRTUAL_ENV", &venv_root)
                 .env("PYTHONNOUSERSITE", "1")
@@ -173,10 +188,10 @@ async fn main() -> Result<()> {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         anyhow::anyhow!(
                             "command `{}` not found on PATH or in .venv/bin",
-                            args.command[0]
+                            command[0].to_string_lossy()
                         )
                     } else {
-                        anyhow::anyhow!("failed to run `{}`: {e}", args.command[0])
+                        anyhow::anyhow!("failed to run `{}`: {e}", command[0].to_string_lossy())
                     }
                 })?;
             std::process::exit(status.code().unwrap_or(1));

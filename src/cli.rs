@@ -66,8 +66,9 @@ pub struct SyncArgs {
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
-    /// Command and arguments to run inside the environment
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+    /// Command and arguments to run inside the environment.
+    /// With no command, runs `src/main.py` with the project interpreter.
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
 }
 
