@@ -209,9 +209,9 @@ impl PyPiClient {
 
     async fn fetch_json(&self, name: &str, api: &str) -> Result<PackageMetadata, PyPiError> {
         // Serve fresh cached metadata without hitting the network.
-        if self.metadata_cache.is_some()
-            && crate::cache::metadata_fresh(name)
-            && let Ok(Some(text)) = crate::cache::read_metadata(name)
+        if let Some(dir) = &self.metadata_cache
+            && crate::cache::metadata_fresh_in(dir, name)
+            && let Ok(Some(text)) = crate::cache::read_metadata_in(dir, name)
             && let Ok(resp) = serde_json::from_str::<JsonResponse>(&text)
         {
             return Ok(json_response_to_metadata(resp));
@@ -220,8 +220,8 @@ impl PyPiClient {
         let url = format!("{api}/{name}/json");
         let resp = self.get(&url).await?;
         let text = resp.text().await?;
-        if self.metadata_cache.is_some() {
-            let _ = crate::cache::write_metadata(name, &text);
+        if let Some(dir) = &self.metadata_cache {
+            let _ = crate::cache::write_metadata_in(dir, name, &text);
         }
         let body: JsonResponse = serde_json::from_str(&text)
             .map_err(|e| PyPiError::Parse(name.to_string(), e.to_string()))?;

@@ -38,6 +38,15 @@ pub struct PySpaceConfig {
     /// block (e.g. `gitignore = ["secrets.toml"]` under `[tool.pyspace]`).
     #[serde(default)]
     pub gitignore: Vec<String>,
+    /// Package index URL (PEP 503 simple index). `PYPI_INDEX_URL` env var
+    /// takes precedence over this.
+    #[serde(default, rename = "index-url")]
+    pub index_url: Option<String>,
+    /// Cache directory for this project. Relative paths resolve against the
+    /// project root; `PYSPACE_CACHE_DIR` env var and the global default
+    /// apply when unset.
+    #[serde(default, rename = "cache-dir")]
+    pub cache_dir: Option<String>,
 }
 
 /// The `[project]` table of a PEP 621 pyproject.toml.
