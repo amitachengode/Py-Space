@@ -80,6 +80,8 @@ async fn main() -> Result<()> {
         }
         Commands::Tree(args) => tree_project(args.dev),
         Commands::Export(args) => export_requirements(&args),
+        Commands::Outdated => outdated_project().await,
+        Commands::Upgrade(args) => upgrade_project(&args.packages).await,
         Commands::Add(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
@@ -636,6 +638,118 @@ fn export_requirements(args: &cli::ExportArgs) -> Result<()> {
         None => print!("{text}"),
     }
     Ok(())
+}
+
+/// List locked packages that have a newer version on the index.
+async fn outdated_project() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let root = project::find_project_root(&cwd)?;
+    let lock = lock::read(&root).map_err(|e| {
+        anyhow::anyhow!(
+            "cannot read {}: {e} — run `pyspace lock` first",
+            lock::lock_path(&root).display()
+        )
+    })?;
+    let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
+
+    let mut outdated = 0usize;
+    for pkg in &lock.package {
+        let Ok(meta) = pypi::MetadataSource::package_metadata(&client, &pkg.name).await else {
+            continue;
+        };
+        let Some(latest) = meta.latest_version() else {
+            continue;
+        };
+        let newer = match (
+            pkg.version.parse::<pep440_rs::Version>(),
+            latest.parse::<pep440_rs::Version>(),
+        ) {
+            (Ok(a), Ok(b)) => b > a,
+            _ => latest != pkg.version,
+        };
+        if newer {
+            outdated += 1;
+            println!("{}  {} -> {}", pkg.name, pkg.version, latest);
+        }
+    }
+    if outdated == 0 {
+        println!("all {} packages up to date", lock.package.len());
+    } else {
+        println!("{outdated} of {} packages outdated", lock.package.len());
+    }
+    Ok(())
+}
+
+/// Re-resolve and sync. With package args, only those packages (and their
+/// transitive deps) float to latest; everything else stays pinned at the
+/// locked version. With no args, everything re-resolves.
+async fn upgrade_project(packages: &[String]) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let root = project::find_project_root(&cwd)?;
+    let p = project::load(&cwd)?;
+
+    if packages.is_empty() {
+        lock_project().await?;
+        return sync_project(false).await;
+    }
+
+    let lock = lock::read(&root)?;
+    let by_name: std::collections::HashMap<String, &lock::LockedPackage> = lock
+        .package
+        .iter()
+        .map(|pkg| (pypi::normalize_name(&pkg.name), pkg))
+        .collect();
+
+    // Transitive closure of the named packages — these float free.
+    let mut floating: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    for name in packages {
+        let norm = pypi::normalize_name(name);
+        if by_name.contains_key(&norm) && floating.insert(norm.clone()) {
+            queue.push_back(norm);
+        } else if !by_name.contains_key(&norm) {
+            anyhow::bail!("`{name}` is not in the lockfile — run `pyspace add {name}` first");
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        let Some(pkg) = by_name.get(&name) else {
+            continue;
+        };
+        for r in &pkg.requires_dist {
+            let dep = project::requirement_name(r);
+            if by_name.contains_key(&dep) && floating.insert(dep.clone()) {
+                queue.push_back(dep);
+            }
+        }
+    }
+
+    // Manifest requirement for direct deps being upgraded (keeps any
+    // user specifier); bare name for transitive ones.
+    let direct = |norm: &str| -> Option<String> {
+        p.project
+            .dependencies
+            .iter()
+            .chain(p.pyspace.dev_dependencies.iter())
+            .find(|r| project::requirement_name(r) == norm)
+            .cloned()
+    };
+
+    let mut reqs: Vec<String> = Vec::new();
+    for pkg in &lock.package {
+        let norm = pypi::normalize_name(&pkg.name);
+        if floating.contains(&norm) {
+            reqs.push(direct(&norm).unwrap_or_else(|| pkg.name.clone()));
+        } else {
+            reqs.push(format!("{}=={}", pkg.name, pkg.version));
+        }
+    }
+
+    let interpreter = python::select_with(&root, p.pyspace.python.as_deref())?;
+    let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
+    let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
+    let lockfile = lock::from_resolution(&resolution, p.project.requires_python.clone());
+    lock::write(&lockfile, &root)?;
+    sync_project(false).await
 }
 
 /// Resolve project deps and write `pyspace.lock`.

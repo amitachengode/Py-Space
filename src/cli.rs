@@ -29,6 +29,10 @@ pub enum Commands {
     Tree(TreeArgs),
     /// Export the lockfile as requirements.txt
     Export(ExportArgs),
+    /// Show locked packages with newer versions available
+    Outdated,
+    /// Upgrade dependencies to the latest compatible versions
+    Upgrade(UpgradeArgs),
     /// List discovered Python interpreters
     Python(PythonArgs),
     /// Show package metadata from the package index
@@ -97,6 +101,12 @@ pub struct ExportArgs {
     /// Include dev dependencies alongside regular ones
     #[arg(long)]
     pub with_dev: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct UpgradeArgs {
+    /// Packages to upgrade (default: all locked packages)
+    pub packages: Vec<String>,
 }
 
 #[derive(Args, Debug)]
