@@ -25,6 +25,10 @@ pub enum Commands {
     Lock(LockArgs),
     /// Show the current project's manifest info
     Show(ShowArgs),
+    /// Show the locked dependency tree
+    Tree(TreeArgs),
+    /// Export the lockfile as requirements.txt
+    Export(ExportArgs),
     /// List discovered Python interpreters
     Python(PythonArgs),
     /// Show package metadata from the package index
@@ -73,6 +77,26 @@ pub struct RunArgs {
     /// With no command, runs `src/main.py` with the project interpreter.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct TreeArgs {
+    /// Only show dev dependencies
+    #[arg(long)]
+    pub dev: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ExportArgs {
+    /// Output file (default: requirements.txt)
+    #[arg(long, short)]
+    pub output: Option<std::path::PathBuf>,
+    /// Only export dev dependencies
+    #[arg(long)]
+    pub dev: bool,
+    /// Include dev dependencies alongside regular ones
+    #[arg(long)]
+    pub with_dev: bool,
 }
 
 #[derive(Args, Debug)]
