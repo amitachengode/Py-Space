@@ -82,6 +82,8 @@ async fn main() -> Result<()> {
         Commands::Export(args) => export_requirements(&args),
         Commands::Outdated => outdated_project().await,
         Commands::Upgrade(args) => upgrade_project(&args.packages).await,
+        Commands::Activate => activate_project(),
+        Commands::Shell => shell_project(),
         Commands::Add(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
@@ -203,11 +205,7 @@ async fn main() -> Result<()> {
                 args.command.iter().map(std::ffi::OsString::from).collect()
             };
 
-            let venv_bin = venv_root.join("bin");
-            let path_env = std::env::var_os("PATH").unwrap_or_default();
-            let mut paths = vec![venv_bin.clone()];
-            paths.extend(std::env::split_paths(&path_env));
-            let new_path = std::env::join_paths(paths)?;
+            let new_path = venv_path_env(&venv_root)?;
 
             let status = std::process::Command::new(&command[0])
                 .args(&command[1..])
@@ -457,6 +455,57 @@ fn locked_package_names(root: &std::path::Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// PATH with the project's `.venv/bin` prepended.
+fn venv_path_env(venv_root: &std::path::Path) -> Result<std::ffi::OsString> {
+    let mut paths = vec![venv_root.join("bin")];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    Ok(std::env::join_paths(paths)?)
+}
+
+/// Print eval-able shell commands that activate `.venv` in the current
+/// shell (syntax follows `$SHELL`; fish gets `set -gx`).
+fn activate_project() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let root = project::find_project_root(&cwd)?;
+    let p = project::load(&cwd)?;
+    ensure_venv(&root, p.pyspace.python.as_deref())?;
+    let venv_root = venv::venv_path(&root);
+    let venv_bin = venv_root.join("bin");
+
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    if shell.contains("fish") {
+        println!("set -gx VIRTUAL_ENV {}", venv_root.display());
+        println!("set -gx PATH {} $PATH", venv_bin.display());
+        println!("set -gx PYTHONNOUSERSITE 1");
+    } else {
+        println!("export VIRTUAL_ENV=\"{}\"", venv_root.display());
+        println!("export PATH=\"{}:$PATH\"", venv_bin.display());
+        println!("export PYTHONNOUSERSITE=1");
+    }
+    println!("# usage: eval \"$(pyspace activate)\"");
+    Ok(())
+}
+
+/// Spawn an interactive shell with the project environment applied.
+fn shell_project() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let root = project::find_project_root(&cwd)?;
+    let p = project::load(&cwd)?;
+    ensure_venv(&root, p.pyspace.python.as_deref())?;
+    let venv_root = venv::venv_path(&root);
+
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let status = std::process::Command::new(&shell)
+        .env("PATH", venv_path_env(&venv_root)?)
+        .env("VIRTUAL_ENV", &venv_root)
+        .env("PYTHONNOUSERSITE", "1")
+        .status()
+        .map_err(|e| anyhow::anyhow!("failed to spawn `{shell}`: {e}"))?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 fn human_bytes(bytes: u64) -> String {
