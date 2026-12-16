@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pyspace run` with no command runs the project entry point
+  `src/main.py` with the project interpreter
 - Rust CLI scaffold (`pyspace`) with clap subcommands: `init`, `add`,
   `remove`, `sync`, `run`, `venv`, `lock` — all stubs pending implementation
 - tracing-based logging (`RUST_LOG` aware), anyhow error handling

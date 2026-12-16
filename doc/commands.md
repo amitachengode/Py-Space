@@ -81,13 +81,17 @@ wheel are built from their sdist via PEP 517 (see
 [how-it-works](how-it-works.md#sdist-builds)). `--dry-run` lists what would
 be installed.
 
-## `pyspace run <command> [args...]`
+## `pyspace run [command] [args...]`
 
 Run any command with `.venv/bin` first on `PATH` and `VIRTUAL_ENV` set —
 `.venv` is created automatically if missing. Console scripts installed by
 packages work directly, and the child exit code is propagated.
 
+With no command, runs the project entry point `src/main.py` with the
+project interpreter:
+
 ```sh
+pyspace run                  # runs src/main.py
 pyspace run python script.py
 pyspace run pytest -x
 ```
