@@ -10,6 +10,7 @@ pyspace is doing. Implementation lives in `src/`:
 | `venv` | Create `.venv` (the venv's own `bin/python` is the source of truth) |
 | `pypi` | PyPI JSON API client + PEP 503 simple-index fallback |
 | `resolve` | PEP 508 requirements → pinned versions |
+| `source` | Path/git dependency acquisition + metadata |
 | `lock` | TOML lockfile read/write |
 | `install` | Wheel download/verify/extract into site-packages |
 | `build` | PEP 517 sdist → wheel builds |
@@ -37,6 +38,15 @@ newest version satisfying the specifier whose files support the target
 `Requires-Dist` transitively. Result: a deterministic pin set written to
 `pyspace.lock`.
 
+URL requirements (`name @ file:...`, `name @ git+...`) are split out
+before index resolution (`src/source.rs`): path deps read
+`pyproject.toml` metadata directly (paths are relative to the project
+root), git deps are shallow-cloned into `cache/git/<slug>` on first use,
+and each source package's own `dependencies` are folded back into the
+index requirement set — recursively, so a path package can depend on
+another path package. The resolved package records a `[package.source]`
+table in the lockfile instead of index files.
+
 Known limitation: PyPI's JSON API only exposes dependency metadata for the
 latest version of each package, so transitive resolution is best-effort
 for non-latest pins.
@@ -51,6 +61,7 @@ for non-latest pins.
   (`cache::METADATA_TTL`)
 - `build/` — isolated PEP 517 build environments, unpacked sdists,
   build outputs, keyed by a hash of the build requirements
+- `git/` — shallow clones of `git+` dependencies, reused across locks
 
 `pyspace cache clean` wipes all of it; `status` reports size.
 
@@ -64,7 +75,11 @@ downloads the rest hash-verified into the wheel cache with a progress
 bar, and extracts them into `.venv/lib/pythonX.Y/site-packages`
 — including `.data/{scheme}` routing and console scripts generated from
 `entry_points.txt` into `.venv/bin`. Afterwards, anything in
-site-packages not present in the lockfile is uninstalled.
+site-packages not present in the lockfile is uninstalled. Packages with a
+`[package.source]` table skip the installed-check and are rebuilt from
+their checkout on every sync, so local edits are picked up immediately;
+index packages are skipped when `{name}-{version}.dist-info` already
+exists.
 
 ## Sdist builds
 
