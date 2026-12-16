@@ -133,7 +133,7 @@ async fn main() -> Result<()> {
             // broken.
             let result = async {
                 lock_project().await?;
-                sync_project(false).await
+                sync_project(false, false).await
             }
             .await;
             if let Err(e) = result {
@@ -186,9 +186,9 @@ async fn main() -> Result<()> {
                 if removed == 1 { "y" } else { "ies" }
             );
             lock_project().await?;
-            sync_project(false).await
+            sync_project(false, false).await
         }
-        Commands::Sync(args) => sync_project(args.dry_run).await,
+        Commands::Sync(args) => sync_project(args.dry_run, args.locked).await,
         Commands::Run(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
@@ -788,7 +788,7 @@ async fn upgrade_project(packages: &[String]) -> Result<()> {
 
     if packages.is_empty() {
         lock_project().await?;
-        return sync_project(false).await;
+        return sync_project(false, false).await;
     }
 
     let lock = lock::read(&root)?;
@@ -847,7 +847,7 @@ async fn upgrade_project(packages: &[String]) -> Result<()> {
     let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
     let lockfile = lock::from_resolution(&resolution, p.project.requires_python.clone());
     lock::write(&lockfile, &root)?;
-    sync_project(false).await
+    sync_project(false, false).await
 }
 
 /// Resolve project deps and write `pyspace.lock`.
@@ -871,10 +871,11 @@ async fn lock_project() -> Result<()> {
 }
 
 /// Install everything in `pyspace.lock` into `.venv`.
-async fn sync_project(dry_run: bool) -> Result<()> {
+async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let root = project::find_project_root(&cwd)?;
-    let python_spec = project::load(&cwd)?.pyspace.python.clone();
+    let manifest = project::load(&cwd)?;
+    let python_spec = manifest.pyspace.python.clone();
     let lockfile = lock::read(&root)?;
     let locked_names: Vec<String> = lockfile
         .package
@@ -919,6 +920,20 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         .ok()
         .or_else(|| python::select_with(&root, None).ok())
         .ok_or_else(|| anyhow::anyhow!("no interpreter for install"))?;
+
+    // --locked: re-resolve in memory and verify the lockfile still matches
+    // the manifest, without writing anything.
+    if locked {
+        let mut reqs = manifest.project.dependencies.clone();
+        reqs.extend(manifest.pyspace.dev_dependencies.iter().cloned());
+        let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
+        let expected = lock::from_resolution(&resolution, manifest.project.requires_python.clone());
+        let fresh = toml::to_string(&expected).ok() == toml::to_string(&lockfile).ok();
+        if !fresh {
+            anyhow::bail!("pyspace.lock is out of date — run `pyspace lock`");
+        }
+        println!("lockfile is up to date");
+    }
 
     // Package-level progress; per-file download bars join the same
     // MultiProgress so they render together instead of fighting.

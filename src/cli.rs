@@ -81,6 +81,9 @@ pub struct SyncArgs {
     /// Show what would be installed without doing it
     #[arg(long)]
     pub dry_run: bool,
+    /// Fail if pyspace.lock is out of date with pyproject.toml
+    #[arg(long)]
+    pub locked: bool,
 }
 
 #[derive(Args, Debug)]
