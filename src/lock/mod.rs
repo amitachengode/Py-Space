@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::pypi::DistFile;
-use crate::resolve::Resolution;
+use crate::resolve::{PackageSource, Resolution};
 
 pub const LOCK_FILE: &str = "pyspace.lock";
 pub const LOCK_VERSION: u32 = 1;
@@ -42,6 +42,9 @@ pub struct LockedPackage {
     pub requires_dist: Vec<String>,
     #[serde(default)]
     pub files: Vec<LockedFile>,
+    /// Non-index source for path/git dependencies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<PackageSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +97,7 @@ pub fn from_resolution(resolution: &Resolution, requires_python: Option<String>)
             version: pkg.version.clone(),
             requires_dist: pkg.requires_dist.clone(),
             files: pkg.files.iter().map(LockedFile::from).collect(),
+            source: pkg.source.clone(),
         })
         .collect();
     package.sort_by(|a, b| a.name.cmp(&b.name));
@@ -147,6 +151,7 @@ mod tests {
                     requires_python: Some(">=3.8".into()),
                     packagetype: "bdist_wheel".into(),
                 }],
+                source: None,
             },
         );
         Resolution { packages }

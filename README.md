@@ -18,6 +18,9 @@ A fast Python project and environment manager written in Rust — inspired by
 - Global package cache for wheels, metadata, and build environments (`cache`)
 - Managed `.gitignore` block plus per-package ignore rules via global
   config (`~/.config/pyspace/config.toml`) and `[tool.pyspace] gitignore`
+- Local path and git dependencies (`add ./dir`, `add git+https://...`)
+- Dependency maintenance commands: `tree`, `export`, `outdated`, `upgrade`
+- Shell integration: `activate`, `shell`, `which`, `completions`
 - Terminal progress bars for downloads and installs
 
 ## Roadmap
@@ -55,6 +58,13 @@ pyspace run python -c "import requests; print(requests.__version__)"
 | `pyspace show` | Show project manifest info |
 | `pyspace python` | List interpreters; `install`/`use` manage versions |
 | `pyspace info <pkg>` | Show package metadata from PyPI |
+| `pyspace tree` | Show the locked dependency graph |
+| `pyspace export` | Emit a requirements.txt pin list |
+| `pyspace outdated` | List packages with newer versions |
+| `pyspace upgrade [pkg]` | Re-resolve to newest compatible versions |
+| `pyspace activate`/`shell` | Shell integration for `.venv` |
+| `pyspace which` | Show resolved interpreter and why |
+| `pyspace completions <sh>` | Print shell completion scripts |
 | `pyspace cache clean/status` | Manage the global package cache |
 
 ## Development

@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `pyspace remove --dry-run` — preview manifest and lockfile changes
+  without writing anything
+- `pyspace tree` — print the resolved dependency graph from `pyspace.lock`
+- `pyspace export` — emit a `requirements.txt`-compatible pin list
+  (`--dev`, `--with-dev`)
+- `pyspace outdated` — compare locked versions against the index
+- `pyspace upgrade [pkg...]` — re-resolve to newest compatible versions;
+  with package args only those (and their transitive deps) float
+- `pyspace activate` — print shell exports for the project `.venv`
+- `pyspace shell` — spawn an interactive shell inside the project `.venv`
+- `pyspace which` — show which interpreter the project resolves to and why
+- `pyspace completions <shell>` — generate bash/zsh/fish/powershell/elvish
+  completion scripts (clap_complete)
+- `pyspace sync --locked` — fail when `pyspace.lock` is stale instead of
+  silently re-resolving
+- `[tool.pyspace] index-url` / `cache-dir` project config and
+  `PYSPACE_CACHE_DIR` env override (precedence: env > project > default)
+- Local path and git dependencies: `pyspace add ./dir`,
+  `pyspace add git+https://...`, or PEP 508 direct references
+  (`name @ file:...`, `name @ git+...`) in `pyproject.toml`. Path deps are
+  stored relative to the project root; source packages are rebuilt on
+  every `sync` and their dependencies resolve transitively
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

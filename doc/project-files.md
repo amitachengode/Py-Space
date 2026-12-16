@@ -55,6 +55,16 @@ filename = "requests-2.32.3-py3-none-any.whl"
 url = "https://files.pythonhosted.org/..."
 sha256 = "..."
 packagetype = "bdist_wheel"
+
+# Path/git dependencies carry a [package.source] table instead of files:
+[[package]]
+name = "local-pkg"
+version = "0.1.0"
+requires_dist = ["six"]
+
+[package.source]
+path = "local-pkg"        # relative to the project root
+# or: git = "https://github.com/org/repo.git"
 ```
 
 Each package records every published file for the pinned version, so
