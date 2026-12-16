@@ -37,6 +37,8 @@ pub enum Commands {
     Activate,
     /// Spawn an interactive shell inside the project environment
     Shell,
+    /// Show which Python interpreter the project resolves to and why
+    Which,
     /// List discovered Python interpreters
     Python(PythonArgs),
     /// Show package metadata from the package index

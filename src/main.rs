@@ -84,6 +84,7 @@ async fn main() -> Result<()> {
         Commands::Upgrade(args) => upgrade_project(&args.packages).await,
         Commands::Activate => activate_project(),
         Commands::Shell => shell_project(),
+        Commands::Which => which_project(),
         Commands::Add(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
@@ -506,6 +507,47 @@ fn shell_project() -> Result<()> {
         .status()
         .map_err(|e| anyhow::anyhow!("failed to spawn `{shell}`: {e}"))?;
     std::process::exit(status.code().unwrap_or(1));
+}
+
+/// Show the interpreter `select_with` would pick, the precedence reason,
+/// and whether `.venv` is in sync with it.
+fn which_project() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let root = project::find_project_root(&cwd)?;
+    let p = project::load(&cwd)?;
+    let (interp, reason) = python::explain(&root, p.pyspace.python.as_deref())?;
+
+    let reason = match &p.pyspace.python {
+        Some(spec) => format!("[tool.pyspace] python = \"{spec}\""),
+        None => reason,
+    };
+    println!(
+        "python: {} ({}, {})",
+        interp.path.display(),
+        interp.version,
+        interp.implementation
+    );
+    println!("reason: {reason}");
+
+    let venv_python = venv::venv_path(&root).join("bin/python");
+    if venv::exists(&root) {
+        match python::describe(&venv_python) {
+            Ok(v) if v.version == interp.version && v.implementation == interp.implementation => {
+                println!("venv: {} ({}) — in sync", venv_python.display(), v.version);
+            }
+            Ok(v) => {
+                println!(
+                    "venv: {} ({}) — MISMATCH, will be recreated on next sync/run",
+                    venv_python.display(),
+                    v.version
+                );
+            }
+            Err(_) => println!("venv: {} — unreadable", venv_python.display()),
+        }
+    } else {
+        println!("venv: none yet — created on next sync/run/venv");
+    }
+    Ok(())
 }
 
 fn human_bytes(bytes: u64) -> String {

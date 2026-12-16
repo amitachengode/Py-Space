@@ -179,6 +179,15 @@ pub fn select(project_root: &Path) -> Result<Interpreter, PythonError> {
 /// Like [`select`], but an explicit spec (path or "major.minor") takes
 /// precedence over env var and `.python-version`.
 pub fn select_with(project_root: &Path, spec: Option<&str>) -> Result<Interpreter, PythonError> {
+    explain(project_root, spec).map(|(i, _)| i)
+}
+
+/// Like [`select_with`], but also returns a human-readable reason for the
+/// choice (which precedence level won).
+pub fn explain(
+    project_root: &Path,
+    spec: Option<&str>,
+) -> Result<(Interpreter, String), PythonError> {
     let interpreters = discover();
     if interpreters.is_empty() {
         return Err(PythonError::NotFound);
@@ -188,14 +197,14 @@ pub fn select_with(project_root: &Path, spec: Option<&str>) -> Result<Interprete
     if let Some(spec) = spec
         && let Some(found) = match_spec(&interpreters, spec)
     {
-        return Ok(found);
+        return Ok((found, format!("explicit spec `{spec}`")));
     }
 
     // Explicit env var: path or "major.minor" spec.
     if let Some(spec) = std::env::var_os("PYSPACE_PYTHON") {
         let spec = spec.to_string_lossy();
         if let Some(found) = match_spec(&interpreters, &spec) {
-            return Ok(found);
+            return Ok((found, format!("PYSPACE_PYTHON=`{spec}`")));
         }
     }
 
@@ -203,7 +212,7 @@ pub fn select_with(project_root: &Path, spec: Option<&str>) -> Result<Interprete
     if let Some(spec) = read_python_version_file(project_root)
         && let Some(found) = match_spec(&interpreters, &spec)
     {
-        return Ok(found);
+        return Ok((found, format!(".python-version=`{spec}`")));
     }
 
     // Default: prefer CPython, then highest version.
@@ -216,7 +225,8 @@ pub fn select_with(project_root: &Path, spec: Option<&str>) -> Result<Interprete
             .then(b.version.cmp(&a.version))
             .then(a.path.cmp(&b.path))
     });
-    sorted.pop().ok_or(PythonError::NotFound)
+    let found = sorted.pop().ok_or(PythonError::NotFound)?;
+    Ok((found, "default (highest CPython)".to_string()))
 }
 
 fn match_spec(interpreters: &[Interpreter], spec: &str) -> Option<Interpreter> {
