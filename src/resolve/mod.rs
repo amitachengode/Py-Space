@@ -192,7 +192,7 @@ fn deps_of(meta: &PackageMetadata, version: &str) -> Vec<Requirement> {
         .get(version)
         .cloned()
         .or_else(|| {
-            let latest = meta.releases.keys().next_back()?;
+            let latest = meta.latest_version()?;
             (latest == version).then(|| meta.requires_dist.clone())
         })
         .unwrap_or_default();

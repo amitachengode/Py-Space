@@ -75,3 +75,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (applied while the package is locked)
 - Tag-triggered GitHub release workflow (`.github/workflows/release.yml`)
   building binaries for Linux/macOS/Windows on `v*` tag pushes
+
+### Fixed
+
+- `pyspace info` and the resolver's `requires_dist` fallback now order
+  versions by PEP 440 instead of lexicographically (`2.34.2` no longer
+  loses to `2.9.2`)
+- `pyproject.toml` edits no longer leave a stray empty `[tool]` table, and
+  removing the last dev dependency prunes `[tool.pyspace]`/`[tool]`
+  entirely
+- `.venv` is recreated automatically when the selected interpreter
+  changes (e.g. after `python use`); `python use` warns ahead of time
+- `sync --dry-run` reports only packages not already installed

@@ -259,6 +259,18 @@ async fn main() -> Result<()> {
                     pin,
                     i.path.display()
                 );
+                // Warn when the existing .venv was built by a different
+                // interpreter — the next sync/run/add recreates it.
+                let venv_python = venv::venv_path(&root).join("bin/python");
+                if venv::exists(&root)
+                    && let Ok(prev) = python::describe(&venv_python)
+                    && (prev.version != i.version || prev.implementation != i.implementation)
+                {
+                    println!(
+                        "note: existing .venv uses {} — it will be recreated on the next sync/run",
+                        prev.version
+                    );
+                }
                 Ok(())
             }
             None => {
@@ -284,18 +296,21 @@ async fn main() -> Result<()> {
             let meta = MetadataSource::package_metadata(&client, &args.package).await?;
             println!("name: {}", meta.name);
             println!("versions: {}", meta.releases.len());
-            for (version, files) in meta.releases.iter().rev().take(10) {
+            let versions = meta.versions_desc();
+            for version in versions.iter().take(10) {
+                let files = &meta.releases[*version];
                 let wheels = files
                     .iter()
                     .filter(|f| f.packagetype == "bdist_wheel")
                     .count();
                 println!("  {version}  ({} files, {wheels} wheels)", files.len());
             }
-            if meta.releases.len() > 10 {
-                println!("  ... and {} more", meta.releases.len() - 10);
+            if versions.len() > 10 {
+                println!("  ... and {} more", versions.len() - 10);
             }
-            if let Some((latest, files)) = meta.releases.iter().next_back() {
+            if let Some(latest) = meta.latest_version() {
                 println!("latest: {latest}");
+                let files = &meta.releases[latest];
                 for f in files.iter().take(5) {
                     let rp = f.requires_python.as_deref().unwrap_or("any");
                     println!("  {}  requires-python: {rp}", f.filename);
@@ -332,10 +347,24 @@ async fn main() -> Result<()> {
 /// Honors `[tool.pyspace] python` / `.python-version` via `select_with`.
 fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> Result<()> {
     venv::remove_state(root)?;
-    if venv::exists(root) {
-        return Ok(());
-    }
     let interpreter = python::select_with(root, python_spec)?;
+    if venv::exists(root) {
+        // Recreate when the venv's interpreter no longer matches the
+        // selected one (e.g. after `python use` or a pin change).
+        let venv_python = venv::venv_path(root).join("bin/python");
+        let matches = python::describe(&venv_python).is_ok_and(|i| {
+            i.version == interpreter.version && i.implementation == interpreter.implementation
+        });
+        if matches {
+            return Ok(());
+        }
+        venv::clear(root)?;
+        println!(
+            "Recreating .venv for Python {} ({})",
+            interpreter.version,
+            interpreter.path.display()
+        );
+    }
     let v = venv::create(root, &interpreter)?;
     gitignore::ensure(root, &gitignore_extras(root, &locked_package_names(root)))?;
     println!(
@@ -428,8 +457,28 @@ async fn sync_project(dry_run: bool) -> Result<()> {
         .collect();
     gitignore::ensure(&root, &gitignore_extras(&root, &locked_names))?;
     if dry_run {
-        println!("would install {} packages:", lockfile.package.len());
-        for pkg in &lockfile.package {
+        // Only report what a real sync would still install — packages
+        // already present in .venv are skipped by the installer.
+        let site_packages = if venv::exists(&root) {
+            install::site_packages(&venv::venv_path(&root)).ok()
+        } else {
+            None
+        };
+        let pending: Vec<_> = lockfile
+            .package
+            .iter()
+            .filter(|p| {
+                site_packages
+                    .as_ref()
+                    .is_none_or(|sp| !install::is_installed(sp, &p.name, &p.version))
+            })
+            .collect();
+        if pending.is_empty() {
+            println!("all {} packages up to date", lockfile.package.len());
+            return Ok(());
+        }
+        println!("would install {} packages:", pending.len());
+        for pkg in pending {
             println!("  {} == {}", pkg.name, pkg.version);
         }
         return Ok(());
