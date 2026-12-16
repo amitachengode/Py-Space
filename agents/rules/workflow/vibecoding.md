@@ -5,7 +5,7 @@ How agent sessions should work on this repo.
 ## Before starting any task
 
 1. Read `agents/rules/core/project.md` for project context.
-2. Read `agents/rules/core/rust.md` for conventions.
+2. Read `agents/rules/rust/rust.md` for conventions.
 3. Read the specific prompt file for the task (in `agents/prompts/`).
 4. Check `git status` / `git log` to see current state — do not assume.
 
@@ -23,7 +23,9 @@ How agent sessions should work on this repo.
 - Summarize what was built, what was deferred, and any decisions made.
 - If a new convention or gotcha was discovered, append it to the relevant file
   in `agents/rules/`.
-- Do NOT commit unless explicitly asked.
+- Commit only per `instructions/git-and-releases.md` — the per-prompt
+  branch/merge flow there overrides this rule for authorized work; never
+  push without an explicit user request.
 
 ## Prompt lifecycle
 

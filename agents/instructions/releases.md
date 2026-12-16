@@ -45,21 +45,27 @@ Or push the tag explicitly:
 git push origin vX.Y.Z
 ```
 
-## 5. GitHub release (when remote exists)
+## 5. GitHub release
+
+Pushing the tag triggers `.github/workflows/release.yml`, which verifies
+the tag matches `Cargo.toml`, builds the release binary matrix
+(linux x86_64/aarch64, macOS, Windows), and creates the GitHub release
+with notes generated from `CHANGELOG.md`. Watch it:
 
 ```sh
-gh release create vX.Y.Z \
-  --title "pyspace vX.Y.Z" \
-  --notes-file CHANGELOG.md   # or generate notes: --generate-notes
+gh run list --workflow=release.yml
+gh run watch
 ```
 
-Attach release binaries when CI exists (future): `target/release/pyspace`
-for linux x86_64/aarch64, macOS, Windows.
+Do not also run `gh release create` manually — the workflow owns the
+release object for the tag.
 
 ## 6. Post-release
 
-- Verify `cargo install pyspace --version X.Y.Z` works (once published to
-  crates.io — requires `cargo publish`, a manual step for now).
+- Verify the workflow run went green and the release assets exist:
+  `gh release view vX.Y.Z`.
+- `cargo install pyspace --version X.Y.Z` works once published to
+  crates.io — requires `cargo publish`, a manual step for now.
 - Bump nothing else; start next cycle under `Unreleased` in the changelog.
 
 ## crates.io publishing (manual, when ready)

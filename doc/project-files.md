@@ -21,6 +21,8 @@ web = ["flask>=3"]
 
 [tool.pyspace]
 python = "3.12"            # interpreter spec for venv creation
+index-url = "https://pypi.org/simple"   # optional index override
+cache-dir = ".pycache"     # optional cache override (relative → project root)
 dev-dependencies = [
     "pytest>=8",
 ]
@@ -35,6 +37,11 @@ gitignore = [              # extra patterns for the managed block
   requested — group install support is not implemented yet.
 - `[tool.pyspace] python` is the preferred interpreter spec; it is
   overridden by `PYSPACE_PYTHON` and `--python`.
+- `[tool.pyspace] index-url` overrides the package index for this project
+  (precedence: `PYPI_INDEX_URL` env > this key > default PyPI).
+- `[tool.pyspace] cache-dir` overrides the global cache location for this
+  project (precedence: `PYSPACE_CACHE_DIR` env > this key > XDG default);
+  relative paths resolve against the project root.
 - `[tool.pyspace] gitignore` adds extra patterns to the managed
   `.gitignore` block (see below).
 

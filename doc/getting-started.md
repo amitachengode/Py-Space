@@ -30,10 +30,20 @@ That is the whole loop: **edit manifest → lock → sync → run**.
 ```sh
 pyspace add httpx              # add + re-lock + install
 pyspace add pytest --dev       # dev dependency ([tool.pyspace] dev-dependencies)
+pyspace add ./local-pkg        # local path dep (or git+https://… for git)
 pyspace remove httpx           # remove + re-lock + sync (uninstalls)
 pyspace lock                   # re-resolve and rewrite pyspace.lock only
 pyspace sync                   # install exactly what the lockfile says
+pyspace sync --locked          # sync, but fail if the lockfile is stale
 pyspace run pytest             # run any command inside .venv
+pyspace run                    # or run the project entry point src/main.py
+pyspace tree                   # show the locked dependency graph
+pyspace outdated               # see which packages have newer versions
+pyspace upgrade httpx          # bump one package (and its deps) to latest
+pyspace export                 # emit a requirements.txt pin list
+pyspace activate               # print shell exports for .venv
+pyspace shell                  # interactive shell inside .venv
+pyspace which                  # which interpreter was picked, and why
 pyspace info requests          # inspect a package on PyPI
 pyspace cache status           # inspect ~/.cache/pyspace
 ```

@@ -37,6 +37,27 @@ The error includes the backend's stderr tail. Common causes:
 
 Retry after `pyspace cache clean` if a cached build env seems corrupt.
 
+## `pyspace.lock is out of date — run pyspace lock`
+
+`sync --locked` re-resolves your requirements in memory and compares the
+result to the lockfile. This error means `pyproject.toml` changed since
+the last lock — run `pyspace lock` (or `pyspace add`/`remove`, which lock
+for you) and commit the updated `pyspace.lock`.
+
+## Source dependency errors (`add ./dir`, `add git+…`)
+
+- `` `./dir` is not a Python project directory `` — the path needs a
+  `pyproject.toml` with a `[project]` table (name + version).
+- `git clone failed` — check the URL is reachable; pyspace runs a shallow
+  `git clone` into the cache dir (`cache/git/`). Clones are reused, so
+  `pyspace cache clean` forces a fresh clone.
+- `source path … has no pyproject.toml` during `sync` — the locked path
+  moved or was deleted; fix the path in `pyproject.toml` and re-lock.
+  Relative `file:` paths are resolved against the project root.
+- Source packages rebuild on **every** `sync` — that's intentional so
+  local edits are picked up. If a build keeps failing, check the package's
+  own `[build-system]` requirements.
+
 ## `.gitignore` keeps re-adding entries
 
 That's intended — entries inside the `# >>> pyspace >>>` block are
