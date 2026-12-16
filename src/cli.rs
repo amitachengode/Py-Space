@@ -33,6 +33,10 @@ pub enum Commands {
     Outdated,
     /// Upgrade dependencies to the latest compatible versions
     Upgrade(UpgradeArgs),
+    /// Print shell commands that activate the project environment
+    Activate,
+    /// Spawn an interactive shell inside the project environment
+    Shell,
     /// List discovered Python interpreters
     Python(PythonArgs),
     /// Show package metadata from the package index
