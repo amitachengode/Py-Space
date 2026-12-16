@@ -315,8 +315,63 @@ pub async fn build_wheel(
     std::fs::create_dir_all(&unpack_root)?;
     let srcdir = unpack_sdist(&archive, &unpack_root)?;
 
+    let dest = compile_srcdir(
+        client,
+        &srcdir,
+        wheel_cache,
+        env_root,
+        interpreter,
+        &sdist.filename,
+        mp,
+    )
+    .await?;
+
+    // 4. Marker for reuse.
+    let wheel_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    std::fs::write(&marker, wheel_name)?;
+    Ok(dest)
+}
+
+/// Build a wheel from an already-unpacked source tree — a local directory
+/// or git checkout. Always builds fresh (no marker reuse) so edits to the
+/// source are picked up on every sync.
+pub async fn build_wheel_from_dir(
+    client: &PyPiClient,
+    srcdir: &Path,
+    wheel_cache: &Path,
+    env_root: &Path,
+    interpreter: &crate::python::Interpreter,
+    label: &str,
+    mp: Option<&indicatif::MultiProgress>,
+) -> Result<PathBuf, BuildError> {
+    compile_srcdir(
+        client,
+        srcdir,
+        wheel_cache,
+        env_root,
+        interpreter,
+        label,
+        mp,
+    )
+    .await
+}
+
+/// Steps 2–4 of [`build_wheel`]: build env, PEP 517 backend, move wheel
+/// into `wheel_cache`. `label` names the package in error messages.
+async fn compile_srcdir(
+    client: &PyPiClient,
+    srcdir: &Path,
+    wheel_cache: &Path,
+    env_root: &Path,
+    interpreter: &crate::python::Interpreter,
+    label: &str,
+    mp: Option<&indicatif::MultiProgress>,
+) -> Result<PathBuf, BuildError> {
     // 2. Build-system requires.
-    let bs = read_build_system(&srcdir)?;
+    let bs = read_build_system(srcdir)?;
     let build_site = ensure_build_env(client, &bs, interpreter, env_root, wheel_cache, mp).await?;
 
     // 3. Drive the backend.
@@ -331,7 +386,7 @@ pub async fn build_wheel(
 
     let mut cmd = std::process::Command::new(&interpreter.path);
     cmd.arg(&driver)
-        .arg(&srcdir)
+        .arg(srcdir)
         .arg(&outdir)
         .arg(&build_site)
         .arg(&bs.build_backend);
@@ -351,7 +406,7 @@ pub async fn build_wheel(
             .rev()
             .collect::<Vec<_>>()
             .join("\n");
-        return Err(BuildError::Backend(sdist.filename.clone(), tail));
+        return Err(BuildError::Backend(label.to_string(), tail));
     }
     let wheel_name = stdout
         .lines()
@@ -364,14 +419,16 @@ pub async fn build_wheel(
         return Err(BuildError::NoWheelProduced);
     }
 
-    // 4. Move into the wheel cache + marker for reuse.
+    // 4. Move into the wheel cache.
     std::fs::create_dir_all(wheel_cache)?;
     let dest = wheel_cache.join(&wheel_name);
+    if dest.exists() {
+        std::fs::remove_file(&dest)?;
+    }
     std::fs::rename(&built, &dest).or_else(|_| {
         std::fs::copy(&built, &dest)?;
         std::fs::remove_file(&built)
     })?;
-    std::fs::write(&marker, &wheel_name)?;
     Ok(dest)
 }
 

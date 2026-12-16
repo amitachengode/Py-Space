@@ -25,6 +25,18 @@ pub enum ResolveError {
     Index(#[from] PyPiError),
 }
 
+/// Where a resolved package's source lives when it isn't an index
+/// release — a local directory or a git checkout.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PackageSource {
+    /// Absolute path to a local source tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<std::path::PathBuf>,
+    /// `git+` URL (without the `git+` prefix) of a git checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git: Option<String>,
+}
+
 /// A fully-resolved package pin (map key holds the normalized name).
 #[derive(Debug, Clone)]
 pub struct ResolvedPackage {
@@ -34,6 +46,8 @@ pub struct ResolvedPackage {
     /// `Requires-Dist` entries for this version (best effort; may be empty
     /// when the index doesn't expose per-version deps).
     pub requires_dist: Vec<String>,
+    /// Non-index source (`path`/`git` dep); `None` for index packages.
+    pub source: Option<PackageSource>,
 }
 
 #[derive(Debug, Default)]
@@ -299,6 +313,7 @@ where
                                     .iter()
                                     .map(|r| r.to_string())
                                     .collect(),
+                                source: None,
                             },
                         );
                         pinned = true;

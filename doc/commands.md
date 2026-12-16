@@ -59,11 +59,27 @@ missing. `--dev` targets `[tool.pyspace] dev-dependencies`. `--dry-run`
 validates the requirement and reports what would happen without touching
 anything; if locking or syncing fails the manifest edit is rolled back.
 
-## `pyspace remove <name>`
+Local directories and git repositories can be added directly:
+
+```console
+$ pyspace add ./local-pkg          # path → `name @ file:local-pkg`
+$ pyspace add ../shared-lib        # `..` paths are stored relative to the project root
+$ pyspace add git+https://github.com/org/repo.git
+```
+
+Path dependencies are stored as `name @ file:<path>` with the path
+relative to the project root when possible (absolute paths stay absolute),
+so the manifest survives moving the project directory. Git dependencies
+are stored as `name @ git+<url>` and cloned into the cache dir on lock.
+Both are rebuilt from source on every `sync` (edits are picked up), and
+their own `dependencies` are resolved transitively.
+
+## `pyspace remove <name> [--dry-run]`
 
 Remove matching entries from `dependencies`/`dev-dependencies` (matched by
 normalized name), then re-lock and sync. `.venv` is created automatically
 if missing. Packages no longer in the lockfile are uninstalled from `.venv`.
+`--dry-run` shows what would be removed without writing anything.
 
 ## `pyspace lock [--upgrade]`
 
@@ -72,14 +88,17 @@ and version specifiers) and write `pyspace.lock`. Does not touch `.venv`.
 `--upgrade` is accepted for forward compatibility but currently has no
 effect — `lock` always resolves to the newest compatible versions.
 
-## `pyspace sync [--dry-run]`
+## `pyspace sync [--dry-run] [--locked]`
 
 Install everything pinned in `pyspace.lock` into `.venv`, then uninstall
 anything installed that is no longer locked. `.venv` is created
 automatically if missing (`--dry-run` never creates one). Packages with no
 wheel are built from their sdist via PEP 517 (see
-[how-it-works](how-it-works.md#sdist-builds)). `--dry-run` lists what would
-be installed.
+[how-it-works](how-it-works.md#sdist-builds)); path/git dependencies are
+rebuilt from their source checkout. Already-installed packages are
+skipped. `--dry-run` lists what would be installed. `--locked` verifies
+the lockfile is fresh (re-resolves in memory and compares pins) and fails
+with "run `pyspace lock`" when it isn't — useful in CI.
 
 ## `pyspace run [command] [args...]`
 
@@ -95,6 +114,48 @@ pyspace run                  # runs src/main.py
 pyspace run python script.py
 pyspace run pytest -x
 ```
+
+## `pyspace tree`
+
+Print the resolved dependency graph from `pyspace.lock` — each locked
+package with its `requires_dist` children, indented by depth.
+
+## `pyspace export [--dev] [--with-dev]`
+
+Write a `requirements.txt`-compatible pin list to stdout: every locked
+package reachable from `dependencies` (plus dev groups with the flags) as
+`name==version`, or `name @ file:...` / `name @ git+...` for source
+dependencies (paths emitted absolute).
+
+## `pyspace outdated`
+
+Compare each locked package against the index and list version upgrades.
+Path/git dependencies are skipped (they have no index version).
+
+## `pyspace upgrade [pkg...]`
+
+Re-resolve to the newest compatible versions and re-lock + sync. With no
+arguments everything floats; with package names only those packages (and
+their transitive dependencies) are upgraded while the rest stay pinned.
+
+## `pyspace activate`
+
+Print the shell commands that put the project `.venv` on `PATH` —
+evaluate with e.g. `eval "$(pyspace activate)"`.
+
+## `pyspace shell`
+
+Spawn an interactive shell (`$SHELL`) with the project `.venv` activated.
+
+## `pyspace which`
+
+Show which interpreter the project resolves to (and which precedence
+source selected it) plus the `.venv` sync state.
+
+## `pyspace completions <bash|zsh|fish|powershell|elvish>`
+
+Print a shell completion script to stdout, e.g.
+`pyspace completions bash > ~/.local/share/bash-completion/completions/pyspace`.
 
 ## `pyspace info <package>`
 
