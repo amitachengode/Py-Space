@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
 console = "0.15.11"
 flate2 = "1.1.5"
 indicatif = "0.18.6"

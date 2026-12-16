@@ -39,6 +39,8 @@ pub enum Commands {
     Shell,
     /// Show which Python interpreter the project resolves to and why
     Which,
+    /// Print shell completion script for the given shell
+    Completions(CompletionsArgs),
     /// List discovered Python interpreters
     Python(PythonArgs),
     /// Show package metadata from the package index
@@ -113,6 +115,13 @@ pub struct ExportArgs {
 pub struct UpgradeArgs {
     /// Packages to upgrade (default: all locked packages)
     pub packages: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CompletionsArgs {
+    /// Shell to generate completions for
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
 }
 
 #[derive(Args, Debug)]

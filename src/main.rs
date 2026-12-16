@@ -85,6 +85,13 @@ async fn main() -> Result<()> {
         Commands::Activate => activate_project(),
         Commands::Shell => shell_project(),
         Commands::Which => which_project(),
+        Commands::Completions(args) => {
+            use clap::CommandFactory;
+            let mut cmd = cli::Cli::command();
+            let name = cmd.get_name().to_string();
+            clap_complete::generate(args.shell, &mut cmd, name, &mut std::io::stdout());
+            Ok(())
+        }
         Commands::Add(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
