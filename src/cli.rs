@@ -55,6 +55,9 @@ pub struct AddArgs {
 pub struct RemoveArgs {
     /// Package name to remove
     pub package: String,
+    /// Show what would change without writing anything
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]

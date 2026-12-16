@@ -131,6 +131,33 @@ async fn main() -> Result<()> {
         Commands::Remove(args) => {
             let cwd = std::env::current_dir()?;
             let root = project::find_project_root(&cwd)?;
+            if args.dry_run {
+                let p = project::load(&cwd)?;
+                let target = pypi::normalize_name(&args.package);
+                let hits: Vec<&str> = p
+                    .project
+                    .dependencies
+                    .iter()
+                    .map(String::as_str)
+                    .chain(p.pyspace.dev_dependencies.iter().map(String::as_str))
+                    .filter(|s| project::requirement_name(s) == target)
+                    .collect();
+                if hits.is_empty() {
+                    println!("`{}` not found in manifest", args.package);
+                } else {
+                    println!(
+                        "would remove {} entr{} from {}",
+                        hits.len(),
+                        if hits.len() == 1 { "y" } else { "ies" },
+                        root.join("pyproject.toml").display()
+                    );
+                    for h in hits {
+                        println!("  {h}");
+                    }
+                    println!("then re-lock and sync .venv");
+                }
+                return Ok(());
+            }
             let python_spec = project::load(&cwd)?.pyspace.python.clone();
             ensure_venv(&root, python_spec.as_deref())?;
             let removed = project::remove_dependency(&root, &args.package)?;
