@@ -168,6 +168,19 @@ pub fn requirement_name(spec: &str) -> String {
     crate::pypi::normalize_name(head)
 }
 
+/// Mark `[tool]` implicit when it only contains subtables, so toml_edit
+/// doesn't emit a bare `[tool]` header. Also cleans up strays left by
+/// older versions on the next write.
+fn normalize_tool(doc: &mut toml_edit::DocumentMut) {
+    let only_subtables = doc
+        .get("tool")
+        .and_then(|t| t.as_table())
+        .is_some_and(|t| t.iter().all(|(_, i)| !i.is_value()));
+    if only_subtables && let Some(t) = doc.get_mut("tool").and_then(|t| t.as_table_mut()) {
+        t.set_implicit(true);
+    }
+}
+
 /// Append `requirement` to `[project.dependencies]` or, when `dev` is true,
 /// to `[tool.pyspace] dev-dependencies`. Idempotent on exact string match.
 pub fn add_dependency(root: &Path, requirement: &str, dev: bool) -> Result<(), ProjectError> {
@@ -182,15 +195,21 @@ pub fn add_dependency(root: &Path, requirement: &str, dev: bool) -> Result<(), P
 
     let req = requirement.trim();
     if dev {
-        let entry = doc
+        // `tool` is created implicit so an empty `[tool]` header is never
+        // serialized — only `[tool.pyspace]` should appear.
+        let tool = doc
             .entry("tool")
+            .or_insert_with(|| {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                toml_edit::Item::Table(t)
+            })
+            .as_table_mut()
+            .ok_or_else(|| ProjectError::Edit("[tool] is not a table".into()))?;
+        let entry = tool
+            .entry("pyspace")
             .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
             .as_table_mut()
-            .and_then(|t| {
-                t.entry("pyspace")
-                    .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
-                    .as_table_mut()
-            })
             .ok_or_else(|| ProjectError::Edit("[tool.pyspace] is not a table".into()))?;
         let arr = entry
             .entry("dev-dependencies")
@@ -219,6 +238,7 @@ pub fn add_dependency(root: &Path, requirement: &str, dev: bool) -> Result<(), P
         }
     }
 
+    normalize_tool(&mut doc);
     std::fs::write(&manifest_path, doc.to_string()).map_err(|e| ProjectError::Io {
         path: manifest_path,
         source: e,
@@ -245,6 +265,35 @@ pub fn remove_dependency(root: &Path, name: &str) -> Result<usize, ProjectError>
         );
 
     if removed > 0 {
+        // Drop `[tool.pyspace]` / `[tool]` headers left empty by the
+        // removal so no stray tables are serialized.
+        let mut drop_tool = false;
+        if let Some(tool) = doc.get_mut("tool").and_then(|t| t.as_table_mut()) {
+            if let Some(pyspace) = tool.get_mut("pyspace").and_then(|p| p.as_table_mut()) {
+                // An emptied dev-dependencies array is noise — drop the key.
+                let dd_empty = pyspace
+                    .get("dev-dependencies")
+                    .and_then(|i| i.as_value())
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| a.is_empty());
+                if dd_empty {
+                    pyspace.remove("dev-dependencies");
+                }
+            }
+            let pyspace_empty = tool
+                .get("pyspace")
+                .and_then(|p| p.as_table_like())
+                .is_some_and(|p| p.iter().next().is_none());
+            if pyspace_empty {
+                tool.remove("pyspace");
+            }
+            drop_tool = tool.iter().next().is_none();
+        }
+        if drop_tool {
+            doc.as_table_mut().remove("tool");
+        } else {
+            normalize_tool(&mut doc);
+        }
         std::fs::write(&manifest_path, doc.to_string()).map_err(|e| ProjectError::Io {
             path: manifest_path,
             source: e,

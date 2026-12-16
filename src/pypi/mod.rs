@@ -55,6 +55,35 @@ pub struct PackageMetadata {
     pub requires_dist_by_version: BTreeMap<String, Vec<String>>,
 }
 
+/// PEP 440 ordering for a version string; unparseable versions sort last.
+fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use pep440_rs::Version;
+    use std::str::FromStr;
+    match (Version::from_str(a), Version::from_str(b)) {
+        (Ok(va), Ok(vb)) => va.cmp(&vb),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+impl PackageMetadata {
+    /// Release versions sorted newest-first by PEP 440 order.
+    /// (`releases` itself is a BTreeMap, i.e. lexicographic — `"2.9.2"`
+    /// sorts above `"2.34.2"` — so never rely on its iteration order
+    /// for "latest".)
+    pub fn versions_desc(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self.releases.keys().map(String::as_str).collect();
+        v.sort_by(|a, b| version_cmp(b, a));
+        v
+    }
+
+    /// Highest release version by PEP 440 order, if any.
+    pub fn latest_version(&self) -> Option<&str> {
+        self.versions_desc().into_iter().next()
+    }
+}
+
 /// Abstraction over package metadata sources so the resolver can be tested
 /// without network access.
 pub trait MetadataSource {
