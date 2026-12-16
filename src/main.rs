@@ -742,13 +742,14 @@ fn export_requirements(args: &cli::ExportArgs) -> Result<()> {
 async fn outdated_project() -> Result<()> {
     let cwd = std::env::current_dir()?;
     let root = project::find_project_root(&cwd)?;
+    let p = project::load(&cwd)?;
     let lock = lock::read(&root).map_err(|e| {
         anyhow::anyhow!(
             "cannot read {}: {e} — run `pyspace lock` first",
             lock::lock_path(&root).display()
         )
     })?;
-    let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
+    let client = project_client(&root, &p)?;
 
     let mut outdated = 0usize;
     for pkg in &lock.package {
@@ -843,11 +844,34 @@ async fn upgrade_project(packages: &[String]) -> Result<()> {
     }
 
     let interpreter = python::select_with(&root, p.pyspace.python.as_deref())?;
-    let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
+    let client = project_client(&root, &p)?;
     let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
     let lockfile = lock::from_resolution(&resolution, p.project.requires_python.clone());
     lock::write(&lockfile, &root)?;
     sync_project(false, false).await
+}
+
+/// Effective cache root for a project: `[tool.pyspace] cache-dir`
+/// (relative paths resolve against the project root) or the global cache.
+fn cache_root_for(root: &std::path::Path, p: &project::PyProject) -> std::path::PathBuf {
+    match p.pyspace.cache_dir.as_deref() {
+        Some(dir) => {
+            let d = std::path::PathBuf::from(dir);
+            if d.is_absolute() { d } else { root.join(d) }
+        }
+        None => cache::root(),
+    }
+}
+
+/// PyPiClient for a project: `PYPI_INDEX_URL` env > `[tool.pyspace]
+/// index-url` > default index; metadata cached under the project's
+/// effective cache dir.
+fn project_client(root: &std::path::Path, p: &project::PyProject) -> Result<pypi::PyPiClient> {
+    let index = std::env::var("PYPI_INDEX_URL")
+        .ok()
+        .or_else(|| p.pyspace.index_url.clone());
+    let cache_root = cache_root_for(root, p);
+    Ok(pypi::PyPiClient::new(index)?.with_metadata_cache(cache::metadata_dir_in(&cache_root)))
 }
 
 /// Resolve project deps and write `pyspace.lock`.
@@ -856,7 +880,7 @@ async fn lock_project() -> Result<()> {
     let project = project::load(&cwd)?;
     let root = project::find_project_root(&cwd)?;
     let interpreter = python::select_with(&root, project.pyspace.python.as_deref())?;
-    let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
+    let client = project_client(&root, &project)?;
     let mut reqs = project.project.dependencies.clone();
     reqs.extend(project.pyspace.dev_dependencies.iter().cloned());
     let resolution = resolve::resolve(&client, &reqs, &interpreter.version).await?;
@@ -914,8 +938,9 @@ async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
     let venv_root = venv::venv_path(&root);
     let site_packages = install::site_packages(&venv_root)?;
     let venv_bin = venv_root.join("bin");
-    let client = pypi::PyPiClient::new(None)?.with_metadata_cache(cache::metadata_dir());
-    let cache_dir = cache::wheels_dir();
+    let client = project_client(&root, &manifest)?;
+    let cache_root = cache_root_for(&root, &manifest);
+    let cache_dir = cache::wheels_dir_in(&cache_root);
     let interpreter = python::describe(&venv_root.join("bin/python"))
         .ok()
         .or_else(|| python::select_with(&root, None).ok())
@@ -983,7 +1008,7 @@ async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
                 &client,
                 dist,
                 &cache_dir,
-                &cache::root().join("build"),
+                &cache_root.join("build"),
                 &interpreter,
                 &pkg.name,
                 mp.as_ref(),

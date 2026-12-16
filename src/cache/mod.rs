@@ -15,13 +15,27 @@ pub enum CacheError {
     },
 }
 
-/// Global cache root: `$XDG_CACHE_HOME/pyspace` or `~/.cache/pyspace`.
+/// Global cache root: `PYSPACE_CACHE_DIR` (used as-is) →
+/// `$XDG_CACHE_HOME/pyspace` → `~/.cache/pyspace`.
 pub fn root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PYSPACE_CACHE_DIR") {
+        return PathBuf::from(dir);
+    }
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("pyspace")
+}
+
+/// Wheel cache dir under an explicit cache root (see [`root_for_project`]).
+pub fn wheels_dir_in(root: &std::path::Path) -> PathBuf {
+    root.join("wheels")
+}
+
+/// Metadata cache dir under an explicit cache root.
+pub fn metadata_dir_in(root: &std::path::Path) -> PathBuf {
+    root.join("metadata")
 }
 
 pub fn wheels_dir() -> PathBuf {
@@ -32,14 +46,14 @@ pub fn metadata_dir() -> PathBuf {
     root().join("metadata")
 }
 
-/// Metadata cache file for a normalized package name.
-pub fn metadata_path(name: &str) -> PathBuf {
-    metadata_dir().join(format!("{}.json", crate::pypi::normalize_name(name)))
+/// Metadata cache file for a normalized package name under `dir`.
+pub fn metadata_path_in(dir: &std::path::Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.json", crate::pypi::normalize_name(name)))
 }
 
 /// Is the cached metadata for `name` fresh (younger than TTL)?
-pub fn metadata_fresh(name: &str) -> bool {
-    let path = metadata_path(name);
+pub fn metadata_fresh_in(dir: &std::path::Path, name: &str) -> bool {
+    let path = metadata_path_in(dir, name);
     let Ok(meta) = std::fs::metadata(&path) else {
         return false;
     };
@@ -52,10 +66,9 @@ pub fn metadata_fresh(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Read cached metadata JSON for `name`, if present (freshness checked by
-/// caller via [`metadata_fresh`]).
-pub fn read_metadata(name: &str) -> Result<Option<String>, CacheError> {
-    let path = metadata_path(name);
+/// Read cached metadata JSON for `name` under `dir`, if present.
+pub fn read_metadata_in(dir: &std::path::Path, name: &str) -> Result<Option<String>, CacheError> {
+    let path = metadata_path_in(dir, name);
     match std::fs::read_to_string(&path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -63,9 +76,9 @@ pub fn read_metadata(name: &str) -> Result<Option<String>, CacheError> {
     }
 }
 
-/// Write metadata JSON for `name`.
-pub fn write_metadata(name: &str, json: &str) -> Result<(), CacheError> {
-    let path = metadata_path(name);
+/// Write metadata JSON for `name` under `dir`.
+pub fn write_metadata_in(dir: &std::path::Path, name: &str, json: &str) -> Result<(), CacheError> {
+    let path = metadata_path_in(dir, name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|source| CacheError::Io {
             path: parent.to_path_buf(),
@@ -78,6 +91,7 @@ pub fn write_metadata(name: &str, json: &str) -> Result<(), CacheError> {
     })
 }
 
+/// Write metadata JSON for `name`.
 /// Remove the entire cache directory. Returns bytes freed (approximate).
 pub fn clean() -> Result<u64, CacheError> {
     let root = root();
@@ -137,22 +151,24 @@ mod tests {
     fn metadata_roundtrip() {
         // Use a unique name to avoid clobbering real cache in dev env.
         let name = "pyspace-test-unique-pkg";
-        write_metadata(name, "{\"ok\":true}").unwrap();
+        let dir = metadata_dir();
+        write_metadata_in(&dir, name, "{\"ok\":true}").unwrap();
         assert_eq!(
-            read_metadata(name).unwrap().as_deref(),
+            read_metadata_in(&dir, name).unwrap().as_deref(),
             Some("{\"ok\":true}")
         );
-        assert!(metadata_fresh(name));
-        let _ = std::fs::remove_file(metadata_path(name));
+        assert!(metadata_fresh_in(&dir, name));
+        let _ = std::fs::remove_file(metadata_path_in(&dir, name));
     }
 
     #[test]
     fn missing_metadata_is_none() {
+        let dir = metadata_dir();
         assert!(
-            read_metadata("definitely-not-a-real-pkg-xyz")
+            read_metadata_in(&dir, "definitely-not-a-real-pkg-xyz")
                 .unwrap()
                 .is_none()
         );
-        assert!(!metadata_fresh("definitely-not-a-real-pkg-xyz"));
+        assert!(!metadata_fresh_in(&dir, "definitely-not-a-real-pkg-xyz"));
     }
 }
