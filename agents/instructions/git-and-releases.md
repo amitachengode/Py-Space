@@ -84,9 +84,9 @@ For each prompt that produces user-facing changes:
 ## Releases / tags
 
 - Tag releases as `vX.Y.Z` (annotated: `git tag -a vX.Y.Z -m "..."`).
-- The full release procedure — checks, version bump, changelog, tag, push,
-  GitHub release, crates.io — lives in `instructions/releases.md`.
-- No automated release pipeline yet — manual is fine at this stage.
+- Pushing the tag triggers `.github/workflows/release.yml`, which builds
+  the 5-platform binary matrix and creates the GitHub release with
+  changelog notes — the full procedure lives in `instructions/releases.md`.
 
 ## Prompt status & git
 

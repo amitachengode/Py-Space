@@ -15,9 +15,9 @@ hand-written code.
 
 ## Non-goals (initially)
 
-- Publishing packages to PyPI
-- Replacing pip entirely — pyspace manages environments; it does not need to be
-  a general-purpose pip replacement on day one
+- Replacing pip entirely on day one — pyspace manages environments; general
+  PEP 517 build/publish support is specced (`prompts/features/17`) but not
+  yet implemented
 
 ## Tech stack
 
@@ -30,20 +30,26 @@ hand-written code.
 - **Logging:** `tracing` + `tracing-subscriber`
 - **Parallelism:** `rayon` or `tokio` tasks for downloads
 
-## Repo layout (planned)
+## Repo layout
 
 ```
 pyspace/            # workspace root (this repo)
 ├── Cargo.toml      # single crate to start; split into workspace later if needed
 ├── src/
-│   ├── main.rs     # CLI entrypoint (clap)
-│   ├── cli.rs      # command definitions
-│   ├── project/    # pyproject.toml parsing, project discovery
-│   ├── resolve/    # dependency resolution
+│   ├── main.rs     # CLI entrypoint + command implementations
+│   ├── cli.rs      # clap command definitions
+│   ├── project/    # pyproject.toml parsing, project discovery, manifest edits
+│   ├── python/     # interpreter discovery + managed installs (install.rs)
 │   ├── venv/       # virtualenv creation/management
-│   ├── install/    # wheel/sdist download + install
+│   ├── pypi/       # PyPI JSON API + simple-index client, metadata cache
+│   ├── resolve/    # dependency resolution (index requirements)
+│   ├── source/     # path/git dependency acquisition + metadata
+│   ├── install/    # wheel download/verify/extract into site-packages
+│   ├── build/      # PEP 517 sdist/source → wheel builds
 │   ├── lock/       # lockfile read/write
-│   └── cache/      # global package cache
+│   ├── cache/      # global package cache
+│   ├── config/     # global config file
+│   └── gitignore/  # managed .gitignore block + pattern rules
 └── agents/         # vibecoding docs (this directory)
 ```
 
