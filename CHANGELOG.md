@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace python uninstall <spec>` — remove pyspace-managed interpreter
   installs; warns when the project's `.venv` links into the removed
   interpreter
+- `pyspace build [--sdist] [--wheel] [--out-dir <dir>]` — build the
+  project's sdist and/or wheel into `dist/` via its PEP 517 backend;
+  build requirements install into the shared isolated build-env cache
+- `pyspace publish [--repository <url>] [--dry-run]` — upload `dist/`
+  artifacts to PyPI (or any legacy-API endpoint, e.g. TestPyPI) with
+  token/basic auth from env vars or `~/.config/pyspace/credentials.toml`
+- `dist/` added to the managed `.gitignore` block
 
 ### Fixed
 

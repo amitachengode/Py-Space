@@ -309,17 +309,16 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
         let wheel = if let Some(src) = &pkg.source {
             let srcdir = source_dir(&root, &cache_root, src)?;
             print_line(format!("  building {} from source", pkg.name));
-            build::build_wheel_from_dir(
-                &client,
-                &srcdir,
-                &cache_dir,
-                &cache_root.join("build"),
-                &interpreter,
-                &pkg.name,
-                mp.as_ref(),
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("source build failed for {}: {e}", pkg.name))?
+            let ctx = build::BuildContext {
+                client: &client,
+                interpreter: &interpreter,
+                env_root: &cache_root.join("build"),
+                wheel_cache: &cache_dir,
+                mp: mp.as_ref(),
+            };
+            build::build_wheel_from_dir(&ctx, &srcdir, &pkg.name)
+                .await
+                .map_err(|e| anyhow::anyhow!("source build failed for {}: {e}", pkg.name))?
         } else {
             let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
             let dist = install::select_dist(&dists, &interpreter)
@@ -329,17 +328,16 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
             } else {
                 // sdist → PEP 517 build into a wheel first.
                 print_line(format!("  building {} from sdist", pkg.name));
-                build::build_wheel(
-                    &client,
-                    dist,
-                    &cache_dir,
-                    &cache_root.join("build"),
-                    &interpreter,
-                    &pkg.name,
-                    mp.as_ref(),
-                )
-                .await
-                .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?
+                let ctx = build::BuildContext {
+                    client: &client,
+                    interpreter: &interpreter,
+                    env_root: &cache_root.join("build"),
+                    wheel_cache: &cache_dir,
+                    mp: mp.as_ref(),
+                };
+                build::build_wheel(&ctx, dist, &pkg.name)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?
             }
         };
         install::install_wheel(&wheel, &site_packages, &venv_bin)

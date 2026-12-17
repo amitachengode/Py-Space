@@ -10,9 +10,9 @@ Prompts are numbered and dependency-ordered. Work in this order:
 3. `prompts/features/` — after all core prompts are done, roughly in
    numeric order: cache (08) → add/remove (09) → run (10) → sdist (11) →
    gitignore (12) → release workflow (13) → gitignore patterns (14) →
-   python install (15). 16 (workspaces) and 17 (build/publish) are
+   python install (15) → build/publish (17). 16 (workspaces) is
    specced but unimplemented — confirm with the user before starting
-   either.
+   it.
 
 ## Finding the next one
 

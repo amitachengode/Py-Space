@@ -47,6 +47,10 @@ pub enum Commands {
     Info(InfoArgs),
     /// Manage the global package cache
     Cache(CacheArgs),
+    /// Build distributable artifacts (sdist/wheel) into dist/
+    Build(BuildArgs),
+    /// Upload dist/ artifacts to a package index
+    Publish(PublishArgs),
 }
 
 #[derive(Args, Debug)]
@@ -179,6 +183,33 @@ pub struct InfoArgs {
     /// Package index URL (default: PyPI, or PYPI_INDEX_URL)
     #[arg(long)]
     pub index_url: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct BuildArgs {
+    /// Only build the sdist
+    #[arg(long)]
+    pub sdist: bool,
+    /// Only build the wheel
+    #[arg(long)]
+    pub wheel: bool,
+    /// Output directory (default: dist/)
+    #[arg(long)]
+    pub out_dir: Option<std::path::PathBuf>,
+    /// Python interpreter for the build backend
+    #[arg(long)]
+    pub python: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct PublishArgs {
+    /// Upload endpoint (default: PyPI legacy API; e.g. TestPyPI:
+    /// https://test.pypi.org/legacy/)
+    #[arg(long)]
+    pub repository: Option<String>,
+    /// Print the upload plan without network writes
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]

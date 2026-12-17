@@ -3,6 +3,7 @@
 
 pub(crate) mod env;
 pub(crate) mod misc;
+pub(crate) mod package;
 pub(crate) mod project;
 pub(crate) mod python;
 

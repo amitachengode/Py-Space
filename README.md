@@ -66,6 +66,8 @@ pyspace run python -c "import requests; print(requests.__version__)"
 | `pyspace which` | Show resolved interpreter and why |
 | `pyspace completions <sh>` | Print shell completion scripts |
 | `pyspace cache clean/status` | Manage the global package cache |
+| `pyspace build` | Build sdist/wheel into `dist/` via PEP 517 |
+| `pyspace publish` | Upload `dist/` artifacts to PyPI/TestPyPI |
 
 ## Development
 

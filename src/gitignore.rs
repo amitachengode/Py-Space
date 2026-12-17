@@ -15,6 +15,7 @@ pub const ENTRIES: &[&str] = &[
     ".pytest_cache/",
     ".mypy_cache/",
     ".ruff_cache/",
+    "dist/",
 ];
 
 const BEGIN: &str = "# >>> pyspace >>>";

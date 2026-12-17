@@ -204,15 +204,16 @@ fn find_source_dir(dest: &Path) -> Option<PathBuf> {
 }
 
 /// Embedded PEP 517 driver. Args: srcdir, outdir, build_site, backend,
-/// then backend-path entries (relative to srcdir). Prints the built wheel
-/// basename on the last stdout line.
+/// hook, then backend-path entries (relative to srcdir). `hook` is a
+/// backend callable taking the output dir (`build_wheel`, `build_sdist`,
+/// ...). Prints the artifact basename on the last stdout line.
 const PEP517_DRIVER: &str = r#"
 import importlib
 import os
 import sys
 
-srcdir, outdir, build_site, backend_spec = sys.argv[1:5]
-backend_paths = sys.argv[5:]
+srcdir, outdir, build_site, backend_spec, hook = sys.argv[1:6]
+backend_paths = sys.argv[6:]
 
 sys.path.insert(0, build_site)
 for p in backend_paths:
@@ -226,8 +227,8 @@ for part in obj_path.split("."):
         backend = getattr(backend, part)
 
 os.makedirs(outdir, exist_ok=True)
-filename = backend.build_wheel(outdir)
-print("PYSPACE_WHEEL=" + os.path.basename(os.path.abspath(filename)))
+result = getattr(backend, hook)(outdir)
+print("PYSPACE_ARTIFACT=" + os.path.basename(os.path.abspath(result)))
 "#;
 
 /// Deterministic hash for build-env reuse.
@@ -248,27 +249,31 @@ fn env_hash(bs: &BuildSystem) -> String {
         .collect()
 }
 
+/// Shared inputs for PEP 517 builds: index client, target interpreter,
+/// and the cache dirs backend envs/artifacts live under.
+pub struct BuildContext<'a> {
+    pub client: &'a PyPiClient,
+    pub interpreter: &'a crate::python::Interpreter,
+    pub env_root: &'a Path,
+    pub wheel_cache: &'a Path,
+    pub mp: Option<&'a indicatif::MultiProgress>,
+}
+
 /// Ensure the isolated build env for `bs` exists: resolve build requires,
 /// download wheels, install into `<env>/site-packages`.
-async fn ensure_build_env(
-    client: &PyPiClient,
-    bs: &BuildSystem,
-    interpreter: &crate::python::Interpreter,
-    env_root: &Path,
-    wheel_cache: &Path,
-    mp: Option<&indicatif::MultiProgress>,
-) -> Result<PathBuf, BuildError> {
-    let env = env_root.join(env_hash(bs));
+async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<PathBuf, BuildError> {
+    let env = ctx.env_root.join(env_hash(bs));
     let site = env.join("site-packages");
     let done = env.join(".complete");
     if done.exists() && site.is_dir() {
         return Ok(site);
     }
 
-    let resolution = resolve::resolve(client, &build_requires(bs), &interpreter.version).await?;
+    let resolution =
+        resolve::resolve(ctx.client, &build_requires(bs), &ctx.interpreter.version).await?;
     let bin = env.join("bin");
     for (name, pkg) in &resolution.packages {
-        let dist = install::select_dist(&pkg.files, interpreter)
+        let dist = install::select_dist(&pkg.files, ctx.interpreter)
             .ok_or_else(|| BuildError::Backend((*name).clone(), "no dist files".into()))?;
         if dist.packagetype != "bdist_wheel" {
             return Err(BuildError::Backend(
@@ -276,7 +281,7 @@ async fn ensure_build_env(
                 "build dependency has no wheel".into(),
             ));
         }
-        let wheel = install::fetch(client, dist, wheel_cache, name, mp).await?;
+        let wheel = install::fetch(ctx.client, dist, ctx.wheel_cache, name, ctx.mp).await?;
         install::install_wheel(&wheel, &site, &bin)?;
     }
     std::fs::create_dir_all(&env)?;
@@ -287,44 +292,31 @@ async fn ensure_build_env(
 /// Build a wheel from an sdist `DistFile`. Returns the path to the built
 /// `.whl` inside `wheel_cache` (cached across runs via a marker file).
 pub async fn build_wheel(
-    client: &PyPiClient,
+    ctx: &BuildContext<'_>,
     sdist: &DistFile,
-    wheel_cache: &Path,
-    env_root: &Path,
-    interpreter: &crate::python::Interpreter,
     pkg_name: &str,
-    mp: Option<&indicatif::MultiProgress>,
 ) -> Result<PathBuf, BuildError> {
     // Reuse a previously built wheel when present.
-    let marker = wheel_cache.join(format!("{}.built", sdist.filename));
+    let marker = ctx.wheel_cache.join(format!("{}.built", sdist.filename));
     if let Ok(text) = std::fs::read_to_string(&marker)
         && let Some(name) = text.lines().next()
     {
-        let candidate = wheel_cache.join(name);
+        let candidate = ctx.wheel_cache.join(name);
         if candidate.exists() {
             return Ok(candidate);
         }
     }
 
     // 1. Download + unpack.
-    let archive = install::fetch(client, sdist, wheel_cache, pkg_name, mp).await?;
-    let unpack_root = env_root.join("sdist-src");
+    let archive = install::fetch(ctx.client, sdist, ctx.wheel_cache, pkg_name, ctx.mp).await?;
+    let unpack_root = ctx.env_root.join("sdist-src");
     if unpack_root.exists() {
         std::fs::remove_dir_all(&unpack_root)?;
     }
     std::fs::create_dir_all(&unpack_root)?;
     let srcdir = unpack_sdist(&archive, &unpack_root)?;
 
-    let dest = compile_srcdir(
-        client,
-        &srcdir,
-        wheel_cache,
-        env_root,
-        interpreter,
-        &sdist.filename,
-        mp,
-    )
-    .await?;
+    let dest = compile_srcdir(ctx, &srcdir, &sdist.filename).await?;
 
     // 4. Marker for reuse.
     let wheel_name = dest
@@ -339,57 +331,37 @@ pub async fn build_wheel(
 /// or git checkout. Always builds fresh (no marker reuse) so edits to the
 /// source are picked up on every sync.
 pub async fn build_wheel_from_dir(
-    client: &PyPiClient,
+    ctx: &BuildContext<'_>,
     srcdir: &Path,
-    wheel_cache: &Path,
-    env_root: &Path,
-    interpreter: &crate::python::Interpreter,
     label: &str,
-    mp: Option<&indicatif::MultiProgress>,
 ) -> Result<PathBuf, BuildError> {
-    compile_srcdir(
-        client,
-        srcdir,
-        wheel_cache,
-        env_root,
-        interpreter,
-        label,
-        mp,
-    )
-    .await
+    compile_srcdir(ctx, srcdir, label).await
 }
 
-/// Steps 2–4 of [`build_wheel`]: build env, PEP 517 backend, move wheel
-/// into `wheel_cache`. `label` names the package in error messages.
-async fn compile_srcdir(
-    client: &PyPiClient,
+/// Run one PEP 517 backend hook (`build_wheel`, `build_sdist`, ...) in
+/// `srcdir`, writing output to `outdir`. Returns the produced artifact's
+/// path inside `outdir`. The returned basename is backend-controlled —
+/// callers must validate it before joining it into other paths.
+fn run_backend_hook(
+    ctx: &BuildContext<'_>,
+    bs: &BuildSystem,
+    build_site: &Path,
     srcdir: &Path,
-    wheel_cache: &Path,
-    env_root: &Path,
-    interpreter: &crate::python::Interpreter,
+    outdir: &Path,
+    hook: &str,
     label: &str,
-    mp: Option<&indicatif::MultiProgress>,
 ) -> Result<PathBuf, BuildError> {
-    // 2. Build-system requires.
-    let bs = read_build_system(srcdir)?;
-    let build_site = ensure_build_env(client, &bs, interpreter, env_root, wheel_cache, mp).await?;
-
-    // 3. Drive the backend.
-    let outdir = env_root.join("wheel-out");
-    if outdir.exists() {
-        std::fs::remove_dir_all(&outdir)?;
-    }
-    std::fs::create_dir_all(&outdir)?;
-    let driver = env_root.join("pep517_driver.py");
-    std::fs::create_dir_all(env_root)?;
+    let driver = ctx.env_root.join("pep517_driver.py");
+    std::fs::create_dir_all(ctx.env_root)?;
     std::fs::write(&driver, PEP517_DRIVER)?;
 
-    let mut cmd = std::process::Command::new(&interpreter.path);
+    let mut cmd = std::process::Command::new(&ctx.interpreter.path);
     cmd.arg(&driver)
         .arg(srcdir)
-        .arg(&outdir)
-        .arg(&build_site)
-        .arg(&bs.build_backend);
+        .arg(outdir)
+        .arg(build_site)
+        .arg(&bs.build_backend)
+        .arg(hook);
     for p in &bs.backend_path {
         cmd.arg(p);
     }
@@ -408,12 +380,93 @@ async fn compile_srcdir(
             .join("\n");
         return Err(BuildError::Backend(label.to_string(), tail));
     }
-    let wheel_name = stdout
+    let name = stdout
         .lines()
         .rev()
-        .find_map(|l| l.strip_prefix("PYSPACE_WHEEL="))
+        .find_map(|l| l.strip_prefix("PYSPACE_ARTIFACT="))
         .ok_or(BuildError::NoWheelProduced)?
         .to_string();
+    // Basename-only: `../` or absolute paths from a hostile backend must
+    // not escape `outdir`.
+    if name
+        != std::path::Path::new(&name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+    {
+        return Err(BuildError::NoWheelProduced);
+    }
+    let artifact = outdir.join(&name);
+    if !artifact.exists() {
+        return Err(BuildError::NoWheelProduced);
+    }
+    Ok(artifact)
+}
+
+/// Build the project's distributables (PEP 517 `build_sdist` /
+/// `build_wheel`) from its source tree into `out_dir`. The wheel is built
+/// directly from the source tree — not via the sdist — matching
+/// `pip wheel .`/`uv build` behavior. Returns the artifact paths.
+pub async fn build_project(
+    ctx: &BuildContext<'_>,
+    srcdir: &Path,
+    out_dir: &Path,
+    want_sdist: bool,
+    want_wheel: bool,
+    label: &str,
+) -> Result<Vec<PathBuf>, BuildError> {
+    let bs = read_build_system(srcdir)?;
+    let build_site = ensure_build_env(ctx, &bs).await?;
+
+    std::fs::create_dir_all(out_dir)?;
+    let mut artifacts = Vec::new();
+    let hooks: &[(&str, bool)] = &[("build_sdist", want_sdist), ("build_wheel", want_wheel)];
+    for (hook, wanted) in hooks {
+        if !wanted {
+            continue;
+        }
+        // Fresh output dir per hook so artifacts don't collide.
+        let outdir = ctx.env_root.join(format!("project-out-{hook}"));
+        if outdir.exists() {
+            std::fs::remove_dir_all(&outdir)?;
+        }
+        std::fs::create_dir_all(&outdir)?;
+        let built = run_backend_hook(ctx, &bs, &build_site, srcdir, &outdir, hook, label)?;
+        let dest = out_dir.join(built.file_name().ok_or(BuildError::NoWheelProduced)?);
+        if dest.exists() {
+            std::fs::remove_file(&dest)?;
+        }
+        std::fs::rename(&built, &dest).or_else(|_| {
+            std::fs::copy(&built, &dest)?;
+            std::fs::remove_file(&built)
+        })?;
+        artifacts.push(dest);
+    }
+    Ok(artifacts)
+}
+
+/// Steps 2–4 of [`build_wheel`]: build env, PEP 517 backend, move wheel
+/// into `wheel_cache`. `label` names the package in error messages.
+async fn compile_srcdir(
+    ctx: &BuildContext<'_>,
+    srcdir: &Path,
+    label: &str,
+) -> Result<PathBuf, BuildError> {
+    // 2. Build-system requires.
+    let bs = read_build_system(srcdir)?;
+    let build_site = ensure_build_env(ctx, &bs).await?;
+
+    // 3. Drive the backend.
+    let outdir = ctx.env_root.join("wheel-out");
+    if outdir.exists() {
+        std::fs::remove_dir_all(&outdir)?;
+    }
+    std::fs::create_dir_all(&outdir)?;
+    let built = run_backend_hook(ctx, &bs, &build_site, srcdir, &outdir, "build_wheel", label)?;
+    let wheel_name = built
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     // The backend controls this string — require a plain `.whl` basename
     // so `../` can't redirect the move outside the cache.
     let safe_name = std::path::Path::new(&wheel_name)
@@ -423,14 +476,10 @@ async fn compile_srcdir(
     if !safe_name {
         return Err(BuildError::NoWheelProduced);
     }
-    let built = outdir.join(&wheel_name);
-    if !built.exists() {
-        return Err(BuildError::NoWheelProduced);
-    }
 
     // 4. Move into the wheel cache.
-    std::fs::create_dir_all(wheel_cache)?;
-    let dest = wheel_cache.join(&wheel_name);
+    std::fs::create_dir_all(ctx.wheel_cache)?;
+    let dest = ctx.wheel_cache.join(&wheel_name);
     if dest.exists() {
         std::fs::remove_file(&dest)?;
     }
