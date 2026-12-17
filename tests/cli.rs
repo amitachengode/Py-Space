@@ -155,3 +155,31 @@ fn export_defaults_to_stdout_and_output_writes_file() {
     assert!(written.contains("demo==1.2.3"));
     assert!(String::from_utf8_lossy(&out.stdout).contains("Wrote"));
 }
+
+#[test]
+fn sync_dry_run_does_not_create_venv_or_gitignore() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"dry-proj\"\nversion = \"0.1.0\"\ndependencies = []\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pyspace.lock"),
+        "version = 1\n\n[[package]]\nname = \"demo\"\nversion = \"1.2.3\"\n",
+    )
+    .unwrap();
+
+    let out = pyspace()
+        .args(["sync", "--dry-run"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dir.path().join(".venv").exists());
+    assert!(!dir.path().join(".gitignore").exists());
+}

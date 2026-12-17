@@ -68,7 +68,10 @@ pub async fn publish_cmd(args: &PublishArgs) -> Result<()> {
         for a in &artifacts {
             println!(
                 "  {} {}-{} ({}, pyversion={}, sha256:{})",
-                a.path.file_name().unwrap().to_string_lossy(),
+                a.path
+                    .file_name()
+                    .map(|n| n.to_string_lossy())
+                    .unwrap_or_default(),
                 a.name,
                 a.version,
                 a.filetype,
@@ -86,7 +89,11 @@ pub async fn publish_cmd(args: &PublishArgs) -> Result<()> {
         .build()?;
 
     for artifact in &artifacts {
-        let label = artifact.path.file_name().unwrap().to_string_lossy();
+        let label = artifact
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| artifact.path.display().to_string());
         match publish::upload(&http, &repository, &creds, artifact).await {
             Ok(body) => {
                 let msg = body.lines().next().unwrap_or("ok");

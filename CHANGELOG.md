@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Aligned agent rules with the code: edition 2024, real `src/` layout,
   caret dependency ranges with committed `Cargo.lock`, and `doc/` (not
   `docs/`) as the user-guide directory
+- Corrected remaining behavior docs: `add --dry-run` side effects, cache
+  status scope, optional dependencies, `RUST_LOG` scope, unpinned git
+  dependencies, and HTTPS guidance for `publish`
 
 ### Fixed
 
@@ -32,6 +35,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace export --help` no longer claims a default output file of
   `requirements.txt`; output goes to stdout unless `-o`/`--output` is given
   (documented flag and `tree --dev` behavior added to the command reference)
+- Python version specs with more than three components (e.g. `3.12.1.4`)
+  no longer panic during interpreter selection — they are now rejected
+- `pyspace init` now reports failures writing `.python-version` or the
+  starter `src/main.py` instead of silently claiming success, and escapes
+  the project name so it cannot inject TOML into `pyproject.toml`
+- Cache-root precedence now matches the docs: `PYSPACE_CACHE_DIR` overrides
+  `[tool.pyspace] cache-dir`, which overrides the XDG/default cache
+- `pyspace sync --dry-run --locked` now performs the lockfile freshness
+  check before returning, and dry-run no longer rewrites `.gitignore`
+- `pyspace which` no longer claims `[tool.pyspace] python` won when it did
+  not match and a lower-precedence source was selected
+- `pyspace outdated` now surfaces index errors instead of silently
+  reporting "all packages up to date" (and excludes source deps from counts)
+- PEP 517 build environments are keyed by interpreter and platform in
+  addition to build requirements, preventing cross-interpreter reuse
+- `pyspace build` validates the backend's returned artifact extension
+  (`.whl` for wheels, `.tar.gz`/`.zip` for sdists)
+- Simple-index relative artifact URLs on non-PyPI mirrors now resolve
+  against the mirror's own index URL; PyPI's file-host behavior is kept
+- `pyspace publish` reads the Python tag from wheels with build tags
+  correctly, and no longer unwraps artifact filenames
+- `pyspace add` reports a rollback failure instead of hiding it
+- `pyspace cache clean` refuses obviously unsafe roots (`/`, `$HOME`, the
+  current directory) set via `PYSPACE_CACHE_DIR`
+- Cache metadata tests now use tempdirs instead of the real global cache
 
 ## [0.2.0] - 2026-12-17
 

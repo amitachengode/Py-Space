@@ -273,7 +273,8 @@ impl PyPiClient {
         let url = format!("{}/{}", self.index_url, norm);
         let resp = self.get(&url).await?;
         let html = resp.text().await?;
-        parse_simple_index(&html, &norm).map_err(|e| PyPiError::Parse(name.to_string(), e))
+        parse_simple_index(&html, &norm, &format!("{url}/"))
+            .map_err(|e| PyPiError::Parse(name.to_string(), e))
     }
     /// Download a distribution file to `dest`, verifying sha256 when the
     /// index provided one. Streams to disk with a progress bar.
@@ -491,7 +492,11 @@ fn html_unescape(s: &str) -> String {
 
 /// Extract dist files from a simple-index HTML page.
 /// URLs are resolved against the page URL `page_url`.
-fn parse_simple_index(html: &str, page_url_name: &str) -> Result<PackageMetadata, String> {
+fn parse_simple_index(
+    html: &str,
+    page_url_name: &str,
+    page_url: &str,
+) -> Result<PackageMetadata, String> {
     let mut files = Vec::new();
     let mut rest = html;
 
@@ -533,7 +538,7 @@ fn parse_simple_index(html: &str, page_url_name: &str) -> Result<PackageMetadata
         // Best-effort version extraction: name-ver-rest; version is the
         // first component after the normalized project name prefix.
         let version = extract_version(&filename, page_url_name).unwrap_or_default();
-        let url = resolve_url(&href);
+        let url = resolve_url(&href, page_url);
         releases.entry(version).or_default().push(DistFile {
             filename,
             url,
@@ -586,15 +591,29 @@ fn extract_version(filename: &str, name: &str) -> Option<String> {
     }
 }
 
-fn resolve_url(href: &str) -> String {
+fn resolve_url(href: &str, page_url: &str) -> String {
     if href.starts_with("http://") || href.starts_with("https://") {
-        href.to_string()
-    } else {
-        // Relative URLs on PyPI simple index resolve against files.pythonhosted.org;
-        // ../../packages/... → strip leading ../ segments and join to host root.
-        let trimmed = href.trim_start_matches("../");
-        format!("https://files.pythonhosted.org/{trimmed}")
+        return href.to_string();
     }
+    // PyPI's simple index deliberately emits links relative to its file host.
+    if page_url.starts_with("https://pypi.org/simple")
+        || page_url.starts_with("https://test.pypi.org/simple")
+    {
+        let host = if page_url.starts_with("https://test.pypi.org/simple") {
+            "https://test-files.pythonhosted.org"
+        } else {
+            "https://files.pythonhosted.org"
+        };
+        let trimmed = href.trim_start_matches("../");
+        return format!("{host}/{trimmed}");
+    }
+    // Other indexes: resolve relative hrefs against the index page itself,
+    // so mirrors with relative artifact links work correctly.
+    reqwest::Url::parse(page_url)
+        .ok()
+        .and_then(|base| base.join(href).ok())
+        .map(|url| url.to_string())
+        .unwrap_or_else(|| href.to_string())
 }
 
 #[cfg(test)]
@@ -646,7 +665,7 @@ mod tests {
 <a href="../../packages/de/mo/demo-1.0.tar.gz">demo-1.0.tar.gz</a><br/>
 <a href="https://example.com/not-a-dist">skipme</a>
 </body></html>"#;
-        let meta = parse_simple_index(html, "demo").unwrap();
+        let meta = parse_simple_index(html, "demo", "https://pypi.org/simple/demo/").unwrap();
         let files: Vec<&DistFile> = meta.releases.values().flatten().collect();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].requires_python.as_deref(), Some(">=3.8"));
@@ -655,8 +674,26 @@ mod tests {
     }
 
     #[test]
+    fn simple_index_relative_links_resolve_against_mirror() {
+        let html = r#"<a href="../../packages/demo-1.0-py3-none-any.whl">demo</a>"#;
+        let meta = parse_simple_index(html, "demo", "https://mirror.example/simple/demo/").unwrap();
+        let file = &meta.releases.values().flatten().next().unwrap().url;
+        assert_eq!(
+            file,
+            "https://mirror.example/packages/demo-1.0-py3-none-any.whl"
+        );
+    }
+
+    #[test]
     fn simple_index_empty_is_error() {
-        assert!(parse_simple_index("<html></html>", "nothing").is_err());
+        assert!(
+            parse_simple_index(
+                "<html></html>",
+                "nothing",
+                "https://pypi.org/simple/nothing/"
+            )
+            .is_err()
+        );
     }
 
     #[test]

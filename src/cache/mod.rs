@@ -13,6 +13,8 @@ pub enum CacheError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("refusing to delete unsafe cache root `{0}`")]
+    UnsafeRoot(PathBuf),
 }
 
 /// Global cache root: `PYSPACE_CACHE_DIR` (used as-is) →
@@ -28,7 +30,8 @@ pub fn root() -> PathBuf {
         .join("pyspace")
 }
 
-/// Wheel cache dir under an explicit cache root (see [`root_for_project`]).
+/// Wheel cache dir under an explicit cache root
+/// (see [`crate::commands::cache_root_for`]).
 pub fn wheels_dir_in(root: &std::path::Path) -> PathBuf {
     root.join("wheels")
 }
@@ -95,6 +98,9 @@ pub fn write_metadata_in(dir: &std::path::Path, name: &str, json: &str) -> Resul
 /// Remove the entire cache directory. Returns bytes freed (approximate).
 pub fn clean() -> Result<u64, CacheError> {
     let root = root();
+    if unsafe_to_delete(&root) {
+        return Err(CacheError::UnsafeRoot(root));
+    }
     let mut freed = 0u64;
     if root.exists() {
         freed = dir_size(&root).unwrap_or(0);
@@ -104,6 +110,16 @@ pub fn clean() -> Result<u64, CacheError> {
         })?;
     }
     Ok(freed)
+}
+
+/// Refuse to recursively delete obviously dangerous roots that a mistyped
+/// `PYSPACE_CACHE_DIR` could point at.
+fn unsafe_to_delete(path: &std::path::Path) -> bool {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    resolved.parent().is_none()
+        || std::env::var_os("HOME")
+            .is_some_and(|home| std::path::Path::new(&home) == resolved.as_path())
+        || std::env::current_dir().is_ok_and(|cwd| cwd == resolved)
 }
 
 fn dir_size(path: &std::path::Path) -> std::io::Result<u64> {
@@ -149,26 +165,28 @@ mod tests {
 
     #[test]
     fn metadata_roundtrip() {
-        // Use a unique name to avoid clobbering real cache in dev env.
-        let name = "pyspace-test-unique-pkg";
-        let dir = metadata_dir();
-        write_metadata_in(&dir, name, "{\"ok\":true}").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let name = "fixture-pkg";
+        write_metadata_in(dir.path(), name, "{\"ok\":true}").unwrap();
         assert_eq!(
-            read_metadata_in(&dir, name).unwrap().as_deref(),
+            read_metadata_in(dir.path(), name).unwrap().as_deref(),
             Some("{\"ok\":true}")
         );
-        assert!(metadata_fresh_in(&dir, name));
-        let _ = std::fs::remove_file(metadata_path_in(&dir, name));
+        assert!(metadata_fresh_in(dir.path(), name));
     }
 
     #[test]
     fn missing_metadata_is_none() {
-        let dir = metadata_dir();
-        assert!(
-            read_metadata_in(&dir, "definitely-not-a-real-pkg-xyz")
-                .unwrap()
-                .is_none()
-        );
-        assert!(!metadata_fresh_in(&dir, "definitely-not-a-real-pkg-xyz"));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_metadata_in(dir.path(), "missing").unwrap().is_none());
+        assert!(!metadata_fresh_in(dir.path(), "missing"));
+    }
+
+    #[test]
+    fn unsafe_to_delete_guards_dangerous_roots() {
+        assert!(unsafe_to_delete(std::path::Path::new("/")));
+        assert!(unsafe_to_delete(std::path::Path::new("")));
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!unsafe_to_delete(dir.path()));
     }
 }

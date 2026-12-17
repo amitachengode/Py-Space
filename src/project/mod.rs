@@ -140,7 +140,8 @@ pub fn init(dir: &Path, name: &str, python_version: &str) -> Result<PathBuf, Pro
     }
 
     let contents = format!(
-        "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"\"\nrequires-python = \">=3.9\"\ndependencies = []\n"
+        "[project]\nname = {}\nversion = \"0.1.0\"\ndescription = \"\"\nrequires-python = \">=3.9\"\ndependencies = []\n",
+        toml_basic_string(name)
     );
     std::fs::write(&manifest_path, contents).map_err(|e| ProjectError::Io {
         path: manifest_path.clone(),
@@ -149,22 +150,53 @@ pub fn init(dir: &Path, name: &str, python_version: &str) -> Result<PathBuf, Pro
 
     let version_file = dir.join(".python-version");
     if !version_file.exists() {
-        let _ = std::fs::write(&version_file, format!("{python_version}\n"));
+        std::fs::write(&version_file, format!("{python_version}\n")).map_err(|e| {
+            ProjectError::Io {
+                path: version_file.clone(),
+                source: e,
+            }
+        })?;
     }
 
     // Starter entry point — src layout, won't clobber an existing file.
     let main_py = dir.join("src/main.py");
     if !main_py.exists() {
         if let Some(parent) = main_py.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| ProjectError::Io {
+                path: parent.to_path_buf(),
+                source: e,
+            })?;
         }
-        let _ = std::fs::write(
+        std::fs::write(
             &main_py,
             "def main() -> None:\n    print(\"Hello from pyspace!\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
-        );
+        )
+        .map_err(|e| ProjectError::Io {
+            path: main_py.clone(),
+            source: e,
+        })?;
     }
 
     Ok(manifest_path)
+}
+
+/// Quote a name as a TOML basic string, escaping characters that would
+/// otherwise inject structure into a generated `pyproject.toml`.
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Extract the bare package name from a PEP 508-ish requirement string
@@ -414,6 +446,16 @@ dev-dependencies = ["ruff"]
 
         let project = parse(dir.path()).unwrap();
         assert_eq!(project.project.name, "newproj");
+        assert!(dir.path().join("src/main.py").exists());
+    }
+
+    #[test]
+    fn init_escapes_project_name_in_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "odd\"name\\with\nnewline";
+        init(dir.path(), name, "3.12").unwrap();
+        let project = parse(dir.path()).unwrap();
+        assert_eq!(project.project.name, name);
     }
 
     #[test]

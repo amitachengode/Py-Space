@@ -231,10 +231,16 @@ result = getattr(backend, hook)(outdir)
 print("PYSPACE_ARTIFACT=" + os.path.basename(os.path.abspath(result)))
 "#;
 
-/// Deterministic hash for build-env reuse.
-fn env_hash(bs: &BuildSystem) -> String {
+/// Deterministic hash for build-env reuse. The interpreter and platform
+/// are part of the key: a wheel built for one Python/architecture must not
+/// be reused by another.
+fn env_hash(bs: &BuildSystem, ctx: &BuildContext<'_>) -> String {
     let mut h = sha2::Sha256::new();
     h.update(bs.build_backend.as_bytes());
+    h.update(ctx.interpreter.path.to_string_lossy().as_bytes());
+    h.update(ctx.interpreter.version.to_string().as_bytes());
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(std::env::consts::ARCH.as_bytes());
     for r in &build_requires(bs) {
         h.update(b"\0");
         h.update(r.as_bytes());
@@ -262,7 +268,7 @@ pub struct BuildContext<'a> {
 /// Ensure the isolated build env for `bs` exists: resolve build requires,
 /// download wheels, install into `<env>/site-packages`.
 async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<PathBuf, BuildError> {
-    let env = ctx.env_root.join(env_hash(bs));
+    let env = ctx.env_root.join(env_hash(bs, ctx));
     let site = env.join("site-packages");
     let done = env.join(".complete");
     if done.exists() && site.is_dir() {
@@ -394,6 +400,16 @@ fn run_backend_hook(
             .and_then(|n| n.to_str())
             .unwrap_or("")
     {
+        return Err(BuildError::NoWheelProduced);
+    }
+    // A backend may return any basename; require the extension that
+    // matches the hook before moving the artifact into the output dir.
+    let expected_ext = if hook == "build_sdist" {
+        name.ends_with(".tar.gz") || name.ends_with(".zip")
+    } else {
+        name.ends_with(".whl")
+    };
+    if !expected_ext {
         return Err(BuildError::NoWheelProduced);
     }
     let artifact = outdir.join(&name);

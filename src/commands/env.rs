@@ -133,10 +133,6 @@ pub(crate) fn which() -> Result<()> {
     let p = project::load(&cwd)?;
     let (interp, reason) = python::explain(&root, p.pyspace.python.as_deref())?;
 
-    let reason = match &p.pyspace.python {
-        Some(spec) => format!("[tool.pyspace] python = \"{spec}\""),
-        None => reason,
-    };
     println!(
         "python: {} ({}, {})",
         interp.path.display(),

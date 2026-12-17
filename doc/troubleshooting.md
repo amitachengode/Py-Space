@@ -96,4 +96,5 @@ pyspace venv && pyspace sync
 ```
 
 For debugging, `RUST_LOG=debug pyspace sync` prints index requests and
-resolver decisions.
+interpreter details. The resolver itself does not emit per-decision logs yet;
+use `pyspace tree` to inspect the resolved graph instead.

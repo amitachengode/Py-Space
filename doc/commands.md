@@ -65,6 +65,8 @@ formatting — then re-lock and sync. `.venv` is created automatically if
 missing. `--dev` targets `[tool.pyspace] dev-dependencies`. `--dry-run`
 validates the requirement and reports what would happen without touching
 anything; if locking or syncing fails the manifest edit is rolled back.
+Note that `--dry-run` is not strictly read-only: it may clone a `git+`
+dependency to read its metadata and will create `.venv` if missing.
 
 Local directories and git repositories can be added directly:
 
@@ -79,7 +81,9 @@ relative to the project root when possible (absolute paths stay absolute),
 so the manifest survives moving the project directory. Git dependencies
 are stored as `name @ git+<url>` and cloned into the cache dir on lock.
 Both are rebuilt from source on every `sync` (edits are picked up), and
-their own `dependencies` are resolved transitively.
+their own `dependencies` are resolved transitively. Git dependencies track
+the remote's default branch — the lockfile records no commit, so they are
+not fully reproducible across machines.
 
 ## `pyspace remove <name> [--dry-run]`
 
@@ -179,8 +183,9 @@ also honored by all index access).
 
 Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
 
-- `status` — wheel count, total entries, size
-- `clean` — delete the whole cache (wheels, metadata, build envs)
+- `status` — wheel and metadata-entry counts plus size (build envs and git
+  clones are not counted)
+- `clean` — delete the whole cache (wheels, metadata, build envs, git clones)
 
 ## `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]`
 
@@ -207,4 +212,5 @@ Credentials, first match wins:
    `username`/`password` keys
 
 `--dry-run` prints the upload plan (files, types, sha256) without
-credentials or network access.
+credentials or network access. Use an `https://` endpoint for real uploads —
+basic-auth credentials should never be sent over plain HTTP.

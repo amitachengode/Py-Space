@@ -139,8 +139,15 @@ pub fn inspect(path: &Path) -> Result<Artifact, PublishError> {
         .unwrap_or_default();
     let (filetype, pyversion, meta_text) = if fname.ends_with(".whl") {
         let text = read_wheel_metadata(path)?;
-        // {dist}-{version}-{pytag}-{abitag}-{platformtag}.whl
-        let pytag = fname.split('-').nth(2).unwrap_or("py3").to_string();
+        // {dist}-{version}[-{build}]-{pytag}-{abitag}-{platformtag}.whl —
+        // count from the right so an optional build tag isn't mistaken
+        // for the Python tag.
+        let pytag = fname
+            .trim_end_matches(".whl")
+            .rsplit('-')
+            .nth(2)
+            .unwrap_or("py3")
+            .to_string();
         ("bdist_wheel".to_string(), pytag, text)
     } else if fname.ends_with(".tar.gz") || fname.ends_with(".zip") {
         let text = read_sdist_metadata(path)?;
@@ -299,9 +306,8 @@ pub async fn upload(
                     artifact
                         .path
                         .file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .into_owned(),
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
                 )
                 .mime_str("application/octet-stream")
                 .map_err(|e| {
@@ -386,6 +392,15 @@ mod tests {
         assert_eq!(a.metadata_version, "2.1");
         assert_eq!(a.summary.as_deref(), Some("A demo"));
         assert_eq!(a.sha256.len(), 64);
+    }
+
+    #[test]
+    fn inspect_wheel_with_build_tag_reads_python_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let wheel = dir.path().join("demo-1.0-2-py3-none-any.whl");
+        write_test_wheel(&wheel);
+        let a = inspect(&wheel).unwrap();
+        assert_eq!(a.pyversion, "py3");
     }
 
     #[test]

@@ -243,11 +243,18 @@ fn match_spec(interpreters: &[Interpreter], spec: &str) -> Option<Interpreter> {
             implementation,
         });
     }
-    // Version spec like "3.12" or "3"?
-    let wanted: Vec<u32> = spec.split('.').filter_map(|p| p.parse().ok()).collect();
-    if wanted.is_empty() {
+    // Version spec like "3", "3.12", or "3.12.1". Only numeric components
+    // are accepted, and at most three (major.minor.patch) — anything else
+    // was previously able to index past the fixed 3-element version array
+    // and panic on user input.
+    let parts: Vec<&str> = spec.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 {
         return None;
     }
+    let wanted = parts
+        .iter()
+        .map(|p| p.parse::<u32>().ok())
+        .collect::<Option<Vec<_>>>()?;
     interpreters
         .iter()
         .filter(|i| {
@@ -307,5 +314,9 @@ mod tests {
         assert!(match_spec(&fake, "3.11").is_some());
         assert!(match_spec(&fake, "3.12").is_none());
         assert!(match_spec(&fake, "bogus").is_none());
+        // Regression: too many (or non-numeric) components must not panic.
+        assert!(match_spec(&fake, "3.11.9.4").is_none());
+        assert!(match_spec(&fake, "3.11.x").is_none());
+        assert!(match_spec(&fake, "3.11.").is_none());
     }
 }

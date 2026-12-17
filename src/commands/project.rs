@@ -119,7 +119,11 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
     }
     .await;
     if let Err(e) = result {
-        let _ = std::fs::write(root.join("pyproject.toml"), &manifest_backup);
+        if let Err(rollback) = std::fs::write(root.join("pyproject.toml"), &manifest_backup) {
+            return Err(anyhow::anyhow!(
+                "add failed: {e}; ALSO failed to roll back pyproject.toml: {rollback}"
+            ));
+        }
         return Err(e.context("add failed; manifest edit rolled back"));
     }
     Ok(())
@@ -211,7 +215,24 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
         .iter()
         .map(|p| pypi::normalize_name(&p.name))
         .collect();
-    gitignore::ensure(&root, &gitignore_extras(&root, &locked_names))?;
+    // `--locked` is a verification mode: check freshness before the
+    // dry-run return and before any filesystem writes.
+    if locked {
+        let mut reqs = manifest.project.dependencies.clone();
+        reqs.extend(manifest.pyspace.dev_dependencies.iter().cloned());
+        let interpreter = python::select_with(&root, python_spec.as_deref())?;
+        let client = project_client(&root, &manifest)?;
+        let cache_root = cache_root_for(&root, &manifest);
+        let resolution =
+            source::resolve_with_sources(&client, &reqs, &interpreter.version, &root, &cache_root)
+                .await?;
+        let expected = lock::from_resolution(&resolution, manifest.project.requires_python.clone());
+        let fresh = toml::to_string(&expected).ok() == toml::to_string(&lockfile).ok();
+        if !fresh {
+            anyhow::bail!("pyspace.lock is out of date — run `pyspace lock`");
+        }
+        println!("lockfile is up to date");
+    }
     if dry_run {
         // Only report what a real sync would still install — packages
         // already present in .venv are skipped by the installer.
@@ -239,6 +260,7 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
         }
         return Ok(());
     }
+    gitignore::ensure(&root, &gitignore_extras(&root, &locked_names))?;
     ensure_venv(&root, python_spec.as_deref())?;
     let venv_root = venv::venv_path(&root);
     let site_packages = install::site_packages(&venv_root)?;
@@ -250,23 +272,6 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
         .ok()
         .or_else(|| python::select_with(&root, None).ok())
         .ok_or_else(|| anyhow::anyhow!("no interpreter for install"))?;
-
-    // --locked: re-resolve in memory and verify the lockfile still matches
-    // the manifest, without writing anything. Source-aware resolution so
-    // path/git requirements don't error out.
-    if locked {
-        let mut reqs = manifest.project.dependencies.clone();
-        reqs.extend(manifest.pyspace.dev_dependencies.iter().cloned());
-        let resolution =
-            source::resolve_with_sources(&client, &reqs, &interpreter.version, &root, &cache_root)
-                .await?;
-        let expected = lock::from_resolution(&resolution, manifest.project.requires_python.clone());
-        let fresh = toml::to_string(&expected).ok() == toml::to_string(&lockfile).ok();
-        if !fresh {
-            anyhow::bail!("pyspace.lock is out of date — run `pyspace lock`");
-        }
-        println!("lockfile is up to date");
-    }
 
     // Package-level progress; per-file download bars join the same
     // MultiProgress so they render together instead of fighting.
@@ -566,14 +571,19 @@ pub(crate) async fn outdated_project() -> Result<()> {
     })?;
     let client = project_client(&root, &p)?;
 
+    let total = lock
+        .package
+        .iter()
+        .filter(|pkg| pkg.source.is_none())
+        .count();
     let mut outdated = 0usize;
     for pkg in &lock.package {
         if pkg.source.is_some() {
             continue; // path/git deps have no index version to compare
         }
-        let Ok(meta) = pypi::MetadataSource::package_metadata(&client, &pkg.name).await else {
-            continue;
-        };
+        let meta = pypi::MetadataSource::package_metadata(&client, &pkg.name)
+            .await
+            .map_err(|e| anyhow::anyhow!("could not check `{}` on the index: {e}", pkg.name))?;
         let Some(latest) = meta.latest_version() else {
             continue;
         };
@@ -590,9 +600,9 @@ pub(crate) async fn outdated_project() -> Result<()> {
         }
     }
     if outdated == 0 {
-        println!("all {} packages up to date", lock.package.len());
+        println!("all {total} index packages up to date");
     } else {
-        println!("{outdated} of {} packages outdated", lock.package.len());
+        println!("{outdated} of {total} index packages outdated");
     }
     Ok(())
 }

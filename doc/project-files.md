@@ -33,8 +33,9 @@ gitignore = [              # extra patterns for the managed block
 
 - `pyspace add`/`remove` edit this file with `toml_edit`, so comments and
   formatting are preserved.
-- `optional-dependencies` are parsed but only installed when explicitly
-  requested — group install support is not implemented yet.
+- `optional-dependencies` are parsed and shown by `pyspace show`, but cannot
+  currently be selected for install — group install support is not
+  implemented yet.
 - `[tool.pyspace] python` is the preferred interpreter spec; it is
   overridden by `PYSPACE_PYTHON` and `--python`.
 - `[tool.pyspace] index-url` overrides the package index for this project

@@ -129,12 +129,17 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-/// Effective cache root for a project: `[tool.pyspace] cache-dir`
-/// (relative paths resolve against the project root) or the global cache.
+/// Effective cache root for a project: `PYSPACE_CACHE_DIR` env >
+/// `[tool.pyspace] cache-dir` (relative paths resolve against the project
+/// root) > XDG/default global cache. This mirrors `project_client`'s
+/// `PYPI_INDEX_URL` precedence.
 pub(crate) fn cache_root_for(
     root: &std::path::Path,
     p: &manifest::PyProject,
 ) -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("PYSPACE_CACHE_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
     match p.pyspace.cache_dir.as_deref() {
         Some(dir) => {
             let d = std::path::PathBuf::from(dir);
