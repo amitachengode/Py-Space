@@ -56,7 +56,7 @@ pyspace/                    # workspace root (this repo)
 │   ├── INSTRUCTIONS.md     # agent session rules and workflow
 │   └── RULE.md             # this file: conventions and workflow rules
 ├── tests/                  # CLI integration tests (clap + tempdirs)
-└── .github/workflows/      # release.yml — tag-triggered binaries
+└── .github/workflows/      # ci.yml (fmt/clippy/offline tests), release.yml (tag-triggered binaries)
 ```
 
 ### Guiding Principles
@@ -92,7 +92,7 @@ pyspace/                    # workspace root (this repo)
 ### Testing
 - Unit tests inline (`#[cfg(test)]`) for pure logic (resolution, parsing, path checks).
 - CLI integration tests in `tests/`; use `tempfile` tempdirs, never touch the real user environment.
-- Network-dependent tests must be marked `#[ignore]` (as in `pypi_live`, `venv_create_live`); `cargo test --offline` must pass in CI.
+- Network-dependent tests must be marked `#[ignore]` (as in `pypi_live`, `venv_create_live`); `cargo test --offline --locked` must pass in CI (`.github/workflows/ci.yml` fetches the committed lockfile first).
 - Any security fix must come with a regression test (see the 0.2.0 zip-slip and git-remote validation tests).
 
 ### Gotchas

@@ -33,7 +33,7 @@ A feature is done only when ALL acceptance criteria are satisfied and:
 
 - [ ] `cargo fmt --check` clean
 - [ ] `cargo clippy --all-targets -- -D warnings` clean
-- [ ] `cargo test --offline` passes
+- [ ] `cargo test --offline --locked` passes
 - [ ] Feature status updated in `agents/FEATURES.md` checkboxes
 - [ ] `README.md`, `doc/*.md`, and `CHANGELOG.md [Unreleased]` updated if behavior changed
 - [ ] Summary written: what was built, what was deferred, decisions made

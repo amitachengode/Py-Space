@@ -83,10 +83,12 @@ Rust codebase (single crate, edition 2024). See [`doc/`](doc/README.md) for
 detailed usage guides, and [`agents/`](agents/README.md) for the consolidated
 rules, instructions, and feature status used to build this project.
 
+The same checks run in CI on pushes and pull requests:
+
 ```sh
-cargo fmt
-cargo clippy -- -D warnings
-cargo test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --offline --locked
 ```
 
 ## License

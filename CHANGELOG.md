@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `.github/workflows/ci.yml` — run formatting, clippy (`-D warnings`), and
+  offline locked tests on pushes and pull requests
+
 ### Documentation
 
 - Consolidated `agents/` guidance into three top-level files
