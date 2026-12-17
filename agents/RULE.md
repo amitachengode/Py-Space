@@ -70,7 +70,7 @@ pyspace/                    # workspace root (this repo)
 
 ### Toolchain
 - Stable Rust, edition 2024 (see `Cargo.toml`)
-- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` must pass before any task is considered done
+- `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings` must pass before any task is considered done
 - No `unsafe` unless absolutely necessary and documented
 - Keep the crate a single binary; only split into a workspace when a module genuinely needs to be a library
 
@@ -123,7 +123,7 @@ pyspace/                    # workspace root (this repo)
 - Work on one feature at a time. Do not scope-creep.
 - If the feature's spec conflicts with reality in the code, stop and surface the conflict rather than silently deviating.
 - Keep diffs small and idiomatic; match surrounding code style.
-- Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --offline` before declaring done.
+- Run `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --offline --locked` before declaring done.
 
 #### After work
 - Summarize what was built, what was deferred, and any decisions made.

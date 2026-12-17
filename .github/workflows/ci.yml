@@ -23,16 +23,16 @@ jobs:
       - name: Cache cargo artifacts
         uses: Swatinem/rust-cache@v2
 
+      # Populate the local registry from the committed lockfile first so the
+      # checks below (and the test run in particular) need no network.
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
       - name: Check formatting
         run: cargo fmt --check
 
       - name: Clippy (deny warnings)
-        run: cargo clippy --all-targets -- -D warnings
-
-      # Fetch dependencies from the committed lockfile once; the test run
-      # itself is offline so network-dependent tests cannot pass silently.
-      - name: Fetch dependencies
-        run: cargo fetch --locked
+        run: cargo clippy --all-targets --locked -- -D warnings
 
       - name: Test (offline)
         run: cargo test --offline --locked

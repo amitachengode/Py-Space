@@ -87,7 +87,7 @@ The same checks run in CI on pushes and pull requests:
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
 cargo test --offline --locked
 ```
 
