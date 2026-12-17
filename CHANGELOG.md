@@ -53,6 +53,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   installs; warns when the project's `.venv` links into the removed
   interpreter
 
+### Fixed
+
+- Non-latest version pins now resolve their real transitive dependencies:
+  the resolver fetches per-version metadata from PyPI's
+  `{name}/{version}/json` endpoint (cached as `metadata/{name}@{version}`)
+  instead of treating "deps unknown" as "no deps" — e.g. `requests==2.34.1`
+  previously locked without urllib3/idna/certifi/charset-normalizer
+- Simple-index fallback parsing fixed: distribution hrefs carry
+  `#sha256=` fragments that broke the extension check (every file was
+  skipped → "no distribution files found"); fragments are now stripped
+  for filename/packagetype detection and the sha256 is reused as the
+  digest
+
 ## [0.1.0] - 2026-12-16
 
 ### Added

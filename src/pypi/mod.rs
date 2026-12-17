@@ -91,6 +91,17 @@ pub trait MetadataSource {
         &self,
         name: &str,
     ) -> impl std::future::Future<Output = Result<PackageMetadata, PyPiError>> + Send;
+
+    /// `Requires-Dist` entries for one specific release, when the index can
+    /// provide them (PyPI's per-version JSON endpoint). `Ok(None)` means
+    /// "unknown" — callers must not treat it as "no dependencies".
+    fn version_requires_dist(
+        &self,
+        _name: &str,
+        _version: &str,
+    ) -> impl std::future::Future<Output = Result<Option<Vec<String>>, PyPiError>> + Send {
+        async { Ok(None) }
+    }
 }
 
 /// PEP 503 normalized name: lowercase, runs of -_. become -.
@@ -205,6 +216,35 @@ impl PyPiClient {
             }
         }
         self.fetch_simple(name).await
+    }
+
+    /// `Requires-Dist` for a single release via `{api}/{name}/{version}/json`.
+    /// Only available on pypi.org; returns `None` for other indexes.
+    pub async fn version_requires_dist(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<Vec<String>>, PyPiError> {
+        let Some(api) = &self.json_api else {
+            return Ok(None);
+        };
+        let key = format!("{name}@{version}");
+        if let Some(dir) = &self.metadata_cache
+            && crate::cache::metadata_fresh_in(dir, &key)
+            && let Ok(Some(text)) = crate::cache::read_metadata_in(dir, &key)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            return Ok(Some(extract_requires_dist(&v)));
+        }
+        let url = format!("{api}/{name}/{version}/json");
+        let resp = self.get(&url).await?;
+        let text = resp.text().await?;
+        if let Some(dir) = &self.metadata_cache {
+            let _ = crate::cache::write_metadata_in(dir, &key, &text);
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| PyPiError::Parse(name.to_string(), e.to_string()))?;
+        Ok(Some(extract_requires_dist(&v)))
     }
 
     async fn fetch_json(&self, name: &str, api: &str) -> Result<PackageMetadata, PyPiError> {
@@ -350,9 +390,29 @@ fn json_response_to_metadata(body: JsonResponse) -> PackageMetadata {
     }
 }
 
+/// Pull `info.requires_dist` out of a PyPI JSON document.
+fn extract_requires_dist(v: &serde_json::Value) -> Vec<String> {
+    v.pointer("/info/requires_dist")
+        .and_then(|d| d.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|d| d.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl MetadataSource for PyPiClient {
     async fn package_metadata(&self, name: &str) -> Result<PackageMetadata, PyPiError> {
         self.package_metadata(name).await
+    }
+
+    async fn version_requires_dist(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<Vec<String>>, PyPiError> {
+        self.version_requires_dist(name, version).await
     }
 }
 
@@ -444,11 +504,18 @@ fn parse_simple_index(html: &str, page_url_name: &str) -> Result<PackageMetadata
         rest = &rest[end..];
         let (href, requires_python) = parse_anchor_attrs(tag);
         let Some(href) = href else { continue };
+        // Hrefs carry a `#sha256=...` fragment — split it off for the
+        // extension check and reuse it as the digest.
+        let (href_clean, fragment) = href.split_once('#').unwrap_or((&href, ""));
         // Skip fragment-only or non-dist links
-        if !href.ends_with(".whl") && !href.ends_with(".tar.gz") && !href.ends_with(".zip") {
+        if !href_clean.ends_with(".whl")
+            && !href_clean.ends_with(".tar.gz")
+            && !href_clean.ends_with(".zip")
+        {
             continue;
         }
-        files.push((href, requires_python));
+        let sha256 = fragment.strip_prefix("sha256=").map(|s| s.to_string());
+        files.push((href_clean.to_string(), requires_python, sha256));
     }
 
     if files.is_empty() {
@@ -461,7 +528,7 @@ fn parse_simple_index(html: &str, page_url_name: &str) -> Result<PackageMetadata
     // filename contains name-version-...; split on first '-' after normalized
     // name is fragile. Keep flat list keyed by parsed version when possible.
     let mut releases: BTreeMap<String, Vec<DistFile>> = BTreeMap::new();
-    for (href, requires_python) in files {
+    for (href, requires_python, sha256) in files {
         let filename = href.rsplit('/').next().unwrap_or(&href).to_string();
         // Best-effort version extraction: name-ver-rest; version is the
         // first component after the normalized project name prefix.
@@ -470,7 +537,7 @@ fn parse_simple_index(html: &str, page_url_name: &str) -> Result<PackageMetadata
         releases.entry(version).or_default().push(DistFile {
             filename,
             url,
-            sha256: None,
+            sha256,
             requires_python,
             packagetype: if href.ends_with(".whl") {
                 "bdist_wheel".into()

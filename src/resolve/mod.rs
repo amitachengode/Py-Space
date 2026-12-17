@@ -197,19 +197,30 @@ async fn candidate_versions<M: MetadataSource + ?Sized>(
     Ok(versions)
 }
 
-/// Dependencies of `meta` at `version`, parsed. Per-version entries win;
-/// otherwise the latest-version `requires_dist` applies only to the newest
-/// release (JSON API limitation).
-fn deps_of(meta: &PackageMetadata, version: &str) -> Vec<Requirement> {
-    let raw = meta
-        .requires_dist_by_version
-        .get(version)
-        .cloned()
-        .or_else(|| {
-            let latest = meta.latest_version()?;
-            (latest == version).then(|| meta.requires_dist.clone())
-        })
-        .unwrap_or_default();
+/// Raw `Requires-Dist` strings of `meta` at `version`. Per-version entries
+/// win; the latest release falls back to the JSON API's top-level
+/// `requires_dist`. Other versions ask the index for that release's own
+/// metadata — without it the resolver would treat "deps unknown" as
+/// "no deps" and could pin a version with missing transitive requirements.
+async fn raw_deps_of<M: MetadataSource + ?Sized>(
+    source: &M,
+    meta: &PackageMetadata,
+    name: &str,
+    version: &str,
+) -> Result<Vec<String>, ResolveError> {
+    if let Some(raw) = meta.requires_dist_by_version.get(version) {
+        return Ok(raw.clone());
+    }
+    if meta.latest_version() == Some(version) {
+        return Ok(meta.requires_dist.clone());
+    }
+    Ok(source
+        .version_requires_dist(name, version)
+        .await?
+        .unwrap_or_default())
+}
+
+fn parse_deps(raw: &[String]) -> Vec<Requirement> {
     raw.iter().filter_map(|s| parse_req(s).ok()).collect()
 }
 
@@ -296,8 +307,9 @@ where
             let mut pinned = false;
             for version in versions {
                 let meta = get_meta(state, &name).await?;
+                let raw_deps = raw_deps_of(state.source, &meta, &name, &version).await?;
                 let snapshot = state.chosen.clone();
-                let mut sub_queue: Vec<Requirement> = deps_of(&meta, &version)
+                let mut sub_queue: Vec<Requirement> = parse_deps(&raw_deps)
                     .into_iter()
                     .filter(|d| d.evaluate_markers(state.env, &parent_extras))
                     .collect();
@@ -309,10 +321,7 @@ where
                             ResolvedPackage {
                                 version: version.clone(),
                                 files: meta.releases.get(&version).cloned().unwrap_or_default(),
-                                requires_dist: deps_of(&meta, &version)
-                                    .iter()
-                                    .map(|r| r.to_string())
-                                    .collect(),
+                                requires_dist: raw_deps,
                                 source: None,
                             },
                         );
