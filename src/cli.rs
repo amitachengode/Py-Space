@@ -165,6 +165,11 @@ pub enum PythonAction {
         /// Version spec: `3`, `3.12`, or `3.12.1`
         version: String,
     },
+    /// Remove a pyspace-managed Python install (e.g. `3.12` or `3.12.1`)
+    Uninstall {
+        /// Version spec: `3`, `3.12`, or `3.12.1`
+        version: String,
+    },
 }
 
 #[derive(Args, Debug)]

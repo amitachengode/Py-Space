@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`name @ file:...`, `name @ git+...`) in `pyproject.toml`. Path deps are
   stored relative to the project root; source packages are rebuilt on
   every `sync` and their dependencies resolve transitively
+- `pyspace python uninstall <spec>` — remove pyspace-managed interpreter
+  installs; warns when the project's `.venv` links into the removed
+  interpreter
 
 ## [0.1.0] - 2026-12-16
 

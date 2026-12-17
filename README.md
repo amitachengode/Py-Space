@@ -56,7 +56,7 @@ pyspace run python -c "import requests; print(requests.__version__)"
 | `pyspace sync` | Install locked dependencies into `.venv` |
 | `pyspace run [cmd]` | Run a command, or `src/main.py` with no args |
 | `pyspace show` | Show project manifest info |
-| `pyspace python` | List interpreters; `install`/`use` manage versions |
+| `pyspace python` | List interpreters; `install`/`use`/`uninstall` manage versions |
 | `pyspace info <pkg>` | Show package metadata from PyPI |
 | `pyspace tree` | Show the locked dependency graph |
 | `pyspace export` | Emit a requirements.txt pin list |
