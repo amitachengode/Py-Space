@@ -36,8 +36,9 @@ hand-written code.
 pyspace/            # workspace root (this repo)
 ├── Cargo.toml      # single crate to start; split into workspace later if needed
 ├── src/
-│   ├── main.rs     # CLI entrypoint + command implementations
+│   ├── main.rs     # CLI entrypoint + dispatch only
 │   ├── cli.rs      # clap command definitions
+│   ├── commands/   # command handlers (project/env/python/misc) + shared helpers
 │   ├── project/    # pyproject.toml parsing, project discovery, manifest edits
 │   ├── python/     # interpreter discovery + managed installs (install.rs)
 │   ├── venv/       # virtualenv creation/management
