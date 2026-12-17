@@ -4,12 +4,15 @@ Read this file first, every session. It tells you how to work in this repo.
 
 ## Session startup checklist
 
-1. Read `agents/FEATURES.md` — what features are implemented and which are not.
+1. Read `agents/FEATURES.md` — what is implemented and what is still pending.
 2. Read `agents/RULE.md` — coding conventions and workflow rules you must follow.
-3. Read `agents/RULE.md` — wait, that's the same file — this file covers both conventions and workflow.
-4. Run `git status` and review `agents/FEATURES.md` to see repo state and feature completion.
-5. Check `agents/FEATURES.md` → review feature status (implemented vs pending).
-6. If features are incomplete, review `agents/prompts/` structure was removed and feature list is now in `agents/FEATURES.md` top-level.
+3. Read `README.md` and `doc/README.md` — the user-facing behavior you must not break.
+4. Run `git status` — confirm a clean starting tree and note any pre-existing changes.
+5. If a feature is pending, pick **one** from `agents/FEATURES.md`; if none are
+   pending, ask the user what to work on. Do not invent work.
+6. The old `agents/prompts/`, `agents/instructions/`, and `agents/rules/`
+   directories no longer exist. All agent guidance lives in the three
+   top-level files: `FEATURES.md`, `INSTRUCTIONS.md`, and `RULE.md`.
 
 ## Hard rules
 
@@ -19,16 +22,20 @@ Read this file first, every session. It tells you how to work in this repo.
 - Do NOT touch files outside the scope declared in the feature without noting it in your final summary.
 - If a feature's spec is impossible or contradicts the codebase, STOP and report — do not silently deviate.
 - Never write secrets, tokens, or credentials into the repo.
-- All testing must be offline — `cargo test` must pass without network calls. See `agents/FEATURES.md` for feature status.
+- All testing must be offline — `cargo test` must pass without network calls.
+- Any user-facing change must update `README.md`, the relevant `doc/*.md`
+  guide, and the `## [Unreleased]` section of `CHANGELOG.md` in the **same
+  commit** as the code (see `agents/RULE.md` → Documentation Maintenance).
 
 ## Definition of done
 
 A feature is done only when ALL acceptance criteria are satisfied and:
 
-- [ ] `cargo fmt` clean
-- [ ] `cargo clippy -- -D warnings` clean
-- [ ] `cargo test` passes (offline)
+- [ ] `cargo fmt --check` clean
+- [ ] `cargo clippy --all-targets -- -D warnings` clean
+- [ ] `cargo test --offline` passes
 - [ ] Feature status updated in `agents/FEATURES.md` checkboxes
+- [ ] `README.md`, `doc/*.md`, and `CHANGELOG.md [Unreleased]` updated if behavior changed
 - [ ] Summary written: what was built, what was deferred, decisions made
 
 ## Communication style

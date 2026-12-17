@@ -1,32 +1,26 @@
-# agents/ — Vibecoding docs
+# agents/ — Agent guidance
 
-Docs that guide AI-agent sessions building Py-Space.
+This directory holds the consolidated guidance for AI-agent sessions building
+Py-Space. It intentionally contains no subdirectories: everything an agent
+needs is here at the top level.
 
-## Layout
+## Start here
 
-- `rules/core/project.md` — what the project is, stack, layout, principles
-- `rules/rust/rust.md` — Rust/tooling conventions
-- `rules/workflow/vibecoding.md` — how agent sessions should operate
-- `rules/workflow/readme.md` — when and how to keep `README.md` updated
-- `instructions/INSTRUCTIONS.md` — **start here each session**: startup
-  checklist, hard rules, definition of done
-- `instructions/prompt-selection.md` — how to pick the next prompt
-- `instructions/verification.md` — commands that must pass before done
-- `instructions/testing.md` — test layers, offline rules, mocking, fixtures
-- `instructions/git-and-releases.md` — commit policy, SemVer versioning,
-  changelog, tagging
-- `instructions/releases.md` — full release procedure: checks → bump →
-  tag → push → GitHub release → crates.io
-- `prompts/init/` — bootstrap tasks (run first, in order)
-- `prompts/core/` — core subsystems (manifest → interpreter → venv → PyPI →
-  resolver → lock/install; roughly dependency-ordered)
-- `prompts/features/` — user-facing commands and later enhancements
-  (08 cache → 17 build/publish; 16 workspaces is specced but not
-  implemented)
+1. [`INSTRUCTIONS.md`](INSTRUCTIONS.md) — read first, every session: startup
+   checklist, hard rules, definition of done.
+2. [`FEATURES.md`](FEATURES.md) — implemented features and completion status
+   (checkboxes). Feature status is tracked here, not in per-prompt files.
+3. [`RULE.md`](RULE.md) — project overview, repo layout, Rust conventions,
+   workflow and documentation rules.
 
-## How to use
+This README is just an index; the three files above are the source of truth.
+If they disagree with this file, the three files win.
 
-Point an agent session at a prompt file, e.g. "implement
-`agents/prompts/init/01-scaffold-cli.md`". The agent should read the rules
-files first (per `rules/workflow/vibecoding.md`). Completed prompts get
-`STATUS: done` at the top.
+## Historical note
+
+The former `rules/`, `instructions/`, and `prompts/` subdirectories were
+consolidated into these files. Completed prompts are recorded as rows in
+`FEATURES.md`; prompt 16 (workspaces) was intentionally not implemented and
+is excluded from the feature list. For the user-facing change history, see
+[`../CHANGELOG.md`](../CHANGELOG.md); for usage docs, see
+[`../doc/README.md`](../doc/README.md).

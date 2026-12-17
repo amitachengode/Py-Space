@@ -104,6 +104,35 @@ When a locked package has no compatible wheel, `sync` builds one:
 
 Backend stderr (last ~15 lines) is surfaced on failure.
 
+## Project builds
+
+`pyspace build` reuses that same isolated build machinery, but drives the
+backend hooks against **your** source tree:
+
+1. Read `[build-system]` from your `pyproject.toml`; the same legacy default
+   applies when it is absent.
+2. Resolve `requires` into an isolated build env in the cache, keyed by a
+   hash of the build requirements (so repeated builds reuse it).
+3. Call `build_sdist()` and/or `build_wheel()` with the project interpreter
+   (`--python` overrides the selection).
+4. Validate each output name as a plain `.whl`/`.tar.gz` basename and move
+   it to `dist/` (or `--out-dir`).
+
+The wheel is built directly from the source tree, not via the generated
+sdist — the same behavior as `pip wheel .`.
+
+## Publishing
+
+`pyspace publish` collects `.whl`, `.tar.gz`, and `.zip` artifacts from
+`dist/`, reads each artifact's own metadata (name, version, type, sha256),
+and POSTs them as `multipart/form-data` to the legacy upload API. The
+default endpoint is PyPI; `--repository` can point at TestPyPI or another
+legacy-API compatible index. Credentials come from `PYPI_TOKEN`, then
+`PYPI_USERNAME`+`PYPI_PASSWORD`, then
+`~/.config/pyspace/credentials.toml` — the config file lives outside the
+project and is never committed. `--dry-run` prints the full upload plan
+without reading credentials or making network requests.
+
 ## `pyspace run`
 
 Spawns the command with `.venv/bin` prepended to `PATH`, `VIRTUAL_ENV`

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- Consolidated `agents/` guidance into three top-level files
+  (`FEATURES.md`, `INSTRUCTIONS.md`, `RULE.md`) plus a short index; removed
+  references to the deleted `prompts/`, `instructions/`, and `rules/` trees
+- Corrected stale docs: root README now reflects v0.2 and includes
+  `build`/`publish`, `doc/getting-started.md` documents release binaries and
+  the build/publish loop, `doc/project-files.md` documents `[build-system]`,
+  and `doc/troubleshooting.md` covers build/publish failures
+- Aligned agent rules with the code: edition 2024, real `src/` layout,
+  caret dependency ranges with committed `Cargo.lock`, and `doc/` (not
+  `docs/`) as the user-guide directory
+
+### Fixed
+
+- `agents/INSTRUCTIONS.md` startup checklist no longer duplicates
+  `RULE.md` twice or points at removed `agents/prompts/`
+
 ## [0.2.0] - 2026-12-17
 
 ### Security

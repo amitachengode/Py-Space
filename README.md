@@ -3,14 +3,15 @@
 A fast Python project and environment manager written in Rust — inspired by
 [uv](https://github.com/astral-sh/uv).
 
-> **Status:** functional v0.1 — all planned commands implemented. Expect
-> rough edges; resolution and installs are currently serial.
+> **Status:** functional v0.2 — all planned commands implemented. Expect
+> rough edges; resolution and installs are currently serial. See
+> [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Features
 
 - `pyproject.toml`-compatible project management (`init`, `show`, `add`, `remove`)
 - Python interpreter discovery (`python`), managed standalone installs
-  (`python install`/`use`), and `.venv` creation (`venv`)
+  (`python install`/`use`/`uninstall`), and `.venv` creation (`venv`)
 - PEP 508 dependency resolution and a TOML lockfile (`lock`)
 - Wheel installs into `.venv` — platform-tag aware, skip-if-installed —
   plus PEP 517 sdist builds (`sync`)
@@ -21,18 +22,25 @@ A fast Python project and environment manager written in Rust — inspired by
 - Local path and git dependencies (`add ./dir`, `add git+https://...`)
 - Dependency maintenance commands: `tree`, `export`, `outdated`, `upgrade`
 - Shell integration: `activate`, `shell`, `which`, `completions`
-- Terminal progress bars for downloads and installs
+- PEP 517 build (`build`) and legacy-API upload (`publish`) for sdist/wheel
+  distribution
+- TTY-aware progress bars for downloads and installs
 
 ## Roadmap
 
 - Parallel downloads/installs, `uv.lock`-style content hashing
 - Editable installs, `pyspace remove` without full re-sync
-- Windows support for managed Python installs, `python uninstall`
+- Windows support for managed Python installs
 
 ## Install
 
+Prebuilt binaries for Linux, macOS, and Windows are attached to each
+[tagged release](https://github.com/amitachengode/Py-Space/releases). To build
+from source (stable Rust, edition 2024):
+
 ```sh
-cargo install --path .   # from source, once released
+cargo install --path .          # installs the binary into ~/.cargo/bin
+# or: cargo build --release     # binary at target/release/pyspace
 ```
 
 ## Quickstart
@@ -71,9 +79,9 @@ pyspace run python -c "import requests; print(requests.__version__)"
 
 ## Development
 
-Rust codebase. See [`doc/`](doc/README.md) for detailed usage guides, and
-`agents/` for the vibecoding rules, instructions, and prompt specs used to
-build this project.
+Rust codebase (single crate, edition 2024). See [`doc/`](doc/README.md) for
+detailed usage guides, and [`agents/`](agents/README.md) for the consolidated
+rules, instructions, and feature status used to build this project.
 
 ```sh
 cargo fmt

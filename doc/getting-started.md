@@ -2,10 +2,14 @@
 
 ## Install
 
-Py-Space is not yet published to crates.io. Build it from source:
+Py-Space is not published to crates.io yet. Grab a prebuilt binary from the
+[tagged releases](https://github.com/amitachengode/Py-Space/releases), or
+build from source (stable Rust, edition 2024):
 
 ```sh
-git clone <repo-url> pyspace && cd pyspace
+cargo install --git https://github.com/amitachengode/Py-Space.git
+# or, from a checkout:
+git clone https://github.com/amitachengode/Py-Space.git && cd Py-Space
 cargo build --release
 # binary lands in target/release/pyspace — put it on your PATH
 ```
@@ -46,7 +50,27 @@ pyspace shell                  # interactive shell inside .venv
 pyspace which                  # which interpreter was picked, and why
 pyspace info requests          # inspect a package on PyPI
 pyspace cache status           # inspect ~/.cache/pyspace
+pyspace build                  # build sdist + wheel into dist/
+pyspace publish --dry-run      # preview an upload before publishing
 ```
+
+## Building and publishing
+
+Once your project is ready to distribute, build both artifacts from your
+`[build-system]` backend, inspect the upload plan, then publish:
+
+```sh
+pyspace build                  # dist/<name>-<version>.tar.gz + .whl
+pyspace build --sdist          # one artifact only
+pyspace publish --dry-run      # shows files, types, sha256 — no network
+PYPI_TOKEN=pypi-... pyspace publish
+```
+
+For TestPyPI, pass
+`--repository https://test.pypi.org/legacy/`. Credentials can also come
+from `~/.config/pyspace/credentials.toml`. See
+[command reference](commands.md#pyspace-publish---repository-url---dry-run)
+for the full flag list and credential precedence.
 
 ## Choosing a Python
 

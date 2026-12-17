@@ -12,60 +12,67 @@
 - A single fast CLI binary
 
 ### Non-goals (initially)
-- Replacing pip entirely on day one — pyspace manages environments; PEP 517 build/publish landed via prompts/features/17
+- Replacing pip entirely on day one — pyspace manages environments; PEP 517 build/publish already landed (see `agents/FEATURES.md`)
 
 ### Tech Stack
-- **Language**: Rust (edition 2021, stable toolchain)
-- **CLI**: `clap` (derive API)
+- **Language**: Rust (edition 2024, stable toolchain)
+- **CLI**: `clap` (derive API) + `clap_complete`
 - **Async/runtime**: `tokio` for network/parallelism
 - **HTTP**: `reqwest` (with rustls)
-- **Serialization**: `serde` + `toml` / `serde_json`
+- **Serialization**: `serde` + `toml` / `serde_json`; manifest edits use `toml_edit`
+- **PEP parsing**: `pep440_rs` / `pep508_rs` — never hand-roll version or requirement parsing
 - **Errors**: `thiserror` + `anyhow` (library vs binary boundary)
-- **Logging**: `tracing` + `tracing-subscriber`
-- **Parallelism**: `rayon` or `tokio` tasks for downloads
+- **Logging**: `tracing` + `tracing-subscriber` (`RUST_LOG`)
+- **Progress UI**: `indicatif` / `console`, centralized in `src/ui.rs`
+- **Parallelism**: currently serial; `rayon` or `tokio` tasks are a planned improvement
 
 ### Repo Layout
 ```
-pyspace/            # workspace root (this repo)
-├── Cargo.toml      # single crate to start; split into workspace later if needed
+pyspace/                    # workspace root (this repo)
+├── Cargo.toml              # single crate; no workspace split
+├── Cargo.lock              # committed — the reproducibility mechanism
 ├── src/
-│   ├── main.rs     # CLI entrypoint + dispatch only
-│   ├── cli.rs      # clap command definitions
-│   ├── commands/   # command handlers (project/env/python/misc) + shared helpers
-│   ├── project/    # pyproject.toml parsing, project discovery, manifest edits
-│   ├── python/     # interpreter discovery + managed installs (install.rs)
-│   ├── venv/       # virtualenv creation/management
-│   ├── pypi/       # PyPI JSON API + simple-index client, metadata cache
-│   ├── resolve/    # dependency resolution (index requirements)
-│   ├── source/     # path/git dependency acquisition + metadata
-│   ├── install/    # wheel download/verify/extract into site-packages
-│   ├── build/      # PEP 517 sdist/source → wheel builds
-│   ├── lock/       # lockfile read/write
-│   ├── cache/      # global package cache
-│   ├── config/     # global config file
-│   └── gitignore/  # managed .gitignore block + pattern rules
-└── agents/         # consolidated vibecoding docs (this directory)
-  ├── FEATURES.md   # implemented features + completion status (checkboxes)
-  ├── INSTRUCTIONS.md # agent session rules and workflow
-  └── RULE.md       # development conventions and workflow rules
+│   ├── main.rs             # CLI entrypoint + dispatch only
+│   ├── cli.rs              # clap command definitions
+│   ├── ui.rs               # progress bars / tty-aware output helpers
+│   ├── config.rs           # global config file (~/.config/pyspace/config.toml)
+│   ├── gitignore.rs        # managed .gitignore block + pattern rules
+│   ├── publish.rs          # legacy index upload API client + artifact inspection
+│   ├── source.rs           # path/git dependency acquisition + metadata
+│   ├── commands/           # handlers: env.rs, misc.rs, package.rs, project.rs, python.rs
+│   ├── project/            # pyproject.toml parsing, discovery, manifest edits
+│   ├── python/             # mod.rs (discovery/selection) + install.rs (managed builds)
+│   ├── venv/               # virtualenv creation/management
+│   ├── pypi/               # PyPI JSON API + simple-index client, metadata cache
+│   ├── resolve/            # dependency resolution (index requirements)
+│   ├── install/            # wheel download/verify/extract into site-packages
+│   ├── build/              # PEP 517 sdist/source → wheel builds
+│   ├── lock/               # lockfile read/write
+│   └── cache/              # global package cache
+├── doc/                    # user-facing usage guides (README is the index)
+├── agents/                 # consolidated agent guidance (this directory)
+│   ├── README.md           # short index of this directory
+│   ├── FEATURES.md         # implemented features + completion checkboxes
+│   ├── INSTRUCTIONS.md     # agent session rules and workflow
+│   └── RULE.md             # this file: conventions and workflow rules
+├── tests/                  # CLI integration tests (clap + tempdirs)
+└── .github/workflows/      # release.yml — tag-triggered binaries
 ```
 
 ### Guiding Principles
 1. **Correctness first, speed second** — a resolver that produces wrong environments is worse than a slow one. Optimize after it's right.
-2. **Prefer stdlib/existing crates** — do not hand-roll TOML parsing, HTTP, or zip handling.
-3. **Small, reviewable PRs** — each feature in `agents/FEATURES.md` should produce one coherent, testable unit of work.
-4. **Document decisions** — non-obvious choices go in code comments or an ADR under `agents/`.
+2. **Prefer stdlib/existing crates** — do not hand-roll TOML parsing, HTTP, zip/tar handling, or PEP 440/508 parsing.
+3. **Small, reviewable changes** — each feature in `agents/FEATURES.md` should produce one coherent, testable unit of work.
+4. **Document decisions** — non-obvious choices go in code comments or a note in `agents/RULE.md`.
+5. **Security is correctness** — validate all external input (archive paths, filenames, console-script names, git remotes) before touching the filesystem or spawning processes. Several 0.2.0 fixes were zip-slip/tar-slip/command-injection class bugs; do not regress them.
 
 ## Rust Conventions
 
 ### Toolchain
-- Stable Rust, edition 2021 (move to 2024 when the toolchain is stable in CI)
-- `cargo fmt` and `cargo clippy` must pass before any task is considered done
+- Stable Rust, edition 2024 (see `Cargo.toml`)
+- `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` must pass before any task is considered done
 - No `unsafe` unless absolutely necessary and documented
-
-### Crate Structure
-- Start as a **single binary crate**. Only split into a workspace when a module genuinely needs to be a library.
-- Module layout mirrors the planned `src/` tree.
+- Keep the crate a single binary; only split into a workspace when a module genuinely needs to be a library
 
 ### Error Handling
 - Library-style modules: define typed errors with `thiserror`.
@@ -77,22 +84,27 @@ pyspace/            # workspace root (this repo)
 - CPU-bound or filesystem-light work (TOML parsing, resolution logic) can be sync; keep async boundaries clean — don't make everything async by default.
 
 ### CLI Conventions
-- All user-facing commands go through `clap` derive structs in `cli.rs`.
-- Follow uv-style UX: terse flags, sensible defaults, `--verbose` for detail.
-- Progress/spinners via `indicatif`; structured logs via `tracing`.
+- All user-facing commands go through `clap` derive structs in `src/cli.rs`; handlers live in `src/commands/`.
+- Follow uv-style UX: terse flags, sensible defaults, `--verbose`-style detail via `RUST_LOG`.
+- TTY-aware progress/spinners via `indicatif`/`console`; structured logs via `tracing`.
+- Never invent flags in docs — mirror the actual `--help` output.
 
 ### Testing
-- Unit tests inline (`#[cfg(test)]`) for pure logic (resolution, parsing).
-- Integration tests in `tests/` for CLI behavior; use tempdirs, never touch the real user environment.
-- Network-dependent tests must be marked `#[ignore]` or gated behind a feature; CI must pass offline.
+- Unit tests inline (`#[cfg(test)]`) for pure logic (resolution, parsing, path checks).
+- CLI integration tests in `tests/`; use `tempfile` tempdirs, never touch the real user environment.
+- Network-dependent tests must be marked `#[ignore]` (as in `pypi_live`, `venv_create_live`); `cargo test --offline` must pass in CI.
+- Any security fix must come with a regression test (see the 0.2.0 zip-slip and git-remote validation tests).
 
 ### Gotchas
 - `.gitignore` is Rust-flavored now, but still ignores Python venv artifacts (`.venv/`, `__pycache__/`). Do NOT add a bare `venv/` or `env/` rule — it would shadow `src/venv/` and `src/env/`.
 - When adding a new `src/` submodule, run `git check-ignore -v src/<mod>/` before committing.
+- `source` is a single file (`src/source.rs`), while `publish` is also a single file (`src/publish.rs`) — repo layout docs historically described both as directories. Follow the tree above.
+- Installed packages are skipped via `{name}-{version}.dist-info`; source (path/git) packages intentionally rebuild on every `sync`.
 
 ### Dependencies
-- Prefer versions published at least 7 days ago; pin exact versions in `Cargo.toml` for reproducibility until the project matures.
-- Add dependencies via `cargo add`, not by hand-editing `Cargo.toml`.
+- Add dependencies with `cargo add` / `cargo add --dev`, not by hand-editing `Cargo.toml`.
+- Caret ranges (e.g. `anyhow = "1.0.105"`) are the norm; `Cargo.lock` is committed and pins exact versions for reproducible builds. Do not hand-edit `Cargo.lock`.
+- Prefer published versions at least 7 days old; justify any dependency that pulls in a large tree.
 
 ## Workflow Rules
 
@@ -103,14 +115,15 @@ pyspace/            # workspace root (this repo)
 #### Before starting any task
 1. Read `agents/FEATURES.md` — what features are implemented and which are not.
 2. Read `agents/RULE.md` — coding conventions and workflow rules you must follow.
-3. Check `git status` and review `agents/FEATURES.md` to see repo state and feature completion.
-4. If features are incomplete, review the feature list before starting work — do not assume.
+3. Read `agents/INSTRUCTIONS.md` — startup checklist, hard rules, definition of done.
+4. Check `git status` and review `agents/FEATURES.md` to see repo state and feature completion.
+5. If features are incomplete, review the feature list before starting work — do not assume.
 
 #### During work
 - Work on one feature at a time. Do not scope-creep.
 - If the feature's spec conflicts with reality in the code, stop and surface the conflict rather than silently deviating.
 - Keep diffs small and idiomatic; match surrounding code style.
-- Run `cargo fmt`, `cargo clippy -- -D warnings`, and `cargo test` (offline) before declaring done.
+- Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --offline` before declaring done.
 
 #### After work
 - Summarize what was built, what was deferred, and any decisions made.
@@ -119,23 +132,25 @@ pyspace/            # workspace root (this repo)
 
 ### Prompt Lifecycle (historical — now tracked via FEATURES.md)
 - Previously, prompts in `agents/prompts/` described a unit of work.
-- Once a prompt was fully implemented, it was marked done (check the box / add a `STATUS: done` line at the top) rather than deleting it — the history was useful context for future sessions.
-- **Now**: Feature status is tracked via checkboxes in `agents/FEATURES.md`. All 15 prompts (02–15, 17) are implemented; prompt 16 is ignored per user request.
-- The `agents/prompts/` and `agents/rules/` subdirectories have been consolidated into top-level `agents/FEATURES.md`, `agents/INSTRUCTIONS.md`, and `agents/RULE.md`.
+- Once a prompt was fully implemented, it was marked done rather than deleting it — the history was useful context for future sessions.
+- **Now**: Feature status is tracked via checkboxes in `agents/FEATURES.md`. All 15 prompts (02–15, 17) are implemented; prompt 16 (workspaces) is excluded per user request.
+- The `agents/prompts/` and `agents/rules/` subdirectories have been consolidated into `agents/FEATURES.md`, `agents/INSTRUCTIONS.md`, and `agents/RULE.md`.
 
-### README Maintenance
-- Update `README.md` in the **same commit** as any change that affects it:
-  - New CLI command or flag → add to the command list/usage section
-  - Install/usage instructions change → update those sections
-  - Project status changes ("early development", feature landed) → update status/features sections
-  - Version/support policy changes
-- **Truth over polish**: Only document what works today. Put planned features under a clearly-labeled "Roadmap"/"Planned" section, never in usage docs.
-- Keep it short — install, quickstart (`pyspace init && pyspace add ... && pyspace run`), command list, dev notes for contributors.
-- Mirror the CLI's actual `--help` output; don't invent flags.
-- No emojis, no badges that don't exist yet, no marketing fluff.
-- If a feature's acceptance criteria include user-facing behavior, add a "README updated" checkbox-style note in the summary.
+### Documentation Maintenance
+- Update the **root `README.md`**, the relevant **`doc/*.md`** guide, and the **`## [Unreleased]`** section of `CHANGELOG.md` in the same commit as any user-facing code change:
+  - New CLI command or flag → add it to the command table, `doc/commands.md`, and the changelog
+  - Install/usage/config changes → update `README.md` and `doc/getting-started.md` / `doc/project-files.md`
+  - Architecture changes → update `doc/how-it-works.md` and this file's repo layout
+  - New failure mode → add an entry to `doc/troubleshooting.md`
+  - Security fix → add a `### Security` entry to `CHANGELOG.md [Unreleased]`
+- **Truth over polish**: only document what works today. Put planned features under a clearly-labeled "Roadmap" section, never in usage docs.
+- Keep the root README short — install, quickstart, command list, dev notes. Mirror the CLI's actual `--help` output; don't invent flags.
+- No emojis, no badges that don't exist yet, no marketing fluff in user docs.
+- Keep `doc/README.md` in sync when adding/removing a guide; it is the index for that directory.
+- When releasing, move `CHANGELOG.md [Unreleased]` items under a new `## [x.y.z] - YYYY-MM-DD` heading and bump `Cargo.toml` in the same commit.
 
 ### Dev docs vs user docs
 - `README.md` (root) — users: install, usage, examples.
-- `agents/` — contributors/agents: how the project is built. Contains only the 3 consolidated files: `FEATURES.md`, `INSTRUCTIONS.md`, `RULE.md`. Do not duplicate agent internals into the README.
-- Complex design decisions may get a doc under `docs/` if they outgrow a comment — create `docs/` only when needed.
+- `doc/` — users: detailed guides (`commands`, `getting-started`, `project-files`, `how-it-works`, `troubleshooting`).
+- `agents/` — contributors/agents: how the project is built. Three core files (`FEATURES.md`, `INSTRUCTIONS.md`, `RULE.md`) plus a short `README.md` index. Do not duplicate agent internals into user docs.
+- Complex design decisions may get a guide under `doc/` if they outgrow a comment; add it to `doc/README.md` when created.

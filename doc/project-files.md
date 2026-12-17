@@ -45,6 +45,22 @@ gitignore = [              # extra patterns for the managed block
 - `[tool.pyspace] gitignore` adds extra patterns to the managed
   `.gitignore` block (see below).
 
+## `[build-system]`
+
+Standard PEP 518 table, used by `pyspace build` and whenever an sdist must
+be built during `sync`:
+
+```toml
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+backend-path = ["backend"]         # optional, relative to the project root
+```
+
+`requires` are resolved and installed into the shared isolated build-env
+cache; an absent table falls back to the legacy setuptools backend. See
+[how it works](how-it-works.md#sdist-builds).
+
 ## `pyspace.lock`
 
 TOML lockfile (format `version = 1`) written by `pyspace lock`:

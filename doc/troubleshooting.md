@@ -58,6 +58,30 @@ for you) and commit the updated `pyspace.lock`.
   local edits are picked up. If a build keeps failing, check the package's
   own `[build-system]` requirements.
 
+## `pyspace build` fails
+
+- **Backend not found** — `[build-system].requires` must name a backend that
+  exists on the index; the build env is created offline from cached wheels
+  only if they are already there. Check `PYPI_INDEX_URL` if using a mirror.
+- **Backend traceback** — the last lines of stderr are printed. For a
+  setuptools project, ensure `[build-system]` exists (or is intentionally
+  using the legacy backend) and that `src/` layout is declared correctly.
+- **Nothing in `dist/`** — build both artifacts with plain `pyspace build`;
+  `--sdist`/`--wheel` restrict output to one kind. Use `--out-dir` to choose
+  a different destination.
+
+## `pyspace publish` fails
+
+- **No credentials** — set `PYPI_TOKEN` (preferred), or `PYPI_USERNAME` +
+  `PYPI_PASSWORD`, or put `token`/`username`+`password` in
+  `~/.config/pyspace/credentials.toml`. Run `pyspace publish --dry-run`
+  first: it prints the upload plan without needing credentials.
+- **Uploading to the wrong index** — the default is PyPI. For TestPyPI use
+  `--repository https://test.pypi.org/legacy/`.
+- **Rejected artifact** — check the filename/version matches an existing
+  project on the target index; PyPI does not allow re-uploading the same
+  version. Build a new version with `pyspace build`.
+
 ## `.gitignore` keeps re-adding entries
 
 That's intended — entries inside the `# >>> pyspace >>>` block are

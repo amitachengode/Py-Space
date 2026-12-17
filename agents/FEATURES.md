@@ -1,6 +1,10 @@
 # Py-Space Features for Agent Completion
 
-## ✅ Implemented Features (checkboxes)
+Feature status is tracked here. For the user-facing change history, see
+[`../CHANGELOG.md`](../CHANGELOG.md); for usage docs see
+[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-17.
+
+## Implemented features
 
 | Feature | Prompt | Status |
 | --- | --- | --- |
@@ -20,10 +24,13 @@
 | install and switch Python versions | Prompt 15 | [x] |
 | build and publish | Prompt 17 | [x] |
 
-## 📊 Feature Completion Summary
+## Completion summary
 
-- **Total prompts**: 15 (Prompt 16 ignored per user request)
+- **Total prompts tracked**: 15 (Prompt 16 — workspaces — intentionally skipped per user request)
 - **Implemented**: 15 prompts
 - **Pending**: 0 prompts
 
-> All features are implemented. No pending features require agent attention at this time.
+> All tracked features are implemented. If you are asked to extend Py-Space,
+> treat the work as a new feature: add a row here, implement it, then move it
+> to `[x]` only when all acceptance criteria and the checks in
+> `agents/INSTRUCTIONS.md` pass.
