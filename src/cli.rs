@@ -107,7 +107,7 @@ pub struct TreeArgs {
 
 #[derive(Args, Debug)]
 pub struct ExportArgs {
-    /// Output file (default: requirements.txt)
+    /// Write requirements to a file instead of stdout
     #[arg(long, short)]
     pub output: Option<std::path::PathBuf>,
     /// Only export dev dependencies

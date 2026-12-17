@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `agents/INSTRUCTIONS.md` startup checklist no longer duplicates
   `RULE.md` twice or points at removed `agents/prompts/`
+- `pyspace export --help` no longer claims a default output file of
+  `requirements.txt`; output goes to stdout unless `-o`/`--output` is given
+  (documented flag and `tree --dev` behavior added to the command reference)
 
 ## [0.2.0] - 2026-12-17
 

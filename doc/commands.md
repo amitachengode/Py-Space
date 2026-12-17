@@ -1,8 +1,9 @@
 # Command reference
 
-Global flags: there are no global CLI flags; verbosity is controlled by
-`RUST_LOG` (e.g. `RUST_LOG=debug pyspace sync`). `PYPI_INDEX_URL` overrides
-the package index for all commands that talk to PyPI.
+Global flags: clap provides `-h`/`--help` and `-V`/`--version`. There are no
+project-selection or verbosity flags; verbosity is controlled by `RUST_LOG`
+(e.g. `RUST_LOG=debug pyspace sync`). `PYPI_INDEX_URL` overrides the package
+index for all commands that talk to PyPI.
 
 ## `pyspace init [name]`
 
@@ -121,17 +122,21 @@ pyspace run python script.py
 pyspace run pytest -x
 ```
 
-## `pyspace tree`
+## `pyspace tree [--dev]`
 
 Print the resolved dependency graph from `pyspace.lock` — each locked
-package with its `requires_dist` children, indented by depth.
+package with its `requires_dist` children, indented by depth. By default
+both regular and dev dependencies are shown; `--dev` restricts the roots
+to `[tool.pyspace] dev-dependencies`.
 
-## `pyspace export [--dev] [--with-dev]`
+## `pyspace export [-o <file>] [--dev] [--with-dev]`
 
-Write a `requirements.txt`-compatible pin list to stdout: every locked
-package reachable from `dependencies` (plus dev groups with the flags) as
-`name==version`, or `name @ file:...` / `name @ git+...` for source
-dependencies (paths emitted absolute).
+Write a `requirements.txt`-compatible pin list to **stdout** by default:
+every locked package reachable from `dependencies` (plus dev groups with
+the flags) as `name==version`, or `name @ git+...` / `name @ file://...`
+for source dependencies (paths emitted absolute). `-o`/`--output` writes
+to a file instead (relative paths resolve against the project root) and
+prints a confirmation line.
 
 ## `pyspace outdated`
 
