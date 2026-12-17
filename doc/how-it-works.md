@@ -47,9 +47,12 @@ index requirement set — recursively, so a path package can depend on
 another path package. The resolved package records a `[package.source]`
 table in the lockfile instead of index files.
 
-Known limitation: PyPI's JSON API only exposes dependency metadata for the
-latest version of each package, so transitive resolution is best-effort
-for non-latest pins.
+Dependency metadata comes from PyPI's JSON API: the top-level
+`requires_dist` covers the latest release, and non-latest pins trigger a
+per-version `{name}/{version}/json` lookup (cached under
+`metadata/{name}@{version}.json`). Packages resolved through a non-PyPI
+simple index have no dependency metadata at all — they lock with no
+transitive deps.
 
 ## Caching
 
