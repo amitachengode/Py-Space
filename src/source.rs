@@ -158,11 +158,44 @@ pub fn git_requirement(url: &str, cache_root: &Path) -> anyhow::Result<String> {
     Ok(format!("{} @ {}", meta.name, url))
 }
 
+/// Validate a git remote before handing it to `git clone`. Allowed:
+/// `http(s)://`, `ssh://`, `git://`, `file://`, and scp-like
+/// `[user@]host:path`. Everything else — notably `ext::`/`fd::` transports
+/// (which execute arbitrary commands) and leading `-` (option injection) —
+/// is rejected.
+fn valid_git_remote(remote: &str) -> bool {
+    if remote.is_empty()
+        || remote.starts_with('-')
+        || remote.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if ["https://", "http://", "ssh://", "git://", "file://"]
+        .iter()
+        .any(|p| remote.starts_with(p))
+    {
+        return true;
+    }
+    // scp-like syntax: `host:path` or `user@host:path` — a ':' before the
+    // first '/', no '://' scheme, and no '::' (remote-helper transports
+    // like `ext::`/`fd::` execute arbitrary commands).
+    !remote.contains("://")
+        && !remote.contains("::")
+        && remote
+            .find(':')
+            .is_some_and(|c| !remote[..c].contains('/') && c > 0)
+}
+
 /// Clone `git+<url>` into `cache_root/git/<slug>` if not already present.
 /// Returns the checkout dir. Currently clones HEAD (no rev pinning).
 pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
     // Strip the `git+` scheme prefix for git itself.
     let remote = url.strip_prefix("git+").unwrap_or(url);
+    if !valid_git_remote(remote) {
+        anyhow::bail!(
+            "unsupported git remote `{remote}` — use https://, ssh://, git://, file://, or scp-like `host:path`"
+        );
+    }
     let slug: String = remote
         .chars()
         .map(|c| {
@@ -287,4 +320,38 @@ where
         );
     }
     Ok(resolution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_remote_validation() {
+        // Allowed transports.
+        for ok in [
+            "https://github.com/org/repo.git",
+            "http://example.com/r.git",
+            "ssh://git@github.com/org/repo.git",
+            "git://example.com/r.git",
+            "file:///tmp/repo",
+            "git@github.com:org/repo.git",
+            "github.com:org/repo.git",
+        ] {
+            assert!(valid_git_remote(ok), "{ok} should be allowed");
+        }
+        // Dangerous/invalid remotes.
+        for bad in [
+            "ext::sh -c 'id'",
+            "fd::17",
+            "-oProxyCommand=sh",
+            "--upload-pack=touch /tmp/x",
+            "https://example.com/r.git --exec=sh",
+            "",
+            "notaurl",
+            "https://exa mple.com/r.git",
+        ] {
+            assert!(!valid_git_remote(bad), "{bad} should be rejected");
+        }
+    }
 }

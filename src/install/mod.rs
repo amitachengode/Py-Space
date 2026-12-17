@@ -11,6 +11,8 @@ pub enum InstallError {
     NoVenv(PathBuf),
     #[error("wheel contains no .dist-info directory")]
     NoDistInfo,
+    #[error("unsafe distribution filename `{0}`")]
+    BadFilename(String),
     #[error("download failed: {0}")]
     Download(#[from] PyPiError),
     #[error("failed to read wheel archive: {0}")]
@@ -139,7 +141,16 @@ pub async fn fetch(
     mp: Option<&indicatif::MultiProgress>,
 ) -> Result<PathBuf, InstallError> {
     std::fs::create_dir_all(cache_dir)?;
-    let dest = cache_dir.join(&file.filename);
+    // Index-supplied filenames must be plain basenames — a crafted
+    // `../../x` would otherwise escape the cache dir.
+    let filename = std::path::Path::new(&file.filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| InstallError::BadFilename(file.filename.clone()))?;
+    if filename != file.filename {
+        return Err(InstallError::BadFilename(file.filename.clone()));
+    }
+    let dest = cache_dir.join(filename);
 
     if dest.exists() {
         if verify_sha256(&dest, file.sha256.as_deref()).unwrap_or(false) {
@@ -201,7 +212,7 @@ pub fn install_wheel(
         if let Some(idx) = name.find(".data/scripts/") {
             let script = &name[idx + ".data/scripts/".len()..];
             let script_name = script.rsplit('/').next().unwrap_or(script);
-            if script_name.is_empty() {
+            if !valid_script_name(script_name) {
                 continue;
             }
             let out = venv_bin.join(script_name);
@@ -218,6 +229,13 @@ pub fn install_wheel(
         // Route .data/{scheme}/... entries to their install scheme.
         let (rel, is_dist_info) = route_path(&name);
         let Some(rel) = rel else { continue };
+        // Wheels are zip archives — reject absolute paths and `..`
+        // components so a malicious wheel can't write outside
+        // site-packages (zip-slip).
+        let Some(rel) = sanitize_rel(std::path::Path::new(&rel)) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().into_owned();
 
         if rel.contains(".dist-info/") && dist_info.is_none() {
             dist_info =
@@ -270,12 +288,18 @@ fn generate_entry_points(
         };
         let name = name.trim();
         let target = target.trim();
+        if !valid_script_name(name) {
+            continue;
+        }
         // target: module.path:func  (func may be missing → module itself)
         let (module, func) = match target.split_once(':') {
             Some((m, f)) => (m.trim(), Some(f.trim())),
             None => (target, None),
         };
-        if name.is_empty() || module.is_empty() {
+        if module.is_empty()
+            || !valid_module_path(module)
+            || func.is_some_and(|f| !valid_module_path(f))
+        {
             continue;
         }
         let call = match func {
@@ -296,6 +320,47 @@ fn generate_entry_points(
         }
     }
     Ok(())
+}
+
+/// Reject absolute paths and `..` components (zip-slip). Returns the
+/// normalized relative path, or `None` for unsafe entries.
+fn sanitize_rel(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut out = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Console script names become filenames in `venv/bin` — restrict to a
+/// safe charset and reject `.`/`..` so a crafted `entry_points.txt`
+/// can't escape the bin dir.
+fn valid_script_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Dotted Python identifier path (`pkg.mod`), used to validate
+/// `entry_points.txt` targets before embedding them in generated scripts.
+fn valid_module_path(s: &str) -> bool {
+    !s.is_empty()
+        && s.split('.').all(|part| {
+            !part.is_empty()
+                && part.chars().enumerate().all(|(i, c)| {
+                    c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
+                })
+        })
 }
 
 /// Map a wheel-internal path to (site-packages-relative path, is_dist_info).
@@ -545,5 +610,71 @@ mod tests {
         assert_eq!(dist_info, "demo-1.0.dist-info");
         assert!(site.join("demo/__init__.py").exists());
         assert!(site.join("demo-1.0.dist-info/INSTALLER").exists());
+    }
+
+    #[test]
+    fn wheel_zip_slip_entries_are_skipped() {
+        // A malicious wheel with `..` entries must not write outside
+        // site-packages.
+        let dir = tempfile::tempdir().unwrap();
+        let wheel = dir.path().join("evil-1.0-py3-none-any.whl");
+        {
+            let f = std::fs::File::create(&wheel).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            use std::io::Write;
+            zw.start_file("evil/__init__.py", opts).unwrap();
+            zw.write_all(b"X = 1\n").unwrap();
+            zw.start_file("evil-1.0.dist-info/METADATA", opts).unwrap();
+            zw.write_all(b"Name: evil\nVersion: 1.0\n").unwrap();
+            zw.start_file("../escape.py", opts).unwrap();
+            zw.write_all(b"PWNED\n").unwrap();
+            zw.start_file("evil-1.0.data/platlib/../../escape2.py", opts)
+                .unwrap();
+            zw.write_all(b"PWNED\n").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let site = dir.path().join("site-packages");
+        let bin = dir.path().join("bin");
+        install_wheel(&wheel, &site, &bin).unwrap();
+        assert!(site.join("evil/__init__.py").exists());
+        assert!(!dir.path().join("escape.py").exists());
+        assert!(!dir.path().join("escape2.py").exists());
+        assert!(!site.join("../escape.py").exists());
+    }
+
+    #[test]
+    fn script_names_and_modules_are_validated() {
+        assert!(valid_script_name("pytest"));
+        assert!(valid_script_name("foo-bar_baz.qux"));
+        assert!(!valid_script_name("../evil"));
+        assert!(!valid_script_name(".."));
+        assert!(!valid_script_name("/abs"));
+        assert!(!valid_script_name("a/b"));
+        assert!(!valid_script_name(""));
+
+        assert!(valid_module_path("os.path"));
+        assert!(valid_module_path("_private.mod2"));
+        assert!(!valid_module_path("os; import sys"));
+        assert!(!valid_module_path("1abc"));
+        assert!(!valid_module_path(""));
+        assert!(!valid_module_path("a..b"));
+    }
+
+    #[test]
+    fn unsafe_filenames_have_no_bare_basename() {
+        // fetch() requires file_name() to round-trip the filename.
+        for bad in ["../x.whl", "a/b.whl", ".."] {
+            let p = std::path::Path::new(bad);
+            let base = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            assert_ne!(base, bad, "{bad} should not round-trip");
+        }
+        assert_eq!(
+            std::path::Path::new("pkg-1.0-py3-none-any.whl")
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("pkg-1.0-py3-none-any.whl")
+        );
     }
 }

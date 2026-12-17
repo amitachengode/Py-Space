@@ -158,6 +158,17 @@ async fn download_file(url: &str, dest: &Path, label: &str) -> Result<(), Python
     Ok(())
 }
 
+/// True when `path` is relative and contains only normal/`.` components —
+/// no root, prefix, or `..` parts that could escape a destination dir.
+fn is_safe_rel(path: &Path) -> bool {
+    path.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::Normal(_) | std::path::Component::CurDir
+        )
+    })
+}
+
 /// Extract a `.tar.gz` python-build-standalone archive into `dest`.
 /// The archive's top-level `python/` directory is stripped so `dest`
 /// directly contains `bin/`, `lib/`, etc.
@@ -177,12 +188,13 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), PythonError> {
             .path()
             .map_err(|e| PythonError::Extract(e.to_string()))?
             .into_owned();
-        // Strip the leading "python/" component.
+        // Strip the leading "python/" component, then reject anything
+        // that could escape `dest` (absolute paths, `..` — tar-slip).
         let rel = match path.strip_prefix("python/") {
             Ok(r) => r.to_path_buf(),
             Err(_) => continue, // cpython test data etc. outside python/
         };
-        if rel.as_os_str().is_empty() {
+        if rel.as_os_str().is_empty() || !is_safe_rel(&rel) {
             continue;
         }
         let out = dest.join(&rel);
@@ -195,7 +207,13 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), PythonError> {
         let entry_type = entry.header().entry_type();
         if entry_type.is_symlink() {
             // tar stores the target in linkname, not file contents.
-            if let Ok(Some(target)) = entry.link_name().map(|n| n.map(|c| c.into_owned())) {
+            // Only relative, `..`-free targets are allowed — an absolute
+            // or escaping symlink would let later entries write outside
+            // the install dir.
+            if let Ok(Some(target)) = entry.link_name().map(|n| n.map(|c| c.into_owned()))
+                && target.is_relative()
+                && is_safe_rel(&target)
+            {
                 #[cfg(unix)]
                 {
                     let _ = std::fs::remove_file(&out);
@@ -360,6 +378,15 @@ mod tests {
         assert_eq!(parse_spec("3.12.1"), Some(Spec::Patch(3, 12, 1)));
         assert_eq!(parse_spec("3.12.x"), None);
         assert_eq!(parse_spec(""), None);
+    }
+
+    #[test]
+    fn safe_rel_rejects_escapes() {
+        assert!(is_safe_rel(Path::new("bin/python3")));
+        assert!(is_safe_rel(Path::new("./lib/x.so")));
+        assert!(!is_safe_rel(Path::new("../evil")));
+        assert!(!is_safe_rel(Path::new("a/../../x")));
+        assert!(!is_safe_rel(Path::new("/abs/path")));
     }
 
     #[test]

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Wheel extraction now rejects absolute paths and `..` components
+  (zip-slip); previously a crafted wheel could write outside
+  `site-packages`
+- `entry_points.txt` console-script names and module targets are
+  validated before generating wrappers — a malicious package could
+  previously escape `venv/bin` or inject code into generated scripts
+- Index-supplied distribution filenames must be plain basenames; `..`
+  paths could escape the wheel cache
+- PEP 517 build output filenames are validated as `.whl` basenames
+- Managed-Python tar extraction rejects `..`/absolute entries and
+  unsafe symlink targets (tar-slip / write-through-symlink)
+- Git dependency remotes are restricted to `https?://`, `ssh://`,
+  `git://`, `file://`, and scp-like `host:path` — `ext::`/`fd::`
+  transports (arbitrary command execution) and option-injection
+  remotes are rejected
+
 ### Added
 
 - `pyspace remove --dry-run` — preview manifest and lockfile changes

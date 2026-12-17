@@ -414,6 +414,15 @@ async fn compile_srcdir(
         .find_map(|l| l.strip_prefix("PYSPACE_WHEEL="))
         .ok_or(BuildError::NoWheelProduced)?
         .to_string();
+    // The backend controls this string — require a plain `.whl` basename
+    // so `../` can't redirect the move outside the cache.
+    let safe_name = std::path::Path::new(&wheel_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == wheel_name && n.ends_with(".whl"));
+    if !safe_name {
+        return Err(BuildError::NoWheelProduced);
+    }
     let built = outdir.join(&wheel_name);
     if !built.exists() {
         return Err(BuildError::NoWheelProduced);
