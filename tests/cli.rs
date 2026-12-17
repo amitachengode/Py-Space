@@ -87,8 +87,71 @@ fn help_lists_all_commands() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     for cmd in [
-        "init", "add", "remove", "sync", "run", "venv", "lock", "show",
+        "init",
+        "add",
+        "remove",
+        "sync",
+        "run",
+        "venv",
+        "lock",
+        "show",
+        "tree",
+        "export",
+        "outdated",
+        "upgrade",
+        "activate",
+        "shell",
+        "which",
+        "completions",
+        "python",
+        "info",
+        "cache",
+        "build",
+        "publish",
     ] {
         assert!(stdout.contains(cmd), "missing {cmd} in help");
     }
+}
+
+#[test]
+fn export_defaults_to_stdout_and_output_writes_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"exp-proj\"\nversion = \"0.1.0\"\ndependencies = [\"demo==1.2.3\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pyspace.lock"),
+        "version = 1\n\n[[package]]\nname = \"demo\"\nversion = \"1.2.3\"\n",
+    )
+    .unwrap();
+
+    let out = pyspace()
+        .arg("export")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("demo==1.2.3"), "stdout: {stdout}");
+    assert!(!dir.path().join("requirements.txt").exists());
+
+    let out = pyspace()
+        .args(["export", "-o", "reqs.txt"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let written = std::fs::read_to_string(dir.path().join("reqs.txt")).unwrap();
+    assert!(written.contains("demo==1.2.3"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Wrote"));
 }
