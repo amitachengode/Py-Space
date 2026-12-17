@@ -7,6 +7,7 @@ mod gitignore;
 mod install;
 mod lock;
 mod project;
+mod publish;
 mod pypi;
 mod python;
 mod resolve;
@@ -49,5 +50,7 @@ async fn main() -> Result<()> {
         Commands::Python(args) => commands::python::python_cmd(&args).await,
         Commands::Info(args) => commands::misc::info(&args).await,
         Commands::Cache(args) => commands::misc::cache_cmd(&args),
+        Commands::Build(args) => commands::package::build_cmd(&args).await,
+        Commands::Publish(args) => commands::package::publish_cmd(&args).await,
     }
 }

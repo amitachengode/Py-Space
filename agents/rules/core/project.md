@@ -15,9 +15,9 @@ hand-written code.
 
 ## Non-goals (initially)
 
-- Replacing pip entirely on day one — pyspace manages environments; general
-  PEP 517 build/publish support is specced (`prompts/features/17`) but not
-  yet implemented
+- Replacing pip entirely on day one — pyspace manages environments;
+  PEP 517 build/publish landed via `prompts/features/17` (`pyspace build`,
+  `pyspace publish`)
 
 ## Tech stack
 

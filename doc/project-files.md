@@ -104,6 +104,7 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+dist/
 # user patterns from [tool.pyspace] gitignore
 # <<< pyspace <<<
 ```
@@ -131,3 +132,17 @@ Rules:
   preserved byte-for-byte.
 - To opt out of an entry permanently, add a negation (`!pattern`) outside
   the block; pyspace only manages the marked region.
+
+## `~/.config/pyspace/credentials.toml`
+
+Optional upload credentials for `pyspace publish` (never committed — it
+lives in your config dir, not the project):
+
+```toml
+token = "pypi-..."        # API token → sent as __token__:<token>
+# or:
+username = "..."
+password = "..."
+```
+
+`PYPI_TOKEN` / `PYPI_USERNAME`+`PYPI_PASSWORD` env vars take precedence.

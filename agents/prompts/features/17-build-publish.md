@@ -1,4 +1,4 @@
-# STATUS: spec only — not implemented
+# STATUS: done
 
 # Prompt 17 — build and publish
 

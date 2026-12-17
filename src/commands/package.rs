@@ -1,0 +1,99 @@
+//! `pyspace build` / `pyspace publish` — project packaging commands.
+
+use anyhow::Result;
+
+use crate::cli::{BuildArgs, PublishArgs};
+use crate::commands;
+use crate::{build, cache, project as manifest, publish, python as interpreters};
+
+/// Build sdist/wheel artifacts into `dist/` via PEP 517.
+pub async fn build_cmd(args: &BuildArgs) -> Result<()> {
+    let root = manifest::find_project_root(&std::env::current_dir()?)?;
+    let p = manifest::parse(&root)?;
+    let want_sdist = args.sdist || !args.wheel;
+    let want_wheel = args.wheel || !args.sdist;
+
+    let interpreter = interpreters::select_with(&root, args.python.as_deref())?;
+    let client = commands::project_client(&root, &p)?;
+    let cache_root = commands::cache_root_for(&root, &p);
+    let out_dir = args.out_dir.clone().unwrap_or_else(|| root.join("dist"));
+
+    let ctx = build::BuildContext {
+        client: &client,
+        interpreter: &interpreter,
+        env_root: &cache_root.join("build"),
+        wheel_cache: &cache::wheels_dir_in(&cache_root),
+        mp: None,
+    };
+    let artifacts = build::build_project(
+        &ctx,
+        &root,
+        &out_dir,
+        want_sdist,
+        want_wheel,
+        &p.project.name,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("build failed: {e}"))?;
+
+    for artifact in &artifacts {
+        let sha = publish::sha256_file(artifact)
+            .map(|s| format!("  sha256:{s}"))
+            .unwrap_or_default();
+        println!("{} {}{}", crate::ui::ok("+"), artifact.display(), sha);
+    }
+    Ok(())
+}
+
+/// Upload `dist/` artifacts to a package index (PyPI legacy API).
+pub async fn publish_cmd(args: &PublishArgs) -> Result<()> {
+    let root = manifest::find_project_root(&std::env::current_dir()?)?;
+    let dist_dir = root.join("dist");
+    let paths = publish::collect_artifacts(&dist_dir).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let artifacts: Vec<publish::Artifact> = paths
+        .iter()
+        .map(|p| publish::inspect(p).map_err(|e| anyhow::anyhow!("{e}")))
+        .collect::<Result<_, _>>()?;
+
+    let repository = args
+        .repository
+        .clone()
+        .unwrap_or_else(|| publish::DEFAULT_REPOSITORY.to_string());
+
+    if args.dry_run {
+        println!(
+            "would upload {} artifact(s) to {repository}:",
+            artifacts.len()
+        );
+        for a in &artifacts {
+            println!(
+                "  {} {}-{} ({}, pyversion={}, sha256:{})",
+                a.path.file_name().unwrap().to_string_lossy(),
+                a.name,
+                a.version,
+                a.filetype,
+                a.pyversion,
+                &a.sha256[..12]
+            );
+        }
+        return Ok(());
+    }
+
+    let creds = publish::credentials().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let http = reqwest::Client::builder()
+        .user_agent(concat!("pyspace/", env!("CARGO_PKG_VERSION")))
+        .timeout(std::time::Duration::from_secs(120))
+        .build()?;
+
+    for artifact in &artifacts {
+        let label = artifact.path.file_name().unwrap().to_string_lossy();
+        match publish::upload(&http, &repository, &creds, artifact).await {
+            Ok(body) => {
+                let msg = body.lines().next().unwrap_or("ok");
+                println!("[{}] {label} — {msg}", crate::ui::ok("+"));
+            }
+            Err(e) => anyhow::bail!("{e}"),
+        }
+    }
+    Ok(())
+}

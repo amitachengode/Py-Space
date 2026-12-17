@@ -13,7 +13,8 @@ pyspace is doing. Implementation lives in `src/`:
 | `source` | Path/git dependency acquisition + metadata |
 | `lock` | TOML lockfile read/write |
 | `install` | Wheel download/verify/extract into site-packages |
-| `build` | PEP 517 sdist → wheel builds |
+| `build` | PEP 517 backend drives: sdist/source → wheel, project sdist/wheel |
+| `publish` | Legacy index upload API client + artifact metadata extraction |
 | `cache` | Global cache at `~/.cache/pyspace` |
 | `config` | Global config at `~/.config/pyspace/config.toml` |
 | `gitignore` | Managed `.gitignore` block |

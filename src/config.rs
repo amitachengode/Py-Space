@@ -16,11 +16,20 @@ use serde::Deserialize;
 /// Global config file path: `$XDG_CONFIG_HOME/pyspace/config.toml` or
 /// `~/.config/pyspace/config.toml`.
 pub fn path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+/// Upload credentials file: `$XDG_CONFIG_HOME/pyspace/credentials.toml`.
+pub fn credentials_path() -> PathBuf {
+    config_dir().join("credentials.toml")
+}
+
+fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("pyspace/config.toml")
+        .join("pyspace")
 }
 
 /// Parsed global config. Package names under `[gitignore]` are normalized

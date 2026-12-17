@@ -176,3 +176,30 @@ Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
 
 - `status` — wheel count, total entries, size
 - `clean` — delete the whole cache (wheels, metadata, build envs)
+
+## `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]`
+
+Build the project's distributables with its PEP 517 build backend into
+`dist/` (both sdist and wheel by default; the flags restrict to one).
+Build requirements from `[build-system] requires` are resolved and
+installed into an isolated cached env — the same machinery used for sdist
+installs. The wheel is built directly from the source tree (like
+`pip wheel .`), not via the sdist. `--python` overrides the interpreter
+used to run the backend.
+
+## `pyspace publish [--repository <url>] [--dry-run]`
+
+Upload `dist/` artifacts (`.whl`, `.tar.gz`, `.zip`) to a package index
+via the legacy upload API. `--repository` defaults to PyPI
+(`https://upload.pypi.org/legacy/`); for TestPyPI use
+`https://test.pypi.org/legacy/`.
+
+Credentials, first match wins:
+
+1. `PYPI_TOKEN` (sent as `__token__:<token>`)
+2. `PYPI_USERNAME` + `PYPI_PASSWORD`
+3. `~/.config/pyspace/credentials.toml` with `token = "..."` or
+   `username`/`password` keys
+
+`--dry-run` prints the upload plan (files, types, sha256) without
+credentials or network access.
