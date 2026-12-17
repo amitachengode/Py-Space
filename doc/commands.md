@@ -22,7 +22,7 @@ Print project name, version, root, manifest path, configured Python, and
 all dependency groups (`dependencies`, `optional-dependencies`,
 `dev-dependencies`). Must be run inside a project.
 
-## `pyspace python [install <spec>] [use <spec>]`
+## `pyspace python [install <spec>] [use <spec>] [uninstall <spec>]`
 
 Bare `pyspace python` lists discovered interpreters (version,
 implementation, path) and which one is currently selected. Discovery
@@ -38,6 +38,12 @@ uv's Python directory, and pyspace-managed installs.
 - `python use <spec>` — pin the project by writing `.python-version`
   (`major.minor`) after verifying a matching interpreter exists. Errors
   with a hint to `python install` when nothing matches.
+- `python uninstall <spec>` — remove pyspace-managed installs matching
+  the spec (`3`, `3.12`, or `3.12.1`). Only interpreters under
+  `~/.local/share/pyspace/python/` can be removed — system, pyenv, and uv
+  pythons are refused. Prints a note when the project's `.venv` links
+  into the removed interpreter (it must be recreated with
+  `pyspace venv --clear`).
 
 Selection precedence everywhere: explicit spec (`--python` flag or
 `[tool.pyspace] python`) → `PYSPACE_PYTHON` → `.python-version` →

@@ -342,6 +342,34 @@ async fn main() -> Result<()> {
                 }
                 Ok(())
             }
+            Some(cli::PythonAction::Uninstall { version }) => {
+                let spec = python::install::parse_spec(&version).ok_or_else(|| {
+                    anyhow::anyhow!("invalid version spec `{version}` — use e.g. `3.12`")
+                })?;
+                // Resolve the current project's venv interpreter before
+                // removal — venv pythons are symlinks into the install.
+                let cwd = std::env::current_dir()?;
+                let venv_target = project::find_project_root(&cwd).ok().and_then(|root| {
+                    std::fs::canonicalize(venv::venv_path(&root).join("bin/python")).ok()
+                });
+                let removed = python::install::uninstall(spec)?;
+                if removed.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "no managed interpreter matching `{version}` — only pyspace-installed pythons can be uninstalled"
+                    ));
+                }
+                for dir in &removed {
+                    println!("[{}] removed {}", ui::ok("-"), dir.display());
+                    if let Some(t) = &venv_target
+                        && removed.iter().any(|d| t.starts_with(d))
+                    {
+                        println!(
+                            "note: the project .venv uses this interpreter and will break — recreate it with `pyspace venv --clear`"
+                        );
+                    }
+                }
+                Ok(())
+            }
             None => {
                 let interpreters = python::discover();
                 if interpreters.is_empty() {

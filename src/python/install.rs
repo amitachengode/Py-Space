@@ -302,6 +302,45 @@ pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
     })
 }
 
+/// Remove pyspace-managed interpreters matching `spec`.
+///
+/// Only directories under [`install_root`] named `cpython-*` are ever
+/// touched — system, pyenv, and uv interpreters cannot be uninstalled
+/// through pyspace. Returns the removed install dirs.
+pub fn uninstall(spec: Spec) -> Result<Vec<PathBuf>, PythonError> {
+    let root = install_root();
+    let mut removed = Vec::new();
+    let entries = match std::fs::read_dir(&root) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
+        Err(e) => {
+            return Err(PythonError::Io {
+                path: root,
+                source: e,
+            });
+        }
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with("cpython-") || !dir.is_dir() {
+            continue;
+        }
+        let bin = dir.join("bin/python3");
+        let Ok((_, v)) = query(&bin) else { continue };
+        if !spec_matches(spec, &v) {
+            continue;
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| PythonError::Io {
+            path: dir.clone(),
+            source: e,
+        })?;
+        removed.push(dir);
+    }
+    Ok(removed)
+}
+
 fn spec_version_hint(spec: Spec) -> String {
     match spec {
         Spec::Major(a) => format!("{a}.x"),
