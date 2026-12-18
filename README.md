@@ -3,6 +3,10 @@
 A fast Python project and environment manager written in Rust — inspired by
 [uv](https://github.com/astral-sh/uv).
 
+> **Personal project:** This is my personal project, built for my own use,
+> learning, and experiments. It’s not a supported product or a drop-in
+> replacement for established tools — behavior may change based on my needs.
+
 > **Status:** functional v0.2 — all planned commands implemented. Expect
 > rough edges; resolution and installs are currently serial. See
 > [CHANGELOG.md](CHANGELOG.md) for release notes.
