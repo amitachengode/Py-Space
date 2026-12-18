@@ -95,16 +95,42 @@ pub(crate) fn activate() -> Result<()> {
 
     let shell = std::env::var("SHELL").unwrap_or_default();
     if shell.contains("fish") {
-        println!("set -gx VIRTUAL_ENV {}", venv_root.display());
-        println!("set -gx PATH {} $PATH", venv_bin.display());
+        println!(
+            "set -gx VIRTUAL_ENV {}",
+            fish_quote(&venv_root.display().to_string())
+        );
+        println!(
+            "set -gx PATH {} $PATH",
+            fish_quote(&venv_bin.display().to_string())
+        );
         println!("set -gx PYTHONNOUSERSITE 1");
     } else {
-        println!("export VIRTUAL_ENV=\"{}\"", venv_root.display());
-        println!("export PATH=\"{}:$PATH\"", venv_bin.display());
+        println!(
+            "export VIRTUAL_ENV={}",
+            posix_quote(&venv_root.display().to_string())
+        );
+        println!(
+            "export PATH={}:\"$PATH\"",
+            posix_quote(&venv_bin.display().to_string())
+        );
         println!("export PYTHONNOUSERSITE=1");
     }
     println!("# usage: eval \"$(pyspace activate)\"");
     Ok(())
+}
+
+/// Single-quote a value for POSIX shells. `'` is written as `'\\''`, which
+/// closes the quote, emits an escaped quote and reopens it. Nothing inside
+/// single quotes is expanded, so `$()`, backticks and `$VAR` in a project
+/// path cannot execute when the output is eval'd.
+fn posix_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Single-quote a value for fish. Fish allows `\\'` and `\\\\` escapes
+/// inside single quotes.
+fn fish_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// Spawn an interactive shell with the project environment applied.
@@ -160,4 +186,27 @@ pub(crate) fn which() -> Result<()> {
         println!("venv: none yet — created on next sync/run/venv");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fish_quote, posix_quote};
+
+    #[test]
+    fn posix_quote_prevents_expansion() {
+        assert_eq!(posix_quote("/plain/path"), "'/plain/path'");
+        assert_eq!(posix_quote("/it's"), "'/it'\\''s'");
+        assert_eq!(
+            posix_quote("/tmp/$(touch /tmp/pwned)"),
+            "'/tmp/$(touch /tmp/pwned)'"
+        );
+        assert_eq!(posix_quote("/tmp/`id`"), "'/tmp/`id`'");
+    }
+
+    #[test]
+    fn fish_quote_handles_quotes_and_backslashes() {
+        assert_eq!(fish_quote("/plain/path"), "'/plain/path'");
+        assert_eq!(fish_quote("/it's"), "'/it\\'s'");
+        assert_eq!(fish_quote("/back\\slash"), "'/back\\\\slash'");
+    }
 }

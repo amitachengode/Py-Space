@@ -27,7 +27,7 @@ pub enum ResolveError {
 
 /// Where a resolved package's source lives when it isn't an index
 /// release — a local directory or a git checkout.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackageSource {
     /// Absolute path to a local source tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]

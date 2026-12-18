@@ -24,7 +24,7 @@ pub enum LockError {
     UnsupportedVersion(u32),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lockfile {
     pub version: u32,
     /// PEP 440 specifier the lock was resolved for, e.g. ">=3.9"
@@ -34,7 +34,7 @@ pub struct Lockfile {
     pub package: Vec<LockedPackage>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockedPackage {
     pub name: String,
     pub version: String,
@@ -47,7 +47,7 @@ pub struct LockedPackage {
     pub source: Option<PackageSource>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LockedFile {
     pub filename: String,
     pub url: String,
@@ -80,6 +80,31 @@ impl From<&LockedFile> for DistFile {
             requires_python: f.requires_python.clone(),
             packagetype: f.packagetype.clone(),
         }
+    }
+}
+
+impl Lockfile {
+    /// Compare two lockfiles by content, ignoring the order of packages,
+    /// requirements and distribution files. Index responses may list files
+    /// in different orders between runs; freshness must not hinge on that.
+    pub fn semantically_eq(&self, other: &Self) -> bool {
+        fn canonical(mut lock: Lockfile) -> Lockfile {
+            lock.package
+                .sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
+            for pkg in &mut lock.package {
+                pkg.requires_dist.sort();
+                pkg.files.sort_by(|a, b| {
+                    a.filename
+                        .cmp(&b.filename)
+                        .then_with(|| a.url.cmp(&b.url))
+                        .then_with(|| a.sha256.cmp(&b.sha256))
+                        .then_with(|| a.requires_python.cmp(&b.requires_python))
+                        .then_with(|| a.packagetype.cmp(&b.packagetype))
+                });
+            }
+            lock
+        }
+        canonical(self.clone()) == canonical(other.clone())
     }
 }
 
@@ -183,6 +208,33 @@ mod tests {
         let a = toml::to_string_pretty(&lock).unwrap();
         let b = toml::to_string_pretty(&lock).unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn semantically_eq_ignores_ordering() {
+        let res = sample_resolution();
+        let lock = from_resolution(&res, Some(">=3.9".into()));
+        let extra = LockedFile {
+            filename: "requests-2.9.2.tar.gz".into(),
+            url: "https://files.pythonhosted.org/y".into(),
+            sha256: Some("beef".into()),
+            requires_python: None,
+            packagetype: "sdist".into(),
+        };
+        let mut a = lock.clone();
+        let mut b = lock.clone();
+        for lock in [&mut a, &mut b] {
+            let pkg = &mut lock.package[0];
+            pkg.requires_dist.push("certifi>=2020".into());
+            pkg.files.push(extra.clone());
+        }
+        // Same content, different ordering.
+        b.package[0].requires_dist.reverse();
+        b.package[0].files.reverse();
+
+        assert!(a.semantically_eq(&b));
+        b.package[0].version = "2.9.3".into();
+        assert!(!a.semantically_eq(&b));
     }
 
     #[test]

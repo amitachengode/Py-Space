@@ -31,7 +31,7 @@ pub(crate) fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> 
             return Ok(());
         }
         venv::clear(root)?;
-        println!(
+        eprintln!(
             "Recreating .venv for Python {} ({})",
             interpreter.version,
             interpreter.path.display()
@@ -39,7 +39,9 @@ pub(crate) fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> 
     }
     let v = venv::create(root, &interpreter)?;
     gitignore::ensure(root, &gitignore_extras(root, &locked_package_names(root)))?;
-    println!(
+    // Diagnostics go to stderr: `pyspace activate` prints an eval-able
+    // script on stdout, and any extra line there breaks `eval`.
+    eprintln!(
         "Created venv at {} using {} ({})",
         v.path.display(),
         interpreter.path.display(),

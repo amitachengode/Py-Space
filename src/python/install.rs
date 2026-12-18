@@ -154,7 +154,7 @@ async fn download_file(url: &str, dest: &Path, label: &str) -> Result<(), Python
         pb.set_position(downloaded);
     }
     pb.finish_and_clear();
-    println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
+    eprintln!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
     Ok(())
 }
 

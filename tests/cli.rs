@@ -114,6 +114,95 @@ fn help_lists_all_commands() {
 }
 
 #[test]
+fn help_subcommand_matches_help_flag() {
+    let commands = [
+        "init",
+        "add",
+        "remove",
+        "sync",
+        "run",
+        "venv",
+        "lock",
+        "show",
+        "tree",
+        "export",
+        "outdated",
+        "upgrade",
+        "activate",
+        "shell",
+        "which",
+        "completions",
+        "python",
+        "info",
+        "cache",
+        "build",
+        "publish",
+    ];
+    for cmd in commands {
+        let via_help = pyspace().args(["help", cmd]).output().unwrap();
+        let via_flag = pyspace().args([cmd, "--help"]).output().unwrap();
+        assert!(via_help.status.success(), "`help {cmd}` failed");
+        assert!(via_flag.status.success(), "`{cmd} --help` failed");
+        assert_eq!(
+            via_help.stdout, via_flag.stdout,
+            "`help {cmd}` and `{cmd} --help` differ"
+        );
+        let text = String::from_utf8_lossy(&via_flag.stdout);
+        assert!(
+            text.contains(&format!("Usage: pyspace {cmd}")),
+            "missing usage line for {cmd}: {text}"
+        );
+        // Every command must have a non-empty one-line description.
+        assert!(
+            text.lines()
+                .next()
+                .is_some_and(|line| !line.trim().is_empty()),
+            "empty about text for {cmd}"
+        );
+    }
+}
+
+#[test]
+fn nested_help_forms_work() {
+    for (via_help, via_flag) in [
+        (
+            vec!["help", "python", "install"],
+            vec!["python", "install", "--help"],
+        ),
+        (
+            vec!["python", "help", "use"],
+            vec!["python", "use", "--help"],
+        ),
+        (
+            vec!["help", "cache", "clean"],
+            vec!["cache", "clean", "--help"],
+        ),
+        (
+            vec!["cache", "help", "status"],
+            vec!["cache", "status", "--help"],
+        ),
+    ] {
+        let a = pyspace().args(&via_help).output().unwrap();
+        let b = pyspace().args(&via_flag).output().unwrap();
+        assert!(a.status.success(), "{via_help:?} failed");
+        assert_eq!(a.stdout, b.stdout, "{via_help:?} and {via_flag:?} differ");
+    }
+}
+
+#[test]
+fn version_flag_matches_package_version() {
+    for flag in ["--version", "-V"] {
+        let out = pyspace().arg(flag).output().unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(env!("CARGO_PKG_VERSION")),
+            "{flag} did not report the package version: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn export_defaults_to_stdout_and_output_writes_file() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(

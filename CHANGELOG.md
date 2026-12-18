@@ -35,6 +35,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace export --help` no longer claims a default output file of
   `requirements.txt`; output goes to stdout unless `-o`/`--output` is given
   (documented flag and `tree --dev` behavior added to the command reference)
+- `pyspace activate` now emits only the eval-able script on stdout and
+  shell-escapes paths (single quotes), so `eval "$(pyspace activate)"` works
+  in bash and paths with quotes/`$()`/spaces are safe
+- `pyspace publish` refuses non-HTTPS repository URLs (except localhost for
+  local testing) to avoid leaking credentials over plain HTTP
+- Lock freshness comparison is now semantic (order-insensitive for packages,
+  dependencies and file lists), preventing false `--locked` mismatches from
+  ordering differences
+- `pyspace add` now propagates manifest-read errors before taking a snapshot
+  (avoids rolling back with an empty backup)
 - Python version specs with more than three components (e.g. `3.12.1.4`)
   no longer panic during interpreter selection — they are now rejected
 - `pyspace init` now reports failures writing `.python-version` or the

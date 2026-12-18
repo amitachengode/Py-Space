@@ -27,7 +27,7 @@ pub enum Commands {
     Show(ShowArgs),
     /// Show the locked dependency tree
     Tree(TreeArgs),
-    /// Export the lockfile as requirements.txt
+    /// Export locked packages as a requirements.txt pin list
     Export(ExportArgs),
     /// Show locked packages with newer versions available
     Outdated,
@@ -66,7 +66,8 @@ pub struct AddArgs {
     /// Add to dev dependencies
     #[arg(long)]
     pub dev: bool,
-    /// Show what would change without writing anything
+    /// Show what would change without editing the manifest or lockfile
+    /// (may still create .venv or clone git dependencies)
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -75,14 +76,14 @@ pub struct AddArgs {
 pub struct RemoveArgs {
     /// Package name to remove
     pub package: String,
-    /// Show what would change without writing anything
+    /// Show what would be removed without writing anything
     #[arg(long)]
     pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct SyncArgs {
-    /// Show what would be installed without doing it
+    /// Show what would be installed without writing .venv or .gitignore
     #[arg(long)]
     pub dry_run: bool,
     /// Fail if pyspace.lock is out of date with pyproject.toml
@@ -143,7 +144,7 @@ pub struct VenvArgs {
 
 #[derive(Args, Debug)]
 pub struct LockArgs {
-    /// Upgrade all dependencies to latest compatible versions
+    /// No effect: lock always resolves to the latest compatible versions
     #[arg(long)]
     pub upgrade: bool,
 }
@@ -162,16 +163,19 @@ pub enum PythonAction {
     /// Install a standalone CPython build (e.g. `3.12` or `3.12.1`)
     Install {
         /// Version spec: `3`, `3.12`, or `3.12.1`
+        #[arg(value_name = "SPEC")]
         version: String,
     },
     /// Pin this project to a Python version (writes `.python-version`)
     Use {
         /// Version spec: `3`, `3.12`, or `3.12.1`
+        #[arg(value_name = "SPEC")]
         version: String,
     },
     /// Remove a pyspace-managed Python install (e.g. `3.12` or `3.12.1`)
     Uninstall {
         /// Version spec: `3`, `3.12`, or `3.12.1`
+        #[arg(value_name = "SPEC")]
         version: String,
     },
 }
@@ -220,7 +224,7 @@ pub struct CacheArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum CacheAction {
-    /// Remove all cached wheels and metadata
+    /// Remove the entire cache (wheels, metadata, build envs, git clones)
     Clean,
     /// Show cache contents summary
     Status,

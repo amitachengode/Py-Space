@@ -59,6 +59,7 @@ pub async fn publish_cmd(args: &PublishArgs) -> Result<()> {
         .repository
         .clone()
         .unwrap_or_else(|| publish::DEFAULT_REPOSITORY.to_string());
+    publish::validate_repository(&repository).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if args.dry_run {
         println!(

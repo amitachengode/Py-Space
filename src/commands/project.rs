@@ -99,7 +99,7 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
     // Snapshot the manifest so a failed lock/sync can roll the edit
     // back without touching pre-existing entries for the same
     // package (remove_dependency would delete those too).
-    let manifest_backup = std::fs::read_to_string(root.join("pyproject.toml")).unwrap_or_default();
+    let manifest_backup = std::fs::read_to_string(root.join("pyproject.toml"))?;
     project::add_dependency(&root, &package_arg, args.dev)?;
     println!(
         "Added `{}` to {}",
@@ -227,7 +227,7 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
             source::resolve_with_sources(&client, &reqs, &interpreter.version, &root, &cache_root)
                 .await?;
         let expected = lock::from_resolution(&resolution, manifest.project.requires_python.clone());
-        let fresh = toml::to_string(&expected).ok() == toml::to_string(&lockfile).ok();
+        let fresh = expected.semantically_eq(&lockfile);
         if !fresh {
             anyhow::bail!("pyspace.lock is out of date — run `pyspace lock`");
         }

@@ -341,6 +341,25 @@ pub async fn upload(
 /// Default PyPI legacy upload endpoint.
 pub const DEFAULT_REPOSITORY: &str = "https://upload.pypi.org/legacy/";
 
+/// Reject non-HTTPS repositories. Plain HTTP would expose basic-auth
+/// credentials and the uploaded artifact to interception. Loopback is
+/// allowed for local test registries.
+pub fn validate_repository(url: &str) -> Result<(), PublishError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| PublishError::BadMetadata(url.into(), e.to_string()))?;
+    if parsed.scheme() == "https" {
+        return Ok(());
+    }
+    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
+    if parsed.scheme() == "http" && loopback {
+        return Ok(());
+    }
+    Err(PublishError::BadMetadata(
+        url.into(),
+        "repository must use https:// (plain HTTP would leak credentials); only http://localhost is allowed for local testing".into(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
