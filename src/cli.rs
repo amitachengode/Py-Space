@@ -51,6 +51,8 @@ pub enum Commands {
     Build(BuildArgs),
     /// Upload dist/ artifacts to a package index
     Publish(PublishArgs),
+    /// Manage automatic package-specific .gitignore rules
+    Gitignore(GitignoreArgs),
 }
 
 #[derive(Args, Debug)]
@@ -70,6 +72,9 @@ pub struct AddArgs {
     /// (may still create .venv or clone git dependencies)
     #[arg(long)]
     pub dry_run: bool,
+    /// Skip automatic .gitignore rule updates for this invocation
+    #[arg(long)]
+    pub no_gitignore: bool,
 }
 
 #[derive(Args, Debug)]
@@ -79,6 +84,9 @@ pub struct RemoveArgs {
     /// Show what would be removed without writing anything
     #[arg(long)]
     pub dry_run: bool,
+    /// Keep managed .gitignore entries for the removed package
+    #[arg(long)]
+    pub keep_gitignore: bool,
 }
 
 #[derive(Args, Debug)]
@@ -228,4 +236,24 @@ pub enum CacheAction {
     Clean,
     /// Show cache contents summary
     Status,
+}
+
+#[derive(Args, Debug)]
+pub struct GitignoreArgs {
+    #[command(subcommand)]
+    pub action: GitignoreAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum GitignoreAction {
+    /// Force-refresh the remote gitignore rule registry cache
+    Sync,
+    /// Show gitignore registry cache status and managed project entries
+    Status,
+    /// Re-scan project dependencies and apply missing managed .gitignore rules
+    Apply {
+        /// Only show what would change
+        #[arg(long)]
+        dry_run: bool,
+    },
 }

@@ -37,9 +37,10 @@ pyspace/                    # workspace root (this repo)
 │   ├── ui.rs               # progress bars / tty-aware output helpers
 │   ├── config.rs           # global config file (~/.config/pyspace/config.toml)
 │   ├── gitignore.rs        # managed .gitignore block + pattern rules
+│   ├── gitignore_registry.rs # remote per-package .gitignore rule registry + disk cache
 │   ├── publish.rs          # legacy index upload API client + artifact inspection
 │   ├── source.rs           # path/git dependency acquisition + metadata
-│   ├── commands/           # handlers: env.rs, misc.rs, package.rs, project.rs, python.rs
+│   ├── commands/           # handlers: env.rs, gitignore_cmd.rs, misc.rs, package.rs, project.rs, python.rs
 │   ├── project/            # pyproject.toml parsing, discovery, manifest edits
 │   ├── python/             # mod.rs (discovery/selection) + install.rs (managed builds)
 │   ├── venv/               # virtualenv creation/management
@@ -100,6 +101,7 @@ pyspace/                    # workspace root (this repo)
 - When adding a new `src/` submodule, run `git check-ignore -v src/<mod>/` before committing.
 - `source` is a single file (`src/source.rs`), while `publish` is also a single file (`src/publish.rs`) — repo layout docs historically described both as directories. Follow the tree above.
 - Installed packages are skipped via `{name}-{version}.dist-info`; source (path/git) packages intentionally rebuild on every `sync`.
+- Per-package `.gitignore` rules are not bundled in the binary: `gitignore_registry` fetches `gitignore/packages.toml` + `gitignore/aliases.json` from `https://raw.githubusercontent.com/amitachengode/pyspace-registry/main` and caches them under `$XDG_CACHE_HOME/pyspace/registry/gitignore`. Without network/cache, package rules are skipped (`pyspace gitignore sync` refreshes). Keep registry fetches HTTPS-only (localhost exception for tests) and validate/sanitize remote patterns before writing.
 
 ### Dependencies
 - Add dependencies with `cargo add` / `cargo add --dev`, not by hand-editing `Cargo.toml`.

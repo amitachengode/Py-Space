@@ -84,8 +84,22 @@ for you) and commit the updated `pyspace.lock`.
 
 ## `.gitignore` keeps re-adding entries
 
-That's intended — entries inside the `# >>> pyspace >>>` block are
+That's intended — entries inside the managed block (markers
+`# >>> managed by pyspace ... >>>` / `# <<< managed by pyspace <<<`) are
 canonical. To exclude something anyway, put a negation outside the block.
+
+## Package `.gitignore` rules are missing
+
+Package rules are fetched from the remote registry
+(`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`)
+and cached in `~/.cache/pyspace/registry/gitignore`; none are bundled in
+the binary. If the cache is empty and the network is unavailable (or
+`PYSPACE_OFFLINE` is set), no package sections are added. Run
+`pyspace gitignore sync` to refresh the cache, then `pyspace gitignore
+apply` or `pyspace sync`. Check `pyspace gitignore status` for the cache
+path, freshness, and `PYSPACE_REGISTRY_URL`/`PYSPACE_REGISTRY_TTL_SECS`
+overrides. `PYSPACE_NO_GITIGNORE=1` or `[tool.pyspace.gitignore]
+enabled = false` disables management entirely.
 
 ## Nothing works / weird state
 

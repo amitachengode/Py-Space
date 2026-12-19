@@ -22,7 +22,13 @@ pub(crate) fn init(args: &cli::InitArgs) -> Result<()> {
         .map(|i| format!("{}.{}", i.version.major, i.version.minor))
         .unwrap_or_else(|_| "3.12".to_string());
     let path = project::init(&cwd, &name, &python_version)?;
-    gitignore::ensure(&cwd, &gitignore_extras(&cwd, &[]))?;
+    // Respect config/env; default config enables management.
+    let should_manage = project::load(&cwd)
+        .map(|p| super::should_manage_gitignore(&cwd, &p))
+        .unwrap_or_else(|_| cwd.join(".git").exists() || cwd.join(".gitignore").exists());
+    if should_manage {
+        gitignore::ensure(&cwd, &gitignore_extras(&cwd, &[]))?;
+    }
     println!("Created {}", path.display());
     Ok(())
 }
@@ -94,6 +100,10 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
             },
             root.join("pyproject.toml").display()
         );
+        if !args.no_gitignore {
+            let pkg_name = crate::gitignore_registry::strip_specifier(&package_arg);
+            println!("would update .gitignore rules for `{pkg_name}` (if configured)");
+        }
         return Ok(());
     }
     // Snapshot the manifest so a failed lock/sync can roll the edit
@@ -126,6 +136,11 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
         }
         return Err(e.context("add failed; manifest edit rolled back"));
     }
+    if !args.no_gitignore {
+        let pkg_name = crate::gitignore_registry::strip_specifier(&package_arg);
+        // Best-effort: never fail a successful add because registry is unavailable.
+        super::apply_package_gitignore_rules(&root, &[pkg_name], false).await;
+    }
     Ok(())
 }
 
@@ -156,6 +171,12 @@ pub(crate) async fn remove(args: &cli::RemoveArgs) -> Result<()> {
                 println!("  {h}");
             }
             println!("then re-lock and sync .venv");
+            if !args.keep_gitignore {
+                println!(
+                    "would remove managed .gitignore section for `{}` (if present)",
+                    args.package
+                );
+            }
         }
         return Ok(());
     }
@@ -173,11 +194,23 @@ pub(crate) async fn remove(args: &cli::RemoveArgs) -> Result<()> {
         if removed == 1 { "y" } else { "ies" }
     );
     lock_project().await?;
-    sync_project(false, false).await
+    sync_project(false, false).await?;
+    if !args.keep_gitignore {
+        // Reconcile removes orphaned managed sections while keeping shared patterns.
+        super::reconcile_project_gitignore(&root).await;
+    }
+    Ok(())
 }
 
 pub(crate) async fn sync(args: &cli::SyncArgs) -> Result<()> {
-    sync_project(args.dry_run, args.locked).await
+    sync_project(args.dry_run, args.locked).await?;
+    if !args.dry_run {
+        let cwd = std::env::current_dir()?;
+        let root = project::find_project_root(&cwd)?;
+        // Best-effort reconcile: adds missing rules for manifest deps and removes orphaned sections.
+        super::reconcile_project_gitignore(&root).await;
+    }
+    Ok(())
 }
 
 /// Resolve project deps and write `pyspace.lock`.
@@ -210,11 +243,6 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
     let manifest = project::load(&cwd)?;
     let python_spec = manifest.pyspace.python.clone();
     let lockfile = lock::read(&root)?;
-    let locked_names: Vec<String> = lockfile
-        .package
-        .iter()
-        .map(|p| pypi::normalize_name(&p.name))
-        .collect();
     // `--locked` is a verification mode: check freshness before the
     // dry-run return and before any filesystem writes.
     if locked {
@@ -260,7 +288,6 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
         }
         return Ok(());
     }
-    gitignore::ensure(&root, &gitignore_extras(&root, &locked_names))?;
     ensure_venv(&root, python_spec.as_deref())?;
     let venv_root = venv::venv_path(&root);
     let site_packages = install::site_packages(&venv_root)?;

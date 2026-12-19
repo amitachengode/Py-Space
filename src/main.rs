@@ -4,6 +4,7 @@ mod cli;
 mod commands;
 mod config;
 mod gitignore;
+mod gitignore_registry;
 mod install;
 mod lock;
 mod project;
@@ -52,5 +53,6 @@ async fn main() -> Result<()> {
         Commands::Cache(args) => commands::misc::cache_cmd(&args),
         Commands::Build(args) => commands::package::build_cmd(&args).await,
         Commands::Publish(args) => commands::package::publish_cmd(&args).await,
+        Commands::Gitignore(args) => commands::gitignore_cmd::run(&args).await,
     }
 }

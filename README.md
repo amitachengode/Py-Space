@@ -21,8 +21,9 @@ A fast Python project and environment manager written in Rust — inspired by
   plus PEP 517 sdist builds (`sync`)
 - `pyspace run` to execute commands inside the project environment
 - Global package cache for wheels, metadata, and build environments (`cache`)
-- Managed `.gitignore` block plus per-package ignore rules via global
-  config (`~/.config/pyspace/config.toml`) and `[tool.pyspace] gitignore`
+- Managed `.gitignore` block plus per-package ignore rules fetched from a
+  remote registry (`pyspace gitignore`), with global config
+  (`~/.config/pyspace/config.toml`) and `[tool.pyspace] gitignore` overrides
 - Local path and git dependencies (`add ./dir`, `add git+https://...`)
 - Dependency maintenance commands: `tree`, `export`, `outdated`, `upgrade`
 - Shell integration: `activate`, `shell`, `which`, `completions`
@@ -80,6 +81,7 @@ pyspace run python -c "import requests; print(requests.__version__)"
 | `pyspace cache clean/status` | Manage the global package cache |
 | `pyspace build` | Build sdist/wheel into `dist/` via PEP 517 |
 | `pyspace publish` | Upload `dist/` artifacts to PyPI/TestPyPI |
+| `pyspace gitignore sync/status/apply` | Manage registry-backed per-package `.gitignore` rules |
 
 ## Development
 

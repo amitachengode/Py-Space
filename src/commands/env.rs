@@ -24,10 +24,18 @@ pub(crate) fn venv_cmd(args: &cli::VenvArgs) -> Result<()> {
     }
     let interpreter = python::select_with(&root, args.python.as_deref())?;
     let v = venv::create(&root, &interpreter)?;
-    gitignore::ensure(
-        &root,
-        &gitignore_extras(&root, &locked_package_names(&root)),
-    )?;
+    let should_manage = project::load(&root)
+        .map(|p| super::should_manage_gitignore(&root, &p))
+        .unwrap_or_else(|_| {
+            !crate::gitignore_registry::disabled_by_env()
+                && (root.join(".git").exists() || root.join(".gitignore").exists())
+        });
+    if should_manage {
+        let _ = gitignore::ensure(
+            &root,
+            &gitignore_extras(&root, &locked_package_names(&root)),
+        );
+    }
     println!(
         "Created venv at {} using {} ({})",
         v.path.display(),

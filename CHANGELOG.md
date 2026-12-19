@@ -11,6 +11,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `.github/workflows/ci.yml` — run formatting, clippy (`-D warnings`), and
   offline locked tests on pushes and pull requests
+- `pyspace gitignore sync|status|apply` — manage package-specific
+  `.gitignore` rules (`# pyspace: <pkg>` sections in the managed block)
+  fetched from the remote registry and cached under
+  `$XDG_CACHE_HOME/pyspace/registry/gitignore` (ETag/TTL aware, HTTPS-only
+  base with localhost exception for tests, safe-pattern validation)
+- `add --no-gitignore` and `remove --keep-gitignore`, plus
+  `[tool.pyspace.gitignore]` config (`enabled`, `create_if_missing`,
+  `auto_update`, `ignore_packages`, `custom`)
+
+### Changed
+
+- Package `.gitignore` rules are no longer compiled into the binary:
+  removed the hardcoded `src/gitignore_packages.toml` and
+  `src/gitignore_aliases.json` defaults. Rules now come only from the
+  remote registry (`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`)
+  or its cache; with no network and no cache, package rules are skipped
+  until `pyspace gitignore sync` runs.
+
+### Security
+
+- Remote `.gitignore` registry fetches are restricted to HTTPS
+  (localhost HTTP allowed for tests), cached atomically only after
+  TOML/JSON validation, and package patterns are sanitized before being
+  written into managed `.gitignore` sections; hardcoded rules are removed
+  from the binary
 
 ### Documentation
 

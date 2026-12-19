@@ -2,7 +2,7 @@
 
 Feature status is tracked here. For the user-facing change history, see
 [`../CHANGELOG.md`](../CHANGELOG.md); for usage docs see
-[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-17.
+[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-19.
 
 ## Implemented features
 
@@ -23,11 +23,12 @@ Feature status is tracked here. For the user-facing change history, see
 | user-configured `.gitignore` patterns | Prompt 14 | [x] |
 | install and switch Python versions | Prompt 15 | [x] |
 | build and publish | Prompt 17 | [x] |
+| Registry-backed per-package `.gitignore` rules (no bundled defaults) | — (extension) | [x] |
 
 ## Completion summary
 
 - **Total prompts tracked**: 15 (Prompt 16 — workspaces — intentionally skipped per user request)
-- **Implemented**: 15 prompts
+- **Implemented**: 15 prompts + 1 extension (registry-backed `.gitignore` rules)
 - **Pending**: 0 prompts
 
 > All tracked features are implemented. If you are asked to extend Py-Space,

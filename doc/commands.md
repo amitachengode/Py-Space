@@ -187,6 +187,27 @@ Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
   clones are not counted)
 - `clean` — delete the whole cache (wheels, metadata, build envs, git clones)
 
+## `pyspace gitignore sync | status | apply [--dry-run]`
+
+Manage the package-specific rules written into the managed `.gitignore`
+block. Rules are fetched from the remote registry
+(`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`)
+and cached under `$XDG_CACHE_HOME/pyspace/registry/gitignore`
+(`~/.cache/pyspace/registry/gitignore` by default); no package rules are
+compiled into the binary.
+
+- `sync` — force-refresh the registry cache (honors ETag; prints the
+  resolved source, package/alias counts, and cache location)
+- `status` — show cache freshness, registry source, and the managed
+  package sections in the current project
+- `apply` — re-scan manifest dependencies and add/remove managed package
+  sections; `--dry-run` prints the planned changes without writing
+
+Environment: `PYSPACE_REGISTRY_URL` overrides the registry base (HTTPS
+only, except localhost for tests), `PYSPACE_REGISTRY_TTL_SECS` overrides
+the 24-hour cache TTL, `PYSPACE_OFFLINE` disables network fetches, and
+`PYSPACE_NO_GITIGNORE` disables management entirely.
+
 ## `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]`
 
 Build the project's distributables with its PEP 517 build backend into

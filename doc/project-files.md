@@ -113,7 +113,7 @@ what `pyspace run` puts on `PATH`.
 every run:
 
 ```gitignore
-# >>> pyspace >>>
+# >>> managed by pyspace (do not edit manually) >>>
 .venv/
 __pycache__/
 *.py[cod]
@@ -122,14 +122,26 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 dist/
+# pyspace: python-dotenv
+.env
 # user patterns from [tool.pyspace] gitignore
-# <<< pyspace <<<
+# <<< managed by pyspace <<<
 ```
 
-The block has three layers:
+The block has four layers:
 
 1. **Canonical entries** — the fixed Python-artifact list above.
-2. **Global per-package rules** — `$XDG_CONFIG_HOME/pyspace/config.toml`
+2. **Registry per-package rules** — fetched from the remote registry
+   (`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`,
+   `gitignore/packages.toml` + `gitignore/aliases.json`) and cached in
+   `$XDG_CACHE_HOME/pyspace/registry/gitignore`. Rules are added as
+   `# pyspace: <package>` sections only while the package is a project
+   dependency, and dropped when it leaves the manifest. Run
+   `pyspace gitignore sync` to refresh the cache and `pyspace gitignore
+   status`/`apply` to inspect or re-apply rules. Nothing is hardcoded in
+   the binary: with no cache and no network, package rules are simply
+   skipped.
+3. **Global per-package overrides** — `$XDG_CONFIG_HOME/pyspace/config.toml`
    (fallback `~/.config/pyspace/config.toml`):
 
    ```toml
@@ -137,10 +149,11 @@ The block has three layers:
    myapp = ["myapp/secrets.toml", "myapp/credentials.toml"]
    ```
 
-   A package's patterns are added only while it is in `pyspace.lock`,
-   and dropped when it leaves the lockfile. Package names are
-   case/underscore-insensitive.
-3. **Project patterns** — `[tool.pyspace] gitignore` in `pyproject.toml`.
+   These are added as unattributed base patterns while the package is in
+   `pyspace.lock`. Package names are case/underscore-insensitive.
+4. **Project patterns** — `[tool.pyspace] gitignore` in `pyproject.toml`,
+   plus `[tool.pyspace.gitignore]` options (`enabled`,
+   `create_if_missing`, `auto_update`, `ignore_packages`, `custom`).
 
 Rules:
 

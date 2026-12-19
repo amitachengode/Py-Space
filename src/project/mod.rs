@@ -25,6 +25,89 @@ pub enum ProjectError {
     Edit(String),
 }
 
+/// `[tool.pyspace.gitignore]` config (new schema) or legacy array.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GitignoreConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub create_if_missing: bool,
+    #[serde(default = "default_true")]
+    pub auto_update: bool,
+    /// Package names to suppress (normalized on load).
+    #[serde(default)]
+    pub ignore_packages: Vec<String>,
+    /// Custom package -> patterns overrides/additions.
+    #[serde(default)]
+    pub custom: std::collections::BTreeMap<String, Vec<String>>,
+    /// Legacy inline patterns (`gitignore = ["foo"]` inside table form not used;
+    /// kept for forward compat).
+    #[serde(default)]
+    pub patterns: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Accept either legacy array form:
+///   [tool.pyspace]
+///   gitignore = ["secrets.toml"]
+/// or table form:
+///   [tool.pyspace.gitignore]
+///   enabled = true
+///   [tool.pyspace.gitignore.custom]
+///   pkg = ["pat"]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum GitignoreSetting {
+    LegacyList(Vec<String>),
+    Table(GitignoreConfig),
+}
+
+impl Default for GitignoreSetting {
+    fn default() -> Self {
+        Self::LegacyList(Vec::new())
+    }
+}
+
+impl GitignoreSetting {
+    pub fn config(&self) -> GitignoreConfig {
+        match self {
+            Self::LegacyList(patterns) => GitignoreConfig {
+                patterns: patterns.clone(),
+                ..GitignoreConfig::default()
+            },
+            Self::Table(cfg) => {
+                let mut cfg = cfg.clone();
+                cfg.ignore_packages = cfg
+                    .ignore_packages
+                    .iter()
+                    .map(|s| crate::gitignore_registry::normalize_package_name(s))
+                    .collect();
+                cfg.custom = cfg
+                    .custom
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            crate::gitignore_registry::normalize_package_name(k),
+                            v.clone(),
+                        )
+                    })
+                    .collect();
+                cfg
+            }
+        }
+    }
+
+    pub fn legacy_patterns(&self) -> Vec<String> {
+        match self {
+            Self::LegacyList(v) => v.clone(),
+            Self::Table(cfg) => cfg.patterns.clone(),
+        }
+    }
+}
+
 /// pyspace-specific settings under `[tool.pyspace]`.
 #[derive(Debug, Default, Deserialize)]
 pub struct PySpaceConfig {
@@ -34,10 +117,9 @@ pub struct PySpaceConfig {
     /// until PEP 735 dependency-groups support is added.
     #[serde(default, rename = "dev-dependencies")]
     pub dev_dependencies: Vec<String>,
-    /// Extra `.gitignore` patterns merged into the managed `# >>> pyspace >>>`
-    /// block (e.g. `gitignore = ["secrets.toml"]` under `[tool.pyspace]`).
+    /// `.gitignore` settings (legacy array or `[tool.pyspace.gitignore]` table).
     #[serde(default)]
-    pub gitignore: Vec<String>,
+    pub gitignore: GitignoreSetting,
     /// Package index URL (PEP 503 simple index). `PYPI_INDEX_URL` env var
     /// takes precedence over this.
     #[serde(default, rename = "index-url")]

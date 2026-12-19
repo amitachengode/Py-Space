@@ -2,6 +2,7 @@
 //! CLI args and dispatches here.
 
 pub(crate) mod env;
+pub(crate) mod gitignore_cmd;
 pub(crate) mod misc;
 pub(crate) mod package;
 pub(crate) mod project;
@@ -38,7 +39,16 @@ pub(crate) fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> 
         );
     }
     let v = venv::create(root, &interpreter)?;
-    gitignore::ensure(root, &gitignore_extras(root, &locked_package_names(root)))?;
+    let should_manage = manifest::load(root)
+        .map(|p| should_manage_gitignore(root, &p))
+        .unwrap_or_else(|_| {
+            !crate::gitignore_registry::disabled_by_env()
+                && (root.join(".git").exists() || root.join(".gitignore").exists())
+        });
+    if should_manage {
+        // best-effort: do not fail venv creation because .gitignore write failed
+        let _ = gitignore::ensure(root, &gitignore_extras(root, &locked_package_names(root)));
+    }
     // Diagnostics go to stderr: `pyspace activate` prints an eval-able
     // script on stdout, and any extra line there breaks `eval`.
     eprintln!(
@@ -50,9 +60,8 @@ pub(crate) fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> 
     Ok(())
 }
 
-/// Extra `.gitignore` patterns for the managed block: per-package rules
-/// from the global config (`~/.config/pyspace/config.toml`) for locked
-/// dependencies, plus project patterns from `[tool.pyspace] gitignore`.
+/// Legacy extra `.gitignore` patterns for the managed block base: per-package
+/// rules from global config and legacy `[tool.pyspace] gitignore` patterns.
 pub(crate) fn gitignore_extras(root: &std::path::Path, locked: &[String]) -> Vec<String> {
     let mut extras = Vec::new();
     let global = config::load();
@@ -66,13 +75,184 @@ pub(crate) fn gitignore_extras(root: &std::path::Path, locked: &[String]) -> Vec
         }
     }
     if let Ok(p) = manifest::load(root) {
-        for pat in &p.pyspace.gitignore {
-            if !extras.contains(pat) {
-                extras.push(pat.clone());
+        for pat in p.pyspace.gitignore.legacy_patterns() {
+            if !extras.contains(&pat) {
+                extras.push(pat);
             }
         }
     }
     extras
+}
+
+pub(crate) fn planned_gitignore_changes(
+    root: &std::path::Path,
+    project_cfg: &manifest::PyProject,
+    rules: &crate::gitignore_registry::RuleSet,
+) -> (std::collections::BTreeMap<String, Vec<String>>, Vec<String>) {
+    let cfg = project_cfg.pyspace.gitignore.config();
+    let packages = project_manifest_packages(root);
+    let mut add: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for pkg in &packages {
+        if cfg.ignore_packages.iter().any(|p| p == pkg) {
+            continue;
+        }
+        if let Some(custom) = cfg.custom.get(pkg) {
+            let pats = crate::gitignore_registry::sanitize_patterns(custom.clone());
+            if !pats.is_empty() {
+                add.insert(pkg.clone(), pats);
+            }
+            continue;
+        }
+        if let Some(patterns) = rules.lookup(pkg) {
+            let pats = crate::gitignore_registry::sanitize_patterns(patterns);
+            if !pats.is_empty() {
+                add.insert(pkg.clone(), pats);
+            }
+        }
+    }
+    let managed = gitignore::managed_package_sections(root);
+    let remove: Vec<String> = managed
+        .keys()
+        .filter(|k| !packages.iter().any(|p| p == *k))
+        .cloned()
+        .collect();
+    (add, remove)
+}
+
+pub(crate) fn project_manifest_packages(root: &std::path::Path) -> Vec<String> {
+    let Ok(p) = manifest::load(root) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for spec in p
+        .project
+        .dependencies
+        .iter()
+        .chain(p.pyspace.dev_dependencies.iter())
+    {
+        let name = crate::gitignore_registry::strip_specifier(spec);
+        if !name.is_empty() && !names.iter().any(|n| n == &name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+pub(crate) fn should_manage_gitignore(
+    root: &std::path::Path,
+    project_cfg: &manifest::PyProject,
+) -> bool {
+    if crate::gitignore_registry::disabled_by_env() {
+        return false;
+    }
+    let cfg = project_cfg.pyspace.gitignore.config();
+    if !cfg.enabled {
+        return false;
+    }
+    let has_git = root.join(".git").exists();
+    let has_gitignore = root.join(".gitignore").exists();
+    if has_gitignore {
+        return true;
+    }
+    has_git && cfg.create_if_missing
+}
+
+/// Apply package-attributed gitignore rules for newly added packages (best-effort).
+/// Never fails the caller on registry/network issues.
+/// This only adds missing managed sections; it does not remove orphaned sections.
+pub(crate) async fn apply_package_gitignore_rules(
+    root: &std::path::Path,
+    packages: &[String],
+    force_refresh: bool,
+) {
+    let Ok(project_cfg) = manifest::load(root) else {
+        return;
+    };
+    if !should_manage_gitignore(root, &project_cfg) {
+        return;
+    }
+    let cfg = project_cfg.pyspace.gitignore.config();
+    if !cfg.auto_update && !force_refresh {
+        return;
+    }
+
+    let (rules, _source) = crate::gitignore_registry::resolve_rules(force_refresh).await;
+    let mut add: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for pkg in packages {
+        let norm = crate::gitignore_registry::strip_specifier(pkg);
+        if norm.is_empty() || cfg.ignore_packages.iter().any(|p| p == &norm) {
+            continue;
+        }
+        // local custom override takes precedence.
+        if let Some(custom) = cfg.custom.get(&norm) {
+            let pats = crate::gitignore_registry::sanitize_patterns(custom.clone());
+            if !pats.is_empty() {
+                add.insert(norm, pats);
+            }
+            continue;
+        }
+        if let Some(patterns) = rules.lookup(&norm) {
+            let pats = crate::gitignore_registry::sanitize_patterns(patterns);
+            if !pats.is_empty() {
+                add.insert(norm, pats);
+            }
+        }
+    }
+
+    let base_extra = gitignore_extras(root, &locked_package_names(root));
+    let Ok(result) = gitignore::ensure_with_sections(root, &base_extra, &add, &[]) else {
+        return;
+    };
+    if !result.added.is_empty() {
+        let from = if packages.len() == 1 {
+            crate::gitignore_registry::strip_specifier(&packages[0])
+        } else {
+            "packages".to_string()
+        };
+        println!(
+            "Updated .gitignore (+{} entr{} from {})",
+            result.added.len(),
+            if result.added.len() == 1 { "y" } else { "ies" },
+            from
+        );
+    }
+}
+
+async fn reconcile_project_gitignore_inner(
+    root: &std::path::Path,
+    project_cfg: &manifest::PyProject,
+    force_refresh: bool,
+) -> Result<()> {
+    let (rules, _source) = crate::gitignore_registry::resolve_rules(force_refresh).await;
+    let (add, remove) = planned_gitignore_changes(root, project_cfg, &rules);
+    let base_extra = gitignore_extras(root, &locked_package_names(root));
+    let result = gitignore::ensure_with_sections(root, &base_extra, &add, &remove)?;
+    if !result.added.is_empty() || !result.removed.is_empty() {
+        println!(
+            "Updated .gitignore (+{} / -{} managed entries)",
+            result.added.len(),
+            result.removed.len()
+        );
+    }
+    Ok(())
+}
+
+/// Reconcile managed gitignore sections against current manifest dependencies.
+/// Removes orphaned package sections and ensures declared packages have rules.
+pub(crate) async fn reconcile_project_gitignore(root: &std::path::Path) {
+    let Ok(project_cfg) = manifest::load(root) else {
+        return;
+    };
+    if !should_manage_gitignore(root, &project_cfg) {
+        return;
+    }
+    let cfg = project_cfg.pyspace.gitignore.config();
+    if !cfg.auto_update {
+        return;
+    }
+    let _ = reconcile_project_gitignore_inner(root, &project_cfg, false).await;
 }
 
 /// Normalized package names from `pyspace.lock` (empty when absent).
