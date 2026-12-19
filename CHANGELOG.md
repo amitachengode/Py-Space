@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- Rewrote root `README.md` around install/quickstart, the command
+  reference, configuration/environment variables, registry-backed
+  `.gitignore` caching, and development checks; removed the redundant
+  feature and roadmap lists
 - Consolidated `agents/` guidance into three top-level files
   (`FEATURES.md`, `INSTRUCTIONS.md`, `RULE.md`) plus a short index; removed
   references to the deleted `prompts/`, `instructions/`, and `rules/` trees

@@ -3,39 +3,9 @@
 A fast Python project and environment manager written in Rust — inspired by
 [uv](https://github.com/astral-sh/uv).
 
-> **Personal project:** This is my personal project, built for my own use,
-> learning, and experiments. It’s not a supported product or a drop-in
-> replacement for established tools — behavior may change based on my needs.
-
-> **Status:** functional v0.2 — all planned commands implemented. Expect
-> rough edges; resolution and installs are currently serial. See
-> [CHANGELOG.md](CHANGELOG.md) for release notes.
-
-## Features
-
-- `pyproject.toml`-compatible project management (`init`, `show`, `add`, `remove`)
-- Python interpreter discovery (`python`), managed standalone installs
-  (`python install`/`use`/`uninstall`), and `.venv` creation (`venv`)
-- PEP 508 dependency resolution and a TOML lockfile (`lock`)
-- Wheel installs into `.venv` — platform-tag aware, skip-if-installed —
-  plus PEP 517 sdist builds (`sync`)
-- `pyspace run` to execute commands inside the project environment
-- Global package cache for wheels, metadata, and build environments (`cache`)
-- Managed `.gitignore` block plus per-package ignore rules fetched from a
-  remote registry (`pyspace gitignore`), with global config
-  (`~/.config/pyspace/config.toml`) and `[tool.pyspace] gitignore` overrides
-- Local path and git dependencies (`add ./dir`, `add git+https://...`)
-- Dependency maintenance commands: `tree`, `export`, `outdated`, `upgrade`
-- Shell integration: `activate`, `shell`, `which`, `completions`
-- PEP 517 build (`build`) and legacy-API upload (`publish`) for sdist/wheel
-  distribution
-- TTY-aware progress bars for downloads and installs
-
-## Roadmap
-
-- Parallel downloads/installs, `uv.lock`-style content hashing
-- Editable installs, `pyspace remove` without full re-sync
-- Windows support for managed Python installs
+> **Personal project:** not a supported product or a drop-in replacement for
+> established tools; behavior may change. Resolution and installs are
+> currently serial. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Install
 
@@ -51,10 +21,17 @@ cargo install --path .          # installs the binary into ~/.cargo/bin
 ## Quickstart
 
 ```sh
-pyspace init              # create pyproject.toml
-pyspace venv              # create .venv
-pyspace add requests      # add a dependency
+pyspace init              # scaffold pyproject.toml, .python-version, src/main.py
+pyspace add requests      # add a dependency, lock, sync into .venv
 pyspace run python -c "import requests; print(requests.__version__)"
+```
+
+Direct path/git dependencies and publishing:
+
+```sh
+pyspace add ./local-pkg
+pyspace add git+https://github.com/org/repo.git
+pyspace build && PYPI_TOKEN=... pyspace publish
 ```
 
 ## Commands
@@ -62,34 +39,51 @@ pyspace run python -c "import requests; print(requests.__version__)"
 | Command | Description |
 | --- | --- |
 | `pyspace init` | Scaffold a new Python project |
-| `pyspace venv` | Create the project virtualenv |
-| `pyspace add <pkg>` | Add a dependency and sync |
-| `pyspace remove <pkg>` | Remove a dependency |
-| `pyspace lock` | Resolve and write the lockfile |
-| `pyspace sync` | Install locked dependencies into `.venv` |
+| `pyspace add <pkg>` | Add a dependency, lock, and sync |
+| `pyspace remove <pkg>` | Remove a dependency, re-lock, and sync |
+| `pyspace sync [--dry-run] [--locked]` | Install locked dependencies into `.venv` |
 | `pyspace run [cmd]` | Run a command, or `src/main.py` with no args |
-| `pyspace show` | Show project manifest info |
-| `pyspace python` | List interpreters; `install`/`use`/`uninstall` manage versions |
-| `pyspace info <pkg>` | Show package metadata from PyPI |
-| `pyspace tree` | Show the locked dependency graph |
-| `pyspace export` | Emit a requirements.txt pin list |
-| `pyspace outdated` | List packages with newer versions |
-| `pyspace upgrade [pkg]` | Re-resolve to newest compatible versions |
-| `pyspace activate`/`shell` | Shell integration for `.venv` |
-| `pyspace which` | Show resolved interpreter and why |
-| `pyspace completions <sh>` | Print shell completion scripts |
+| `pyspace venv [--python <spec>] [--clear]` | Create the project virtualenv |
+| `pyspace lock` | Resolve dependencies and write `pyspace.lock` |
+| `pyspace show` | Show the current project's manifest info |
+| `pyspace tree [--dev]` | Show the locked dependency tree |
+| `pyspace export [-o <file>] [--dev] [--with-dev]` | Export locked packages as a requirements.txt pin list |
+| `pyspace outdated` | Show locked packages with newer versions available |
+| `pyspace upgrade [pkg...]` | Upgrade dependencies to the latest compatible versions |
+| `pyspace activate` / `shell` | Print activation script / spawn a shell with `.venv` |
+| `pyspace which` | Show which Python interpreter the project resolves to and why |
+| `pyspace completions <sh>` | Print a shell completion script |
+| `pyspace python [install/use/uninstall <spec>]` | List, install, pin, or remove interpreters |
+| `pyspace info <pkg>` | Show package metadata from the package index |
 | `pyspace cache clean/status` | Manage the global package cache |
-| `pyspace build` | Build sdist/wheel into `dist/` via PEP 517 |
-| `pyspace publish` | Upload `dist/` artifacts to PyPI/TestPyPI |
+| `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]` | Build sdist/wheel into `dist/` via PEP 517 |
+| `pyspace publish [--repository <url>] [--dry-run]` | Upload `dist/` artifacts to a package index |
 | `pyspace gitignore sync/status/apply` | Manage registry-backed per-package `.gitignore` rules |
+
+## Configuration
+
+- `[tool.pyspace]` in `pyproject.toml`: `python`, `dev-dependencies`,
+  `index-url`, `cache-dir`, and `gitignore` options
+  (`enabled`, `auto_update`, `create_if_missing`, `ignore_packages`, `custom`).
+- `~/.config/pyspace/config.toml`: `[gitignore]` per-package patterns.
+- `~/.config/pyspace/credentials.toml`: `token`, or `username` + `password`
+  for `publish`.
+- Environment: `PYPI_INDEX_URL`, `PYSPACE_PYTHON`, `PYSPACE_CACHE_DIR`,
+  `PYSPACE_OFFLINE`, `PYSPACE_NO_GITIGNORE`, `PYSPACE_REGISTRY_URL`,
+  `PYSPACE_REGISTRY_TTL_SECS`; `PYPI_TOKEN` or `PYPI_USERNAME` +
+  `PYPI_PASSWORD` for `publish`; `RUST_LOG` for logs.
+- `.gitignore` managed block: base Python artifacts plus per-package rules
+  fetched from the remote registry and cached in
+  `~/.cache/pyspace/registry/gitignore`. No package rules are bundled; run
+  `pyspace gitignore sync` when the cache is missing or offline.
 
 ## Development
 
-Rust codebase (single crate, edition 2024). See [`doc/`](doc/README.md) for
-detailed usage guides, and [`agents/`](agents/README.md) for the consolidated
-rules, instructions, and feature status used to build this project.
+Single Rust crate (edition 2024). See [`doc/`](doc/README.md) for usage
+guides and [`agents/`](agents/README.md) for contributor/agent rules and
+feature status.
 
-The same checks run in CI on pushes and pull requests:
+CI and local checks:
 
 ```sh
 cargo fmt --check
