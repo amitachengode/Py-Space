@@ -1,7 +1,9 @@
 //! Package -> `.gitignore` rule registry.
 //!
 //! Resolution order (highest to lowest): project overrides, cached remote
-//! registry, bundled defaults. Network failures never block callers.
+//! registry, empty defaults. The remote registry is described by a
+//! `manifest.json` at its root; namespace paths are resolved from it (with
+//! legacy fallbacks). Network failures never block callers.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,6 +15,89 @@ pub const DEFAULT_REGISTRY_BASE: &str =
     "https://raw.githubusercontent.com/amitachengode/pyspace-registry/main";
 const REGISTRY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+const MANIFEST_PATH: &str = "manifest.json";
+const DEFAULT_PACKAGES_PATH: &str = "gitignore/packages.toml";
+const DEFAULT_ALIASES_PATH: &str = "gitignore/aliases.json";
+const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
+/// Root `manifest.json` served by the registry repo.
+#[derive(Debug, Clone, Default, Deserialize)]
+struct RegistryManifest {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default)]
+    namespaces: BTreeMap<String, Namespace>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Namespace {
+    #[serde(default)]
+    packages: Option<String>,
+    #[serde(default)]
+    aliases: Option<String>,
+}
+
+/// Accept only plain relative paths (no absolute paths, `..`, schemes, or
+/// backslashes) so a remote manifest cannot redirect fetches outside the
+/// registry base.
+fn safe_rel_path(path: &str) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains("://")
+        || path.contains('?')
+        || path.contains('#')
+    {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(path).components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+/// Resolve the `gitignore` namespace file paths from `manifest.json`.
+/// Unknown/missing manifests fall back to the legacy layout.
+fn registry_paths(manifest_json: Option<&str>) -> (String, String) {
+    let defaults = (
+        DEFAULT_PACKAGES_PATH.to_string(),
+        DEFAULT_ALIASES_PATH.to_string(),
+    );
+    let Some(text) = manifest_json else {
+        return defaults;
+    };
+    let Ok(manifest) = serde_json::from_str::<RegistryManifest>(text) else {
+        return defaults;
+    };
+    // 0 = unversioned/legacy; reject future schema versions rather than
+    // guessing at their layout.
+    if manifest.schema_version != 0 && manifest.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return defaults;
+    }
+    let Some(ns) = manifest.namespaces.get("gitignore") else {
+        return defaults;
+    };
+    (
+        ns.packages
+            .as_deref()
+            .and_then(safe_rel_path)
+            .unwrap_or_else(|| DEFAULT_PACKAGES_PATH.to_string()),
+        ns.aliases
+            .as_deref()
+            .and_then(safe_rel_path)
+            .unwrap_or_else(|| DEFAULT_ALIASES_PATH.to_string()),
+    )
+}
 
 /// Normalized package name (PEP 503-style: lowercase, `-`/`_`/`.` runs -> `-`).
 pub fn normalize_package_name(name: &str) -> String {
@@ -327,8 +412,16 @@ async fn refresh_remote(dir: &Path, force: bool) -> Result<(RuleSet, String), St
         .build()
         .map_err(|e| e.to_string())?;
 
-    let packages_url = format!("{base}/gitignore/packages.toml");
-    let aliases_url = format!("{base}/gitignore/aliases.json");
+    // The registry root advertises namespace file paths; fall back to the
+    // legacy layout when the manifest is absent or unreadable.
+    let manifest_url = format!("{base}/{MANIFEST_PATH}");
+    let manifest_text = fetch_text(&client, &manifest_url, None)
+        .await
+        .ok()
+        .flatten();
+    let (packages_rel, aliases_rel) = registry_paths(manifest_text.as_deref());
+    let packages_url = format!("{base}/{packages_rel}");
+    let aliases_url = format!("{base}/{aliases_rel}");
 
     let packages_resp = client.get(&packages_url).header(
         "User-Agent",
@@ -470,6 +563,76 @@ mod tests {
         assert!(rules.packages.is_empty());
         assert!(rules.aliases.is_empty());
         assert!(rules.lookup("python-dotenv").is_none());
+    }
+
+    #[test]
+    fn manifest_resolves_namespace_paths() {
+        let manifest = r#"{
+            "schema_version": 1,
+            "namespaces": {
+                "gitignore": {
+                    "packages": "data/gitignore/packages.toml",
+                    "aliases": "data/gitignore/aliases.json"
+                }
+            }
+        }"#;
+        assert_eq!(
+            registry_paths(Some(manifest)),
+            (
+                "data/gitignore/packages.toml".to_string(),
+                "data/gitignore/aliases.json".to_string()
+            )
+        );
+        assert_eq!(
+            registry_paths(None),
+            (
+                DEFAULT_PACKAGES_PATH.to_string(),
+                DEFAULT_ALIASES_PATH.to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn manifest_rejects_unsafe_or_unknown_layouts() {
+        let unsafe_manifest = r#"{
+            "schema_version": 1,
+            "namespaces": {
+                "gitignore": {
+                    "packages": "../secrets.toml",
+                    "aliases": "/etc/passwd"
+                }
+            }
+        }"#;
+        assert_eq!(
+            registry_paths(Some(unsafe_manifest)),
+            (
+                DEFAULT_PACKAGES_PATH.to_string(),
+                DEFAULT_ALIASES_PATH.to_string()
+            )
+        );
+        // Future schema versions are not guessed at.
+        assert_eq!(
+            registry_paths(Some(r#"{"schema_version": 2}"#)),
+            (
+                DEFAULT_PACKAGES_PATH.to_string(),
+                DEFAULT_ALIASES_PATH.to_string()
+            )
+        );
+        assert!(safe_rel_path("../x").is_none());
+        assert!(safe_rel_path("/abs").is_none());
+        assert!(safe_rel_path("a/../../b").is_none());
+        assert!(safe_rel_path("https://evil").is_none());
+        assert_eq!(
+            safe_rel_path("./gitignore/packages.toml").as_deref(),
+            Some("gitignore/packages.toml")
+        );
+    }
+
+    #[test]
+    fn packages_toml_tolerates_updated_at() {
+        let text = "schema_version = 1\nupdated_at = \"2026-12-20\"\n\n[packages]\npytest = [\".pytest_cache/\"]\n";
+        let rules = parse_rules(text, "{}").unwrap();
+        assert!(rules.lookup("pytest").is_some());
     }
 
     #[test]

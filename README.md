@@ -73,9 +73,10 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   `PYSPACE_REGISTRY_TTL_SECS`; `PYPI_TOKEN` or `PYPI_USERNAME` +
   `PYPI_PASSWORD` for `publish`; `RUST_LOG` for logs.
 - `.gitignore` managed block: base Python artifacts plus per-package rules
-  fetched from the remote registry and cached in
-  `~/.cache/pyspace/registry/gitignore`. No package rules are bundled; run
-  `pyspace gitignore sync` when the cache is missing or offline.
+  fetched from the remote registry (namespace paths read from its
+  `manifest.json`) and cached in `~/.cache/pyspace/registry/gitignore`.
+  No package rules are bundled; run `pyspace gitignore sync` when the cache
+  is missing or offline.
 
 ## Development
 

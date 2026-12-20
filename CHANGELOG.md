@@ -22,6 +22,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Registry client now reads the registry's root `manifest.json` and resolves
+  the `gitignore` namespace paths from `namespaces.gitignore.packages` /
+  `.aliases` (legacy `gitignore/packages.toml` + `gitignore/aliases.json`
+  remain the fallback). Absolute paths, `..`, schemes, and unsupported
+  schema versions are rejected in favor of the legacy layout, and the new
+  `updated_at` field in `packages.toml` is tolerated.
 - Package `.gitignore` rules are no longer compiled into the binary:
   removed the hardcoded `src/gitignore_packages.toml` and
   `src/gitignore_aliases.json` defaults. Rules now come only from the

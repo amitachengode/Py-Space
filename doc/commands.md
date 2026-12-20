@@ -191,8 +191,11 @@ Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
 
 Manage the package-specific rules written into the managed `.gitignore`
 block. Rules are fetched from the remote registry
-(`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`)
-and cached under `$XDG_CACHE_HOME/pyspace/registry/gitignore`
+(`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`),
+whose root `manifest.json` declares the `gitignore` namespace file paths
+(legacy `gitignore/packages.toml` + `gitignore/aliases.json` are used if
+the manifest is absent or invalid). The registry is cached under
+`$XDG_CACHE_HOME/pyspace/registry/gitignore`
 (`~/.cache/pyspace/registry/gitignore` by default); no package rules are
 compiled into the binary.
 

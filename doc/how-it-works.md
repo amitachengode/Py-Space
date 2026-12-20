@@ -18,7 +18,7 @@ pyspace is doing. Implementation lives in `src/`:
 | `cache` | Global cache at `~/.cache/pyspace` |
 | `config` | Global config at `~/.config/pyspace/config.toml` |
 | `gitignore` | Managed `.gitignore` block |
-| `gitignore_registry` | Remote per-package gitignore rules + disk cache (no bundled defaults) |
+| `gitignore_registry` | Manifest-driven remote per-package gitignore rules + disk cache (no bundled defaults) |
 
 ## Interpreter discovery
 

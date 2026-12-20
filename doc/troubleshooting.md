@@ -91,9 +91,10 @@ canonical. To exclude something anyway, put a negation outside the block.
 ## Package `.gitignore` rules are missing
 
 Package rules are fetched from the remote registry
-(`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`)
-and cached in `~/.cache/pyspace/registry/gitignore`; none are bundled in
-the binary. If the cache is empty and the network is unavailable (or
+(`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`),
+with namespace paths read from its root `manifest.json` (legacy
+`gitignore/` paths are the fallback), and cached in
+`~/.cache/pyspace/registry/gitignore`; none are bundled in the binary. If the cache is empty and the network is unavailable (or
 `PYSPACE_OFFLINE` is set), no package sections are added. Run
 `pyspace gitignore sync` to refresh the cache, then `pyspace gitignore
 apply` or `pyspace sync`. Check `pyspace gitignore status` for the cache

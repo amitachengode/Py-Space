@@ -132,9 +132,11 @@ The block has four layers:
 
 1. **Canonical entries** — the fixed Python-artifact list above.
 2. **Registry per-package rules** — fetched from the remote registry
-   (`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`,
-   `gitignore/packages.toml` + `gitignore/aliases.json`) and cached in
-   `$XDG_CACHE_HOME/pyspace/registry/gitignore`. Rules are added as
+   (`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`)
+   using the paths declared in its root `manifest.json`
+   (`namespaces.gitignore.packages` / `.aliases`; the legacy
+   `gitignore/packages.toml` + `gitignore/aliases.json` layout is the
+   fallback) and cached in `$XDG_CACHE_HOME/pyspace/registry/gitignore`. Rules are added as
    `# pyspace: <package>` sections only while the package is a project
    dependency, and dropped when it leaves the manifest. Run
    `pyspace gitignore sync` to refresh the cache and `pyspace gitignore
