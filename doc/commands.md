@@ -252,6 +252,11 @@ Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
   reflinked into a venv remain usable after pruning; reused ephemeral envs
   and build envs refresh their marker mtimes so they stay fresh.
 
+`clean` and `prune` refuse unsafe cache roots (for example `/`, `$HOME`,
+`/tmp`, or ancestors of the current directory/XDG directories). Cached index
+metadata is scoped to the configured index URL so switching indexes never
+reuses another index's responses.
+
 Index metadata is cached with `ETag` / `Last-Modified` conditional
 revalidation (5-minute TTL), wheels are stored content-addressed by sha256
 and linked into `.venv` via reflink/hardlink with copy fallback. Network
@@ -307,7 +312,8 @@ via the legacy upload API. `--repository` defaults to PyPI
 Credentials are resolved for the target repository/index, first match wins:
 
 1. A matching `[[index]]` entry in `~/.config/pyspace/credentials.toml`
-   (longest URL prefix wins; scoped to the index/repository URL)
+   (longest normalized URL path prefix wins on a path/query boundary;
+   scoped to the index/repository URL)
 2. `PYPI_TOKEN` (sent as `__token__:<token>`)
 3. `PYPI_USERNAME` + `PYPI_PASSWORD`
 4. Legacy global `token = "..."` or `username`/`password` keys in
@@ -332,4 +338,5 @@ and point at `credentials.toml` / `PYPI_TOKEN`.
 
 `--dry-run` prints the upload plan (files, types, sha256) without
 credentials or network access. Use an `https://` endpoint for real uploads —
-basic-auth credentials should never be sent over plain HTTP.
+basic-auth credentials should never be sent over plain HTTP, and plain
+`http://localhost` testing endpoints reject any embedded URL credentials.

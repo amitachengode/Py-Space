@@ -8,9 +8,10 @@
 //! carries a [`crate::resolve::PackageSource`] so `sync` knows to build a
 //! wheel from the source tree instead of downloading one.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pep508_rs::{Requirement, VersionOrUrl};
 
@@ -213,7 +214,8 @@ pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
             }
         })
         .collect();
-    let dir = cache_root.join("git").join(&slug);
+    let git_root = cache_root.join("git");
+    let dir = git_root.join(&slug);
     if dir.join(".git").exists() {
         return Ok(dir);
     }
@@ -223,20 +225,55 @@ pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
             dir.display()
         );
     }
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
+    std::fs::create_dir_all(&git_root)?;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = git_root.join(format!(".{slug}.clone.{}.{nonce}.tmp", std::process::id()));
+    if tmp.exists() {
+        let _ = std::fs::remove_dir_all(&tmp);
     }
-    if let Some(parent) = dir.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let status = Command::new("git")
-        .args(["clone", "--depth", "1", remote])
-        .arg(&dir)
-        .status()?;
+    let status = match Command::new("git")
+        .args(["clone", "--depth", "1", "--"])
+        .arg(remote)
+        .arg(&tmp)
+        .status()
+    {
+        Ok(status) => status,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e.into());
+        }
+    };
     if !status.success() {
+        let _ = std::fs::remove_dir_all(&tmp);
         anyhow::bail!("git clone failed for `{remote}`");
     }
-    Ok(dir)
+    if std::fs::rename(&tmp, &dir).is_ok() {
+        return Ok(dir);
+    }
+    if dir.join(".git").exists() {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Ok(dir);
+    }
+    // Existing incomplete/corrupt clone dir: remove it and retry the rename.
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(&dir);
+        } else {
+            let _ = std::fs::remove_file(&dir);
+        }
+    }
+    match std::fs::rename(&tmp, &dir) {
+        Ok(()) => Ok(dir),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            if dir.join(".git").exists() {
+                Ok(dir)
+            } else {
+                Err(e.into())
+            }
+        }
+    }
 }
 
 /// Resolve `requirements`, splitting URL requirements out to local/git
@@ -255,7 +292,7 @@ where
 {
     let mut index_reqs: Vec<String> = Vec::new();
     let mut url_pkgs: Vec<(String, LocalPkg, PackageSource)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashMap<String, (String, PackageSource)> = HashMap::new();
     let mut stack: Vec<String> = requirements.to_vec();
     let mut depth_guard = 0usize;
 
@@ -281,16 +318,22 @@ where
                 let meta = local_metadata(&dir)
                     .map_err(|e| ResolveError::BadRequirement(raw.clone(), e.to_string()))?;
                 let name = crate::pypi::normalize_name(&meta.name);
-                if seen.insert(name.clone()) {
+                let source = PackageSource {
+                    path: Some(path),
+                    git: None,
+                };
+                let identity = (meta.version.clone(), source.clone());
+                if let Some(prev) = seen.get(&name) {
+                    if prev != &identity {
+                        return Err(ResolveError::Conflict(
+                            name.clone(),
+                            format!("conflicting source requirements for `{name}`"),
+                        ));
+                    }
+                } else {
+                    seen.insert(name.clone(), identity);
                     stack.extend(meta.deps.iter().cloned());
-                    url_pkgs.push((
-                        name,
-                        meta,
-                        PackageSource {
-                            path: Some(path),
-                            git: None,
-                        },
-                    ));
+                    url_pkgs.push((name, meta, source));
                 }
             }
             Some(SourceKind::Git(url)) => {
@@ -299,16 +342,22 @@ where
                 let meta = local_metadata(&dir)
                     .map_err(|e| ResolveError::BadRequirement(raw.clone(), e.to_string()))?;
                 let name = crate::pypi::normalize_name(&meta.name);
-                if seen.insert(name.clone()) {
+                let source = PackageSource {
+                    path: None,
+                    git: Some(url.strip_prefix("git+").unwrap_or(&url).to_string()),
+                };
+                let identity = (meta.version.clone(), source.clone());
+                if let Some(prev) = seen.get(&name) {
+                    if prev != &identity {
+                        return Err(ResolveError::Conflict(
+                            name.clone(),
+                            format!("conflicting source requirements for `{name}`"),
+                        ));
+                    }
+                } else {
+                    seen.insert(name.clone(), identity);
                     stack.extend(meta.deps.iter().cloned());
-                    url_pkgs.push((
-                        name,
-                        meta,
-                        PackageSource {
-                            path: None,
-                            git: Some(url.strip_prefix("git+").unwrap_or(&url).to_string()),
-                        },
-                    ));
+                    url_pkgs.push((name, meta, source));
                 }
             }
             None => {
@@ -322,6 +371,15 @@ where
 
     let mut resolution = resolve::resolve(source, &index_reqs, python).await?;
     for (name, meta, src) in url_pkgs {
+        if let Some(existing) = resolution.packages.get(&name) {
+            return Err(ResolveError::Conflict(
+                name.clone(),
+                format!(
+                    "source requirement conflicts with index package `{name}=={}`",
+                    existing.version
+                ),
+            ));
+        }
         resolution.packages.insert(
             name,
             ResolvedPackage {
@@ -394,5 +452,52 @@ mod tests {
         ] {
             assert!(!valid_git_remote(bad), "{bad} should be rejected");
         }
+    }
+
+    struct NoIndex;
+
+    impl crate::pypi::MetadataSource for NoIndex {
+        async fn package_metadata(
+            &self,
+            name: &str,
+        ) -> Result<crate::pypi::PackageMetadata, crate::pypi::PyPiError> {
+            Err(crate::pypi::PyPiError::NotFound(name.to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn conflicting_source_packages_error() {
+        let base = tempfile::tempdir().unwrap();
+        for (dir_name, version) in [("a", "1.0.0"), ("b", "2.0.0")] {
+            let dir = base.path().join(dir_name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("pyproject.toml"),
+                format!("[project]\nname = \"dup\"\nversion = \"{version}\"\n"),
+            )
+            .unwrap();
+        }
+        let reqs = vec![
+            format!("dup @ file://{}", base.path().join("a").display()),
+            format!("dup @ file://{}", base.path().join("b").display()),
+        ];
+        let python = crate::python::Version {
+            major: 3,
+            minor: 12,
+            patch: 0,
+        };
+        let err = resolve_with_sources(
+            &NoIndex,
+            &reqs,
+            &python,
+            base.path(),
+            &base.path().join("cache"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ResolveError::Conflict(ref name, _) if name == "dup"),
+            "{err:?}"
+        );
     }
 }

@@ -352,7 +352,11 @@ pub fn validate_repository(url: &str) -> Result<(), PublishError> {
                 .ok()
                 .is_some_and(|ip| ip.is_loopback())
     });
-    if parsed.scheme() == "http" && loopback && parsed.username().is_empty() {
+    if parsed.scheme() == "http"
+        && loopback
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+    {
         return Ok(());
     }
     Err(PublishError::BadMetadata(
@@ -466,6 +470,7 @@ mod tests {
         assert!(validate_repository("http://localhost.evil.example/").is_err());
         assert!(validate_repository("http://example.com/").is_err());
         assert!(validate_repository("http://user:pass@localhost/").is_err());
+        assert!(validate_repository("http://:pass@localhost/").is_err());
     }
 
     #[test]

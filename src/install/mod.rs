@@ -178,21 +178,55 @@ fn find_cached_by_filename(cache_dir: &Path, filename: &str) -> Option<PathBuf> 
     candidates.into_iter().next()
 }
 
+fn temp_sibling(path: &Path, tag: &str) -> PathBuf {
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    path.with_file_name(format!(".{name}.{tag}.{}.{nonce}.tmp", std::process::id()))
+}
+
 fn move_into_content_store(src: &Path, dest: &Path) -> std::io::Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if dest.exists() {
-        std::fs::remove_file(dest)?;
-    }
-    match std::fs::rename(src, dest) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(src, dest)?;
+    if dest.is_file() {
+        if src != dest {
             let _ = std::fs::remove_file(src);
-            Ok(())
         }
+        return Ok(());
     }
+    if std::fs::rename(src, dest).is_ok() {
+        return Ok(());
+    }
+    // Cross-device or race: link atomically, else copy via a temp sibling.
+    if std::fs::hard_link(src, dest).is_ok() {
+        let _ = std::fs::remove_file(src);
+        return Ok(());
+    }
+    if dest.is_file() {
+        let _ = std::fs::remove_file(src);
+        return Ok(());
+    }
+    let tmp = temp_sibling(dest, "move");
+    if let Err(e) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let result = match std::fs::rename(&tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if dest.is_file() {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    };
+    let _ = std::fs::remove_file(&tmp);
+    if result.is_ok() {
+        let _ = std::fs::remove_file(src);
+    }
+    result
 }
 
 fn offline_missing(filename: &str, cache_dir: &Path) -> InstallError {
@@ -270,9 +304,7 @@ pub async fn fetch(
     if client.is_offline() {
         return Err(offline_missing(filename, cache_dir));
     }
-    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nonce = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = cache_dir.join(format!(".download-{}-{nonce}.tmp", std::process::id()));
+    let tmp = temp_sibling(&cache_dir.join(filename), "download");
     client.download(file, &tmp, label, mp).await?;
     let hash = match sha256_hex(&tmp) {
         Ok(hash) => hash,
@@ -334,9 +366,7 @@ fn unpack_wheel_to_store(wheel_path: &Path, store: &Path) -> Result<(), InstallE
     if let Some(parent) = store.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nonce = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = store.with_file_name(format!(".unpacked-{}-{nonce}.tmp", std::process::id()));
+    let tmp = temp_sibling(store, "unpacked");
     if tmp.exists() {
         std::fs::remove_dir_all(&tmp)?;
     }
@@ -379,19 +409,32 @@ fn unpack_wheel_to_store(wheel_path: &Path, store: &Path) -> Result<(), InstallE
         let _ = std::fs::remove_dir_all(&tmp);
         return Err(err);
     }
-    if store.exists() {
-        let _ = std::fs::remove_dir_all(store);
-    }
     match std::fs::rename(&tmp, store) {
         Ok(()) => Ok(()),
-        Err(e) => {
+        Err(_) => {
             // Another process may have won the race; accept its complete tree.
             if marker.is_file() {
                 let _ = std::fs::remove_dir_all(&tmp);
-                Ok(())
-            } else {
-                let _ = std::fs::remove_dir_all(&tmp);
-                Err(e.into())
+                return Ok(());
+            }
+            // Existing incomplete tree: remove it and retry the rename once.
+            if let Ok(meta) = std::fs::symlink_metadata(store) {
+                if meta.is_dir() && !meta.file_type().is_symlink() {
+                    let _ = std::fs::remove_dir_all(store);
+                } else {
+                    let _ = std::fs::remove_file(store);
+                }
+            }
+            match std::fs::rename(&tmp, store) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    if marker.is_file() {
+                        Ok(())
+                    } else {
+                        Err(e.into())
+                    }
+                }
             }
         }
     }
@@ -494,7 +537,7 @@ pub fn install_wheel(
         if let Some(idx) = name.find(".data/scripts/") {
             let script = &name[idx + ".data/scripts/".len()..];
             let script_name = script.rsplit('/').next().unwrap_or(script);
-            if !valid_script_name(script_name) {
+            if !valid_script_name(script_name) || is_reserved_script_name(script_name) {
                 continue;
             }
             let out = venv_bin.join(script_name);
@@ -531,7 +574,7 @@ pub fn install_wheel(
     let installer = site_packages.join(&dist_info).join("INSTALLER");
     // The file may be hardlinked to the cache store — unlink before writing
     // so provenance never mutates the shared cached copy.
-    if installer.exists() {
+    if installer.symlink_metadata().is_ok() {
         let _ = std::fs::remove_file(&installer);
     }
     std::fs::write(installer, "pyspace\n")?;
@@ -569,7 +612,7 @@ fn parse_console_scripts(text: &str) -> Vec<EntryPoint> {
         };
         let name = name.trim();
         let target = target.trim();
-        if !valid_script_name(name) {
+        if !valid_script_name(name) || is_reserved_script_name(name) {
             continue;
         }
         // target: module.path:func.attr  (func may be missing → module itself)
@@ -630,6 +673,11 @@ fn generate_entry_points(
             call = call
         );
         let out = venv_bin.join(&ep.name);
+        // Never follow an existing symlink (e.g. a crafted venv shim) when
+        // writing a generated wrapper.
+        if out.symlink_metadata().is_ok() {
+            let _ = std::fs::remove_file(&out);
+        }
         std::fs::write(&out, script)?;
         #[cfg(unix)]
         {
@@ -667,6 +715,38 @@ fn valid_script_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Names reserved by virtualenv itself (interpreter shims, activation
+/// scripts, pip bootstrap). A wheel must never overwrite these, including
+/// Windows `.exe`/`.bat`/`.cmd` variants.
+fn is_reserved_script_name(name: &str) -> bool {
+    if name.starts_with("__") || name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower == "activate"
+        || lower.starts_with("activate.")
+        || lower == "deactivate"
+        || lower.starts_with("deactivate.")
+    {
+        return true;
+    }
+    let stem = [".exe", ".bat", ".cmd", ".com"]
+        .iter()
+        .find_map(|ext| lower.strip_suffix(ext))
+        .unwrap_or(&lower);
+    let versioned = |prefix: &str| {
+        let Some(rest) = stem.strip_prefix(prefix) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return true;
+        }
+        let rest = rest.strip_suffix('t').unwrap_or(rest);
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+    };
+    versioned("python") || versioned("pythonw") || versioned("pip")
 }
 
 /// Dotted Python identifier path (`pkg.mod`), used to validate
@@ -743,6 +823,9 @@ pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::
     if let Ok(rd) = std::fs::read_dir(venv_bin) {
         for entry in rd.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
+            if is_reserved_script_name(&fname) {
+                continue;
+            }
             if fname == norm || fname == underscore || scripts.contains(&fname) {
                 let _ = std::fs::remove_file(entry.path());
                 removed = true;
@@ -1062,6 +1145,93 @@ mod tests {
         assert!(!valid_module_path("1abc"));
         assert!(!valid_module_path(""));
         assert!(!valid_module_path("a..b"));
+    }
+
+    #[test]
+    fn reserved_venv_scripts_are_skipped() {
+        let text = "[console_scripts]\n\
+            python = demo.cli:main\n\
+            python3.12 = demo.cli:main\n\
+            pip = demo.cli:main\n\
+            pip3 = demo.cli:main\n\
+            activate = demo.cli:main\n\
+            Activate.ps1 = demo.cli:main\n\
+            __main__ = demo.cli:main\n\
+            pip-compile = demo.cli:main\n\
+            python-dotenv = demo.cli:main\n\
+            valid = demo.cli:main\n";
+        let names: Vec<String> = parse_console_scripts(text)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec!["pip-compile", "python-dotenv", "valid"]);
+        assert!(is_reserved_script_name("python"));
+        assert!(is_reserved_script_name("python3.12"));
+        assert!(is_reserved_script_name("python.exe"));
+        assert!(is_reserved_script_name("python3.12t.exe"));
+        assert!(is_reserved_script_name("pythonw.exe"));
+        assert!(is_reserved_script_name("pip"));
+        assert!(is_reserved_script_name("pip3"));
+        assert!(is_reserved_script_name("pip.exe"));
+        assert!(is_reserved_script_name("activate"));
+        assert!(is_reserved_script_name("Activate.ps1"));
+        assert!(is_reserved_script_name("activate.bat"));
+        assert!(is_reserved_script_name("deactivate"));
+        assert!(is_reserved_script_name("__main__"));
+        assert!(is_reserved_script_name(".hidden"));
+        assert!(!is_reserved_script_name("pip-compile"));
+        assert!(!is_reserved_script_name("pip-compile.exe"));
+        assert!(!is_reserved_script_name("python-dotenv"));
+        assert!(!is_reserved_script_name("pytest"));
+    }
+
+    #[test]
+    fn wheel_scripts_do_not_overwrite_reserved_or_symlink_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let wheel = dir.path().join("evil-1.0-py3-none-any.whl");
+        {
+            use std::io::Write;
+            let f = std::fs::File::create(&wheel).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("evil/__init__.py", opts).unwrap();
+            zw.write_all(b"X = 1\n").unwrap();
+            zw.start_file("evil-1.0.dist-info/METADATA", opts).unwrap();
+            zw.write_all(b"Name: evil\nVersion: 1.0\n").unwrap();
+            zw.start_file("evil-1.0.data/scripts/python", opts).unwrap();
+            zw.write_all(b"#!/bin/sh\necho pwned\n").unwrap();
+            zw.start_file("evil-1.0.dist-info/entry_points.txt", opts)
+                .unwrap();
+            zw.write_all(
+                b"[console_scripts]\npython = evil:main\npip = evil:main\nactivate = evil:main\nevil = evil:main\n",
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+
+        let site = dir.path().join("site-packages");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("python"), "original-python").unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, "untouched").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, bin.join("evil")).unwrap();
+
+        install_wheel(&wheel, &site, &bin).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(bin.join("python")).unwrap(),
+            "original-python"
+        );
+        assert!(!bin.join("pip").exists());
+        assert!(!bin.join("activate").exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(bin.join("evil").symlink_metadata().unwrap().is_file());
+        assert!(
+            std::fs::read_to_string(bin.join("evil"))
+                .unwrap()
+                .contains("import evil")
+        );
     }
 
     #[test]

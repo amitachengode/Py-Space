@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
@@ -352,11 +353,24 @@ impl PyPiClient {
         url: &str,
         accept: Option<&str>,
     ) -> Result<String, PyPiError> {
-        let cached_body = self.metadata_cache.as_ref().and_then(|dir| {
-            crate::cache::read_metadata_in(dir, cache_key)
-                .ok()
-                .flatten()
-        });
+        let mut meta = self
+            .metadata_cache
+            .as_ref()
+            .map(|dir| crate::cache::read_metadata_meta_in(dir, cache_key))
+            .unwrap_or_default();
+        let url_matches = meta.url.as_deref().is_none_or(|stored| stored == url);
+        if !url_matches {
+            meta = crate::cache::MetadataMeta::default();
+        }
+        let cached_body = if url_matches {
+            self.metadata_cache.as_ref().and_then(|dir| {
+                crate::cache::read_metadata_in(dir, cache_key)
+                    .ok()
+                    .flatten()
+            })
+        } else {
+            None
+        };
 
         if let Some(dir) = &self.metadata_cache {
             if cached_body.is_some()
@@ -378,11 +392,6 @@ impl PyPiClient {
             return Err(PyPiError::Offline(label.to_string()));
         }
 
-        let mut meta = self
-            .metadata_cache
-            .as_ref()
-            .map(|dir| crate::cache::read_metadata_meta_in(dir, cache_key))
-            .unwrap_or_default();
         let mut use_conditional = cached_body.is_some();
         let attempts = self.retries.saturating_add(1);
         let mut last_err: Option<PyPiError> = None;
@@ -530,12 +539,12 @@ impl PyPiClient {
         if norm.is_empty() {
             return Err(PyPiError::NotFound(name.to_string()));
         }
-        let key = format!("{name}@{version}");
         let url = format!(
             "{api}/{}/{}/json",
             encode_path_segment(&norm),
             encode_path_segment(version)
         );
+        let key = format!("{name}@{version}-{}", url_hash(&url));
         let text = self
             .fetch_cached_text(
                 &key,
@@ -555,9 +564,10 @@ impl PyPiClient {
             return Err(PyPiError::NotFound(name.to_string()));
         }
         let url = format!("{api}/{}/json", encode_path_segment(&norm));
+        let key = format!("{name}-{}", url_hash(&url));
         let text = self
             .fetch_cached_text(
-                name,
+                &key,
                 &format!("package `{name}`"),
                 &url,
                 Some("application/json"),
@@ -574,7 +584,7 @@ impl PyPiClient {
             return Err(PyPiError::NotFound(name.to_string()));
         }
         let url = format!("{}/{}", self.index_url, encode_path_segment(&norm));
-        let key = format!("simple-{norm}");
+        let key = format!("simple-{norm}-{}", url_hash(&url));
         let html = self
             .fetch_cached_text(
                 &key,
@@ -607,6 +617,12 @@ impl PyPiClient {
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
+        let expected_sha256 = file
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_sha256_hex(s))
+            .map(str::to_ascii_lowercase);
         let attempts = self.retries.saturating_add(1);
         let mut last_err: Option<PyPiError> = None;
         for attempt in 0..attempts {
@@ -655,7 +671,10 @@ impl PyPiClient {
             }
             let mut resp = resp;
             let pb = download_bar(label, resp.content_length(), mp);
-            let mut out = match tokio::fs::File::create(dest).await {
+            // Download to a unique sibling and atomically rename into place so
+            // concurrent downloads never truncate each other's destination.
+            let tmp = download_temp_path(dest);
+            let mut out = match tokio::fs::File::create(&tmp).await {
                 Ok(out) => out,
                 Err(e) => {
                     pb.finish_and_clear();
@@ -663,7 +682,7 @@ impl PyPiClient {
                     return Err(PyPiError::Io(e));
                 }
             };
-            let mut hasher = file.sha256.is_some().then(|| {
+            let mut hasher = expected_sha256.as_ref().map(|_| {
                 use sha2::Digest;
                 sha2::Sha256::new()
             });
@@ -699,20 +718,33 @@ impl PyPiClient {
             drop(permit);
             if let Some(err) = transient {
                 pb.finish_and_clear();
-                let _ = tokio::fs::remove_file(dest).await;
+                let _ = tokio::fs::remove_file(&tmp).await;
                 last_err = Some(err);
                 continue;
             }
             pb.finish_and_clear();
-            if let (Some(expected), Some(h)) = (&file.sha256, hasher) {
+            if let (Some(expected), Some(h)) = (&expected_sha256, hasher) {
                 use sha2::Digest;
                 let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
                 if actual != *expected {
-                    let _ = tokio::fs::remove_file(dest).await;
+                    let _ = tokio::fs::remove_file(&tmp).await;
                     return Err(PyPiError::Parse(
                         file.filename.clone(),
                         format!("sha256 mismatch: expected {expected}, got {actual}"),
                     ));
+                }
+            }
+            if let Err(first) = tokio::fs::rename(&tmp, dest).await {
+                // On Windows rename refuses to replace an existing file.
+                if tokio::fs::metadata(dest).await.is_ok() {
+                    let _ = tokio::fs::remove_file(dest).await;
+                    if let Err(e) = tokio::fs::rename(&tmp, dest).await {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return Err(PyPiError::Io(e));
+                    }
+                } else {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(PyPiError::Io(first));
                 }
             }
             if !self.quiet {
@@ -722,6 +754,32 @@ impl PyPiClient {
         }
         Err(last_err.unwrap_or_else(|| PyPiError::Timeout(self.timeout, file.url.clone())))
     }
+}
+
+fn url_hash(url: &str) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(url.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn download_temp_path(dest: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    dest.with_file_name(format!(".{name}.{}.{nonce}.tmp", std::process::id()))
 }
 
 fn header_string(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
@@ -1559,6 +1617,98 @@ mod tests {
             .with_timeout(Duration::from_millis(40));
         let err = client.package_metadata("demo").await.unwrap_err();
         assert!(matches!(err, PyPiError::Timeout(..)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn download_normalizes_sha256_and_leaves_no_temp_files() {
+        let body = "wheel-bytes";
+        let (base, _log, _max, _task) = start_server(move |_req| TestResponse::ok(body)).await;
+        let client = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_credentials(CredentialStore::default())
+            .with_retries(0, Duration::from_millis(1));
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        hasher.update(body.as_bytes());
+        let hash: String = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("demo-1.0-py3-none-any.whl");
+        let file = DistFile {
+            filename: "demo-1.0-py3-none-any.whl".into(),
+            url: format!("{base}/files/demo-1.0-py3-none-any.whl"),
+            sha256: Some(format!("  {}  ", hash.to_ascii_uppercase())),
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        let n = client.download(&file, &dest, "demo", None).await.unwrap();
+        assert_eq!(n, body.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), body.as_bytes());
+
+        // Non-hex digests are ignored rather than causing a false mismatch.
+        let dest2 = dir.path().join("demo2-1.0-py3-none-any.whl");
+        let file2 = DistFile {
+            filename: "demo2-1.0-py3-none-any.whl".into(),
+            url: format!("{base}/files/demo2-1.0-py3-none-any.whl"),
+            sha256: Some("not-a-sha256".into()),
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        client
+            .download(&file2, &dest2, "demo2", None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest2).unwrap(), body.as_bytes());
+
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[tokio::test]
+    async fn metadata_cache_is_scoped_by_index_url() {
+        let cache = tempfile::tempdir().unwrap();
+        let (base_a, _la, _ma, _ta) = start_server(|_req| {
+            TestResponse::ok(r#"<a href="demo-1.0-py3-none-any.whl">demo</a>"#)
+        })
+        .await;
+        let (base_b, _lb, _mb, _tb) = start_server(|_req| {
+            TestResponse::ok(r#"<a href="demo-2.0-py3-none-any.whl">demo</a>"#)
+        })
+        .await;
+
+        let client_a = PyPiClient::new(Some(format!("{base_a}/simple")))
+            .unwrap()
+            .with_credentials(CredentialStore::default())
+            .with_metadata_cache(cache.path().to_path_buf())
+            .with_retries(0, Duration::from_millis(1));
+        let meta_a = client_a.package_metadata("demo").await.unwrap();
+        assert!(meta_a.releases.contains_key("1.0"));
+
+        // A different index must not reuse index A's cached metadata offline.
+        let offline_b = PyPiClient::new(Some(format!("{base_b}/simple")))
+            .unwrap()
+            .with_credentials(CredentialStore::default())
+            .with_metadata_cache(cache.path().to_path_buf())
+            .with_offline(true);
+        let err = offline_b.package_metadata("demo").await.unwrap_err();
+        assert!(matches!(err, PyPiError::Offline(_)), "{err:?}");
+
+        let client_b = PyPiClient::new(Some(format!("{base_b}/simple")))
+            .unwrap()
+            .with_credentials(CredentialStore::default())
+            .with_metadata_cache(cache.path().to_path_buf())
+            .with_retries(0, Duration::from_millis(1));
+        let meta_b = client_b.package_metadata("demo").await.unwrap();
+        assert!(meta_b.releases.contains_key("2.0"));
+        assert!(!meta_b.releases.contains_key("1.0"));
     }
 
     /// Live test against real PyPI. Run manually:

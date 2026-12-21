@@ -3,11 +3,12 @@
 //!
 //! Environments live under `<cache_root>/envs/<key>/.venv`, where `<key>`
 //! hashes the resolved lockfile (or inline script metadata) together with
-//! the target interpreter. Creation happens in a temporary sibling
-//! directory and is renamed into place once installation succeeds.
+//! the target interpreter. Creation is serialized by a per-key lock and
+//! built directly at the final path so generated script shebangs stay valid.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -15,6 +16,47 @@ use sha2::{Digest, Sha256};
 
 use super::install_lockfile_into;
 use crate::{lock, pypi, python, source, venv};
+
+const ENV_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+const ENV_LOCK_STALE_AFTER: Duration = Duration::from_secs(600);
+
+struct EnvLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for EnvLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn env_ready(env_dir: &Path) -> bool {
+    env_dir.join(".pyspace-env").is_file() && env_dir.join(".venv/pyvenv.cfg").is_file()
+}
+
+/// Check whether the process that owns a creation lock still exists. Returns
+/// `None` when the owner cannot be determined (e.g. lock just created).
+fn lock_owner_alive(lock_path: &Path) -> Option<bool> {
+    let pid = std::fs::read_to_string(lock_path)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return Some(true);
+        }
+        let err = std::io::Error::last_os_error();
+        Some(err.raw_os_error() != Some(libc::ESRCH))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Some(true)
+    }
+}
 
 /// Parsed PEP 723 `# /// script` metadata.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -241,7 +283,56 @@ async fn ensure_env_for_lockfile(
     let env_dir = envs_dir.join(&key);
     let marker = env_dir.join(".pyspace-env");
     let venv_root = env_dir.join(".venv");
-    if marker.is_file() && venv_root.join("pyvenv.cfg").is_file() {
+    if env_ready(&env_dir) {
+        touch_marker(&marker, key_material, &key);
+        return Ok(venv_root);
+    }
+
+    std::fs::create_dir_all(&envs_dir)?;
+    let lock_path = envs_dir.join(format!(".{key}.lock"));
+    let started = Instant::now();
+    let _lock = loop {
+        if env_ready(&env_dir) {
+            touch_marker(&marker, key_material, &key);
+            return Ok(venv_root);
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", std::process::id());
+                break EnvLockGuard {
+                    path: lock_path.clone(),
+                };
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let owner_dead = lock_owner_alive(&lock_path) == Some(false);
+                let too_old = std::fs::symlink_metadata(&lock_path)
+                    .ok()
+                    .and_then(|meta| meta.modified().ok())
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age >= ENV_LOCK_STALE_AFTER);
+                if owner_dead || too_old {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                }
+                if started.elapsed() >= ENV_LOCK_TIMEOUT {
+                    anyhow::bail!(
+                        "timed out waiting for another pyspace process to finish creating cached environment {}",
+                        env_dir.display()
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+
+    // Re-check after acquiring the lock: another process may have finished.
+    if env_ready(&env_dir) {
         touch_marker(&marker, key_material, &key);
         return Ok(venv_root);
     }
@@ -249,7 +340,6 @@ async fn ensure_env_for_lockfile(
     // Build directly at the final path: generated console-script shebangs
     // embed the venv path, so a temporary directory that is later renamed
     // would leave broken interpreters behind.
-    std::fs::create_dir_all(&envs_dir)?;
     if env_dir.exists() {
         std::fs::remove_dir_all(&env_dir)?;
     }
@@ -329,7 +419,7 @@ pub(crate) async fn ensure_ephemeral_env_for_script(
     let env_dir = cache_root.join("envs").join(&key);
     let marker = env_dir.join(".pyspace-env");
     let venv_root = env_dir.join(".venv");
-    if marker.is_file() && venv_root.join("pyvenv.cfg").is_file() {
+    if env_ready(&env_dir) {
         touch_marker(&marker, &key_material, &key);
         return Ok(venv_root);
     }

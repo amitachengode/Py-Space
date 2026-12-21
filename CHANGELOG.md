@@ -50,6 +50,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and legacy global `token`/`username`+`password`; clear errors for invalid
   index URLs and HTTP 401/403 auth failures
 
+### Security
+
+- Hardened wheel installation so packages can no longer overwrite virtualenv
+  interpreter shims or activation scripts (`python`/`python3*`, `pip`/`pip3*`,
+  `activate*`, `deactivate*`, and Windows variants) via `.data/scripts`,
+  generated console scripts, or uninstall cleanup; generated wrappers unlink
+  existing symlinks before writing
+- Scoped cached index metadata by index URL and validated stored sidecar URLs
+  so switching `PYPI_INDEX_URL` or project `index-url` never reuses metadata
+  from another index; credential URL matching now normalizes URLs and prefers
+  the most specific path prefix on path/query boundaries
+- Hardened cache and workspace writes: `cache clean`/`prune` refuse dangerous
+  roots (filesystem/system/temp/XDG ancestors), metadata/download/unpack/git
+  clone/env creation use unique temporary paths and atomic renames or
+  per-key locks, and `.gitignore` updates write atomically without
+  overwriting unreadable or invalid-UTF-8 files
+- Resolver now reports conflicts between duplicate source requirements and
+  between source packages and index packages instead of silently overwriting;
+  loopback HTTP publish repositories reject any embedded credentials
+
 ### Changed
 
 - `PYSPACE_OFFLINE=1` now fails fast with actionable errors naming the

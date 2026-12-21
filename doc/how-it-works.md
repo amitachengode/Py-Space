@@ -79,10 +79,11 @@ dependency metadata at all — they lock with no transitive deps.
   per wheel into `wheels/<sha256>/unpacked/`; also where sdist-built wheels
   are stored
 - `metadata/` — cached index responses with sidecar `.meta.json` files
-  storing `ETag`, `Last-Modified`, URL, and fetch time. Responses younger
-  than 5 minutes (`cache::METADATA_TTL`) are served from disk; stale ones
-  revalidate with `If-None-Match` / `If-Modified-Since` and reuse the cached
-  body on HTTP 304
+  storing `ETag`, `Last-Modified`, URL, and fetch time. Cache keys include
+  the index URL and stored URLs are validated, so switching indexes never
+  reuses another index's metadata. Responses younger than 5 minutes
+  (`cache::METADATA_TTL`) are served from disk; stale ones revalidate with
+  `If-None-Match` / `If-Modified-Since` and reuse the cached body on HTTP 304
 - `build/` — isolated PEP 517 build environments, unpacked sdists,
   build outputs, keyed by a hash of the build requirements
 - `envs/` — cached ephemeral environments (`envs/<hash>/.venv`, plus a
@@ -94,9 +95,13 @@ dependency metadata at all — they lock with no transitive deps.
 `pyspace cache clean` wipes all of it; `status` reports size; `dir` prints
 the resolved cache path; `prune` removes stale entries older than the age
 window (default 30 days, `PYSPACE_CACHE_PRUNE_AGE_SECS` override) from
-`envs/`, `build/`, `wheels/`, `metadata/`, and `git/`. Active project
+`envs/`, `build/`, `wheels/`, `metadata/`, and `git/`. Both `clean` and
+`prune` refuse dangerous cache roots such as `/`, `$HOME`, `/tmp`, or
+ancestors of the current directory/XDG directories. Active project
 `.venv`s are outside the cache and never touched, and files linked into a
-venv from a pruned wheel cache entry remain valid.
+venv from a pruned wheel cache entry remain valid. Cache writes use unique
+temporary files and atomic renames; concurrent ephemeral environment
+creation is serialized by a per-key lock.
 
 With `PYSPACE_OFFLINE=1` (or any truthy value) the client never touches the
 network: cached metadata and wheels are used regardless of TTL, cached git
@@ -115,9 +120,14 @@ and links its files into `.venv/lib/pythonX.Y/site-packages` using a
 reflink (Linux `FICLONE`) when supported, then a hardlink, falling back to
 a copy across filesystems — including `.data/{scheme}` routing and console
 scripts generated from `entry_points.txt` into `.venv/bin` (dotted
-attributes like `pkg.mod:Class.method` are supported). Afterwards, anything in
+attributes like `pkg.mod:Class.method` are supported; names reserved by
+virtualenv such as `python`/`python3*`, `pip`/`pip3*`, `activate*`, and
+`deactivate*` are skipped, and existing symlinks are unlinked before writing
+wrappers).
+Afterwards, anything in
 site-packages not present in the lockfile is uninstalled, including console
-scripts declared in removed packages' `entry_points.txt`. Packages with a
+scripts declared in removed packages' `entry_points.txt` (reserved venv
+scripts are never removed). Packages with a
 `[package.source]` table skip the installed-check and are rebuilt from
 their checkout on every sync, so local edits are picked up immediately;
 index packages are skipped when `{name}-{version}.dist-info` already

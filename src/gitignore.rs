@@ -5,6 +5,40 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn read_gitignore(path: &Path) -> std::io::Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = path.with_file_name(format!(".{name}.{}.{nonce}.tmp", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let result = match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if path.exists() {
+                std::fs::remove_file(path).and_then(|()| std::fs::rename(&tmp, path))
+            } else {
+                Err(first)
+            }
+        }
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
 
 /// Canonical base entries managed inside the block.
 pub const ENTRIES: &[&str] = &[
@@ -220,7 +254,7 @@ pub fn ensure_with_sections(
     remove_packages: &[String],
 ) -> std::io::Result<ManagedUpdate> {
     let path = project_root.join(".gitignore");
-    let existing_raw = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing_raw = read_gitignore(&path)?;
     let existing = normalize_newlines(&existing_raw);
 
     let mut base: Vec<String> = ENTRIES.iter().map(|s| (*s).to_string()).collect();
@@ -394,7 +428,7 @@ pub fn ensure_with_sections(
 
     let changed = new_content != existing;
     if changed {
-        std::fs::write(&path, &new_content)?;
+        write_atomic(&path, &new_content)?;
     }
 
     // Report added entries as patterns newly present in managed block (compat with old API).
@@ -553,5 +587,22 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
         assert!(!text.contains(".env.local"));
         assert!(!text.contains("# pyspace: python-dotenv"));
+    }
+
+    #[test]
+    fn invalid_utf8_gitignore_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".gitignore");
+        let original = [0xff, 0xfe, b'\n'];
+        std::fs::write(&path, original).unwrap();
+        let err = ensure(dir.path(), &[]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
     }
 }

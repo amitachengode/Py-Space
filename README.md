@@ -99,11 +99,14 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   or `PYPI_USERNAME` + `PYPI_PASSWORD` as credential fallbacks;
   `RUST_LOG` for logs.
 - Metadata and wheel downloads use bounded concurrency with retries and
-  exponential backoff on transient errors. Cached index responses honor
-  `ETag` / `Last-Modified`, wheels are stored content-addressed under the
-  cache dir and linked into `.venv` via reflink/hardlink (copy fallback),
-  and `PYSPACE_OFFLINE=1` serves cached metadata/wheels without touching the
-  network, failing fast only when an artifact is missing from the cache.
+  exponential backoff on transient errors. Cached index responses are scoped
+  by index URL, honor `ETag` / `Last-Modified`, and are written atomically;
+  wheels are stored content-addressed under the cache dir and linked into
+  `.venv` via reflink/hardlink (copy fallback), and `PYSPACE_OFFLINE=1` serves
+  cached metadata/wheels without touching the network, failing fast only when
+  an artifact is missing from the cache. `cache clean`/`prune` refuse unsafe
+  cache roots (system, temp, or XDG/cwd ancestors), and wheel installs never
+  overwrite virtualenv shims or activation scripts.
 - Ephemeral environments: `pyspace run --with <pkg>` and `pyspace tool run <pkg>`
   resolve into cached environments under `<cache>/envs/<hash>/` without
   editing `pyproject.toml` or `pyspace.lock`. `pyspace run script.py` reads

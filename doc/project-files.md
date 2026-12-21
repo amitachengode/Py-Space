@@ -181,7 +181,8 @@ Rules:
 
 Optional credentials for package indexes and `pyspace publish` (never
 committed — it lives in your config dir, not the project). Per-index
-entries match the longest URL prefix:
+entries match the longest normalized URL path prefix on a path/query
+boundary (scheme, host, and port must match):
 
 ```toml
 [[index]]

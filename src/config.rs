@@ -91,16 +91,40 @@ fn creds_from_fields(
 
 /// URL-prefix match on a path/query boundary: `https://host/simple`
 /// matches `https://host/simple/requests/` but not `https://host/simple2`.
-fn url_matches_scope(scope: &str, url: &str) -> bool {
-    let scope = scope.trim_end_matches('/');
-    if scope.is_empty() {
-        return false;
+/// Parsed URLs normalize scheme/host case and default ports.
+/// Returns the matched path length (0 for an origin-wide scope) so callers
+/// can prefer the most specific credential regardless of URL spelling.
+fn scope_match_len(scope: &str, url: &str) -> Option<usize> {
+    let (Ok(scope), Ok(url)) = (
+        reqwest::Url::parse(scope.trim()),
+        reqwest::Url::parse(url.trim()),
+    ) else {
+        return None;
+    };
+    if scope.scheme() != url.scheme()
+        || scope.host_str() != url.host_str()
+        || scope.port_or_known_default() != url.port_or_known_default()
+    {
+        return None;
     }
-    let url = url.trim_end_matches('/');
-    url == scope
+    if scope.query().is_some() && scope.query() != url.query() {
+        return None;
+    }
+    let scope_path = scope.path().trim_end_matches('/');
+    if scope_path.is_empty() {
+        return Some(0);
+    }
+    (url.path() == scope_path
         || url
-            .strip_prefix(scope)
-            .is_some_and(|rest| rest.starts_with('/') || rest.starts_with('?'))
+            .path()
+            .strip_prefix(scope_path)
+            .is_some_and(|rest| rest.starts_with('/')))
+    .then_some(scope_path.len())
+}
+
+#[cfg(test)]
+fn url_matches_scope(scope: &str, url: &str) -> bool {
+    scope_match_len(scope, url).is_some()
 }
 
 /// Compare scheme, host, and port of two URLs (for deciding whether global
@@ -177,9 +201,9 @@ impl CredentialStore {
     pub fn lookup(&self, url: &str) -> Option<IndexCredentials> {
         self.scoped
             .iter()
-            .filter(|entry| url_matches_scope(&entry.url, url))
-            .max_by_key(|entry| entry.url.trim_end_matches('/').len())
-            .map(|entry| entry.creds.clone())
+            .filter_map(|entry| scope_match_len(&entry.url, url).map(|len| (len, &entry.creds)))
+            .max_by_key(|(len, _)| *len)
+            .map(|(_, creds)| creds.clone())
     }
 
     /// Legacy environment/global-file credentials (not scoped to an index).
@@ -397,5 +421,79 @@ token = "mirror-token"
             "https://pypi.org/simple/x",
             "https://files.pythonhosted.org/x.whl"
         ));
+    }
+
+    #[test]
+    fn credential_scope_normalizes_urls_and_enforces_boundaries() {
+        let store = CredentialStore::from_text(
+            r#"
+[[index]]
+url = "HTTPS://Example.COM:443/simple/"
+token = "t"
+"#,
+        )
+        .unwrap();
+        assert!(store.lookup("https://example.com/simple/pkg/").is_some());
+        assert!(
+            store
+                .lookup("https://example.com:443/simple/pkg/")
+                .is_some()
+        );
+        assert!(store.lookup("https://example.com/simple").is_some());
+        assert!(store.lookup("https://example.com/simple2/pkg/").is_none());
+        assert!(
+            store
+                .lookup("https://example.com/simple@evil/pkg/")
+                .is_none()
+        );
+        assert!(
+            store
+                .lookup("https://example.com.evil/simple/pkg/")
+                .is_none()
+        );
+        assert!(store.lookup("http://example.com/simple/pkg/").is_none());
+        assert!(!url_matches_scope("not a url", "https://example.com/"));
+
+        // Specificity uses the normalized path, not raw URL length.
+        let store = CredentialStore::from_text(
+            r#"
+[[index]]
+url = "HTTPS://EXAMPLE.COM:443/s"
+token = "short"
+
+[[index]]
+url = "https://example.com/abcd"
+token = "long"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            store.lookup("https://example.com/abcd/pkg").unwrap().secret,
+            "long"
+        );
+        // A query-scoped credential only applies to matching queries.
+        let store = CredentialStore::from_text(
+            r#"
+[[index]]
+url = "https://example.com/simple?tenant=a"
+token = "tenant-a"
+"#,
+        )
+        .unwrap();
+        assert!(
+            store
+                .lookup("https://example.com/simple?tenant=a")
+                .is_some()
+        );
+        assert!(
+            store
+                .lookup("https://example.com/simple?tenant=b")
+                .is_none()
+        );
+        assert!(
+            store
+                .lookup("https://example.com/simple?tenant=a&x=1")
+                .is_none()
+        );
     }
 }

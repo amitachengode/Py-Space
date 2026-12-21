@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,52 @@ pub fn read_metadata_meta_in(dir: &std::path::Path, name: &str) -> MetadataMeta 
         .unwrap_or_default()
 }
 
+/// Unique temporary sibling for an atomic write/replace.
+fn temp_sibling(path: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    path.with_file_name(format!(".{name}.{}.{nonce}.tmp", std::process::id()))
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CacheError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|source| CacheError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let tmp = temp_sibling(path);
+    if let Err(source) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CacheError::Io { path: tmp, source });
+    }
+    if let Err(source) = replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CacheError::Io {
+            path: path.to_path_buf(),
+            source,
+        });
+    }
+    Ok(())
+}
+
+/// Rename `tmp` over `dest`, handling platforms where rename refuses to
+/// replace an existing destination.
+fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, dest) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if dest.exists() {
+                std::fs::remove_file(dest)?;
+                std::fs::rename(tmp, dest)
+            } else {
+                Err(first)
+            }
+        }
+    }
+}
+
 /// Write sidecar metadata for `name` atomically.
 pub fn write_metadata_meta_in(
     dir: &std::path::Path,
@@ -120,26 +166,8 @@ pub fn write_metadata_meta_in(
     meta: &MetadataMeta,
 ) -> Result<(), CacheError> {
     let path = metadata_meta_path_in(dir, name);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| CacheError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
     let text = serde_json::to_string_pretty(meta).unwrap_or_default();
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("meta"),
-        std::process::id()
-    ));
-    std::fs::write(&tmp, text).map_err(|source| CacheError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    std::fs::rename(&tmp, &path).map_err(|source| CacheError::Io {
-        path: path.clone(),
-        source,
-    })
+    write_atomic(&path, text.as_bytes())
 }
 
 /// Refresh the cached timestamp for `name` (e.g. after a 304 response).
@@ -223,25 +251,7 @@ pub fn read_metadata_in(dir: &std::path::Path, name: &str) -> Result<Option<Stri
 /// Write metadata JSON for `name` under `dir`.
 pub fn write_metadata_in(dir: &std::path::Path, name: &str, json: &str) -> Result<(), CacheError> {
     let path = metadata_path_in(dir, name);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| CacheError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-    }
-    let tmp = path.with_file_name(format!(
-        ".{}.{}.tmp",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("meta"),
-        std::process::id()
-    ));
-    std::fs::write(&tmp, json).map_err(|source| CacheError::Io {
-        path: tmp.clone(),
-        source,
-    })?;
-    std::fs::rename(&tmp, &path).map_err(|source| CacheError::Io {
-        path: path.clone(),
-        source,
-    })
+    write_atomic(&path, json.as_bytes())
 }
 
 /// Write metadata JSON for `name`.
@@ -281,8 +291,22 @@ fn unsafe_to_delete(path: &std::path::Path) -> bool {
         let protected = protected.canonicalize().unwrap_or(protected);
         protected == resolved || protected.starts_with(&resolved)
     };
-    std::env::var_os("HOME").is_some_and(|home| covers(PathBuf::from(home)))
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cache_base = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".cache")));
+    let config_base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".config")));
+    let data_base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+    home.is_some_and(covers)
+        || cache_base.is_some_and(covers)
+        || config_base.is_some_and(covers)
+        || data_base.is_some_and(covers)
         || std::env::current_dir().is_ok_and(covers)
+        || covers(std::env::temp_dir())
 }
 
 fn dir_size(path: &std::path::Path) -> std::io::Result<u64> {
@@ -351,6 +375,9 @@ pub fn prune() -> Result<PruneStats, CacheError> {
 }
 
 fn prune_in(root: &Path, age: Duration) -> Result<PruneStats, CacheError> {
+    if unsafe_to_delete(root) {
+        return Err(CacheError::UnsafeRoot(root.to_path_buf()));
+    }
     let mut stats = PruneStats::default();
     if !root.exists() {
         return Ok(stats);
@@ -641,6 +668,7 @@ mod tests {
     fn unsafe_to_delete_guards_dangerous_roots() {
         assert!(unsafe_to_delete(std::path::Path::new("/")));
         assert!(unsafe_to_delete(std::path::Path::new("")));
+        assert!(unsafe_to_delete(&std::env::temp_dir()));
         let dir = tempfile::tempdir().unwrap();
         assert!(!unsafe_to_delete(dir.path()));
         let cwd = std::env::current_dir().unwrap();
@@ -648,6 +676,22 @@ mod tests {
         if let Some(parent) = cwd.parent() {
             assert!(unsafe_to_delete(parent));
         }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert!(unsafe_to_delete(&home.join(".cache")));
+            assert!(unsafe_to_delete(&home.join(".config")));
+        }
+    }
+
+    #[test]
+    fn prune_refuses_unsafe_roots() {
+        assert!(matches!(
+            prune_in(std::path::Path::new("/"), Duration::ZERO),
+            Err(CacheError::UnsafeRoot(_))
+        ));
+        assert!(matches!(
+            prune_in(&std::env::temp_dir(), Duration::ZERO),
+            Err(CacheError::UnsafeRoot(_))
+        ));
     }
 
     fn set_mtime(path: &Path, time: SystemTime) {
