@@ -151,6 +151,31 @@ pyspace/                    # workspace root (this repo)
 - Keep `doc/README.md` in sync when adding/removing a guide; it is the index for that directory.
 - When releasing, move `CHANGELOG.md [Unreleased]` items under a new `## [x.y.z] - YYYY-MM-DD` heading and bump `Cargo.toml` in the same commit.
 
+### Versioning, Commits, and Releases
+
+#### Commit messages (Conventional Commits)
+- Every commit message follows `<type>(<optional-scope>): <short imperative summary>`.
+- Types: `feat:` (new user-facing feature, CLI subcommand/flag, config option, or integration), `fix:` (backwards-compatible bug, validation, or edge-case fix), `docs:` (documentation only), `refactor:` (internal restructuring, no behavior change), `test:` (tests only), `chore:` (build, CI, tooling, dependency, or maintenance).
+- Mark breaking changes with `!` (e.g. `feat!: ...`) or a `BREAKING CHANGE:` footer.
+
+#### Semantic Versioning (`MAJOR.MINOR.PATCH`)
+- **Patch (`X.Y.Z+1`):** backwards-compatible `fix:` commits, security patches, or minor internal polish only. Never tag a new user-facing feature, CLI subcommand/flag, or config option as a patch.
+- **Minor (`X.Y+1.0`):** one or more backwards-compatible `feat:` commits with no breaking changes; reset `PATCH` to `0`.
+- **Major (`X+1.0.0`):** one or more breaking changes (`!` or `BREAKING CHANGE:`) to CLI flags, config schemas, exit codes, or documented behavior; reset `MINOR` and `PATCH` to `0`.
+- **Pre-release (`vX.Y.Z-rc.N` / `-alpha.N`):** incomplete or experimental releases before promoting to a stable tag.
+
+#### Pre-tag and release checklist
+Before creating any tag, bumping the `Cargo.toml` version, or writing a release entry, an agent must:
+1. Run `git log <last-tag>..HEAD --oneline` (or inspect the full diff if no tag exists yet).
+2. Classify the range by highest-impact change: any `BREAKING CHANGE`/`!` → **Major**; else any `feat:` or newly added command/flag/config option → **Minor**; else `fix:`/bug fixes only → **Patch**.
+3. Refuse a patch bump if `feat:` commits or new user-facing capabilities exist since the last tag; flag the mismatch and propose the correct minor (or major) version instead.
+4. Update `CHANGELOG.md` (Keep a Changelog sections: `Added`, `Changed`, `Fixed`, `Removed`) for the exact version and date, and bump `Cargo.toml` in the same commit (see Documentation Maintenance).
+5. Verify `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --offline --locked` pass before creating an annotated tag: `git tag -a vX.Y.Z -m "..."`.
+
+#### Scope separation
+- CLI versioning and release rules live here in the main tool repo (`agents/RULE.md`).
+- Registry data/curation rules (normalization, empty-by-default, blocklists, PR-only updates) belong in the registry repo's `AGENT.md`, not here.
+
 ### Dev docs vs user docs
 - `README.md` (root) — users: install, usage, examples.
 - `doc/` — users: detailed guides (`commands`, `getting-started`, `project-files`, `how-it-works`, `troubleshooting`).
