@@ -129,15 +129,59 @@ fn unpack_tar<R: Read>(ar: &mut tar::Archive<R>, dest: &Path) -> std::io::Result
         let rel = sanitize(&path);
         let Some(rel) = rel else { continue };
         let out = dest.join(&rel);
-        if entry.header().entry_type().is_dir() {
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
             std::fs::create_dir_all(&out)?;
-        } else {
+        } else if kind.is_symlink() {
+            // Only allow relative symlinks whose target stays inside dest.
+            let Some(target) = entry.link_name()? else {
+                continue;
+            };
+            if sanitize(&target).is_none() {
+                continue;
+            }
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            if out.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&out);
+            }
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(&target, &out);
+            }
+        } else if kind.is_hard_link() {
+            let Some(target) = entry.link_name()? else {
+                continue;
+            };
+            let Some(target_rel) = sanitize(&target) else {
+                continue;
+            };
+            let target_path = dest.join(target_rel);
+            if !target_path.is_file() {
+                continue;
+            }
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            if out.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&out);
+            }
+            let _ = std::fs::hard_link(&target_path, &out);
+        } else if kind.is_file() {
             if let Some(p) = out.parent() {
                 std::fs::create_dir_all(p)?;
             }
             let mut f = std::fs::File::create(&out)?;
             std::io::copy(&mut entry, &mut f)?;
+            #[cfg(unix)]
+            if let Ok(mode) = entry.header().mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o777));
+            }
         }
+        // Other entry types (devices, fifos, pax headers) are skipped.
     }
     Ok(())
 }
@@ -274,6 +318,11 @@ async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<Pa
     if done.exists() && site.is_dir() {
         return Ok(site);
     }
+    // A previous build may have failed partway through installing build
+    // dependencies; start from a clean environment.
+    if env.exists() {
+        std::fs::remove_dir_all(&env)?;
+    }
 
     let resolution =
         resolve::resolve(ctx.client, &build_requires(bs), &ctx.interpreter.version).await?;
@@ -295,6 +344,25 @@ async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<Pa
     Ok(site)
 }
 
+/// Cache key for a built wheel: sdist identity + target interpreter/platform.
+fn wheel_build_key(ctx: &BuildContext<'_>, sdist: &DistFile) -> String {
+    let mut h = sha2::Sha256::new();
+    h.update(sdist.filename.as_bytes());
+    h.update(b"\0");
+    h.update(sdist.sha256.as_deref().unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update(ctx.interpreter.path.to_string_lossy().as_bytes());
+    h.update(b"\0");
+    h.update(ctx.interpreter.version.to_string().as_bytes());
+    h.update(b"\0");
+    h.update(std::env::consts::OS.as_bytes());
+    h.update(std::env::consts::ARCH.as_bytes());
+    h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// Build a wheel from an sdist `DistFile`. Returns the path to the built
 /// `.whl` inside `wheel_cache` (cached across runs via a marker file).
 pub async fn build_wheel(
@@ -302,8 +370,12 @@ pub async fn build_wheel(
     sdist: &DistFile,
     pkg_name: &str,
 ) -> Result<PathBuf, BuildError> {
-    // Reuse a previously built wheel when present.
-    let marker = ctx.wheel_cache.join(format!("{}.built", sdist.filename));
+    // Reuse a previously built wheel when present. The marker key includes
+    // the target interpreter and platform so a wheel built for one
+    // Python/architecture is not reused by another.
+    let marker = ctx
+        .wheel_cache
+        .join(format!("{}.built", wheel_build_key(ctx, sdist)));
     if let Ok(text) = std::fs::read_to_string(&marker)
         && let Some(name) = text.lines().next()
     {
@@ -581,5 +653,60 @@ mod tests {
         let src = unpack_sdist(&archive_path, &dest).unwrap();
         assert_eq!(src, dest.join("pkg-1.0"));
         assert!(src.join("setup.py").exists());
+    }
+
+    #[test]
+    fn unpack_tar_preserves_modes_and_handles_links_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive_path = dir.path().join("pkg-1.0.tar.gz");
+        {
+            let f = std::fs::File::create(&archive_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tw = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            let data = b"#!/bin/sh\necho hi\n";
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tw.append_data(&mut header, "pkg-1.0/run.sh", &data[..])
+                .unwrap();
+
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            link.set_mode(0o777);
+            link.set_cksum();
+            tw.append_link(&mut link, "pkg-1.0/link.txt", "run.sh")
+                .unwrap();
+
+            let mut bad = tar::Header::new_gnu();
+            bad.set_entry_type(tar::EntryType::Symlink);
+            bad.set_size(0);
+            bad.set_mode(0o777);
+            bad.set_cksum();
+            tw.append_link(&mut bad, "pkg-1.0/escape", "../../etc/passwd")
+                .unwrap();
+            tw.finish().unwrap();
+        }
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let src = unpack_sdist(&archive_path, &dest).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(src.join("run.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+            assert!(
+                src.join("link.txt")
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        assert!(src.join("escape").symlink_metadata().is_err());
     }
 }

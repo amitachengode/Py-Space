@@ -350,8 +350,16 @@ pub fn validate_repository(url: &str) -> Result<(), PublishError> {
     if parsed.scheme() == "https" {
         return Ok(());
     }
-    let loopback = matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1"));
-    if parsed.scheme() == "http" && loopback {
+    let loopback = parsed.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .ok()
+                .is_some_and(|ip| ip.is_loopback())
+    });
+    if parsed.scheme() == "http" && loopback && parsed.username().is_empty() {
         return Ok(());
     }
     Err(PublishError::BadMetadata(
@@ -444,6 +452,17 @@ mod tests {
         assert_eq!(a.filetype, "sdist");
         assert_eq!(a.pyversion, "source");
         assert!(a.summary.is_none());
+    }
+
+    #[test]
+    fn validate_repository_loopback_only() {
+        assert!(validate_repository("https://upload.pypi.org/legacy/").is_ok());
+        assert!(validate_repository("http://localhost:8080/").is_ok());
+        assert!(validate_repository("http://127.0.0.1:8080/").is_ok());
+        assert!(validate_repository("http://[::1]:8080/").is_ok());
+        assert!(validate_repository("http://localhost.evil.example/").is_err());
+        assert!(validate_repository("http://example.com/").is_err());
+        assert!(validate_repository("http://user:pass@localhost/").is_err());
     }
 
     #[test]

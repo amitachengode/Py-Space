@@ -48,7 +48,7 @@ uv's Python directory, and pyspace-managed installs.
 
 Selection precedence everywhere: explicit spec (`--python` flag or
 `[tool.pyspace] python`) → `PYSPACE_PYTHON` → `.python-version` →
-highest version.
+highest-versioned CPython (then highest-versioned interpreter).
 
 ## `pyspace venv [--python <spec>] [--clear]`
 
@@ -64,9 +64,9 @@ Add a PEP 508 requirement string (e.g. `requests>=2.31`,
 formatting — then re-lock and sync. `.venv` is created automatically if
 missing. `--dev` targets `[tool.pyspace] dev-dependencies`. `--dry-run`
 validates the requirement and reports what would happen without touching
-anything; if locking or syncing fails the manifest edit is rolled back.
-Note that `--dry-run` is not strictly read-only: it may clone a `git+`
-dependency to read its metadata and will create `.venv` if missing.
+anything (including `.venv` or `.gitignore`); if locking or syncing fails
+the manifest edit is rolled back. Note that `--dry-run` is not strictly
+read-only: it may clone a `git+` dependency to read its metadata.
 
 Local directories and git repositories can be added directly:
 
@@ -88,9 +88,11 @@ not fully reproducible across machines.
 ## `pyspace remove <name> [--dry-run]`
 
 Remove matching entries from `dependencies`/`dev-dependencies` (matched by
-normalized name), then re-lock and sync. `.venv` is created automatically
-if missing. Packages no longer in the lockfile are uninstalled from `.venv`.
-`--dry-run` shows what would be removed without writing anything.
+normalized name), then re-lock and sync. When something is removed, `.venv`
+is created automatically if missing; removing a package that isn't in the
+manifest is a no-op that leaves `.venv` untouched. Packages no longer in
+the lockfile are uninstalled from `.venv`. `--dry-run` shows what would be
+removed without writing anything.
 
 ## `pyspace lock [--upgrade]`
 

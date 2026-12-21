@@ -77,7 +77,7 @@ pub async fn publish_cmd(args: &PublishArgs) -> Result<()> {
                 a.version,
                 a.filetype,
                 a.pyversion,
-                &a.sha256[..12]
+                a.sha256.get(..12).unwrap_or(&a.sha256)
             );
         }
         return Ok(());

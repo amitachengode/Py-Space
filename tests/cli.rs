@@ -272,3 +272,70 @@ fn sync_dry_run_does_not_create_venv_or_gitignore() {
     assert!(!dir.path().join(".venv").exists());
     assert!(!dir.path().join(".gitignore").exists());
 }
+
+#[test]
+fn init_creates_managed_gitignore_in_git_repo() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    let out = pyspace()
+        .args(["init", "git-proj"])
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .env_remove("PYSPACE_NO_GITIGNORE")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+    assert!(gitignore.contains("managed by pyspace"));
+    assert!(gitignore.contains(".venv/"));
+}
+
+#[test]
+fn add_and_remove_dry_runs_do_not_create_venv() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let out = pyspace()
+        .args(["init", "dry-proj"])
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = pyspace()
+        .args(["add", "demo", "--dry-run"])
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("would add"));
+    assert!(!dir.path().join(".venv").exists());
+
+    let out = pyspace()
+        .args(["remove", "not-present"])
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not found in manifest"));
+    assert!(!dir.path().join(".venv").exists());
+}

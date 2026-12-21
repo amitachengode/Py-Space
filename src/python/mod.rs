@@ -216,8 +216,14 @@ pub fn explain(
     }
 
     // Default: prefer CPython, then highest version.
-    let mut sorted = interpreters;
-    sorted.sort_by(|a, b| {
+    let found = best_default(interpreters).ok_or(PythonError::NotFound)?;
+    Ok((found, "default (highest CPython)".to_string()))
+}
+
+/// Pick the default interpreter: CPython before other implementations,
+/// then the highest version, with path as a deterministic tie-breaker.
+fn best_default(mut interpreters: Vec<Interpreter>) -> Option<Interpreter> {
+    interpreters.sort_by(|a, b| {
         let a_cpython = a.implementation == "cpython";
         let b_cpython = b.implementation == "cpython";
         b_cpython
@@ -225,8 +231,7 @@ pub fn explain(
             .then(b.version.cmp(&a.version))
             .then(a.path.cmp(&b.path))
     });
-    let found = sorted.pop().ok_or(PythonError::NotFound)?;
-    Ok((found, "default (highest CPython)".to_string()))
+    interpreters.into_iter().next()
 }
 
 fn match_spec(interpreters: &[Interpreter], spec: &str) -> Option<Interpreter> {
@@ -318,5 +323,41 @@ mod tests {
         assert!(match_spec(&fake, "3.11.9.4").is_none());
         assert!(match_spec(&fake, "3.11.x").is_none());
         assert!(match_spec(&fake, "3.11.").is_none());
+    }
+
+    #[test]
+    fn best_default_prefers_highest_cpython() {
+        let fake = vec![
+            Interpreter {
+                path: PathBuf::from("/usr/bin/pypy3"),
+                version: Version {
+                    major: 3,
+                    minor: 13,
+                    patch: 0,
+                },
+                implementation: "pypy".into(),
+            },
+            Interpreter {
+                path: PathBuf::from("/usr/bin/python3.11"),
+                version: Version {
+                    major: 3,
+                    minor: 11,
+                    patch: 9,
+                },
+                implementation: "cpython".into(),
+            },
+            Interpreter {
+                path: PathBuf::from("/usr/bin/python3.12"),
+                version: Version {
+                    major: 3,
+                    minor: 12,
+                    patch: 3,
+                },
+                implementation: "cpython".into(),
+            },
+        ];
+        let best = best_default(fake).unwrap();
+        assert_eq!(best.path, PathBuf::from("/usr/bin/python3.12"));
+        assert_eq!(best.version.minor, 12);
     }
 }

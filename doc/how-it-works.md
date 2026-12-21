@@ -28,7 +28,8 @@ Python install dir, and in pyspace's managed dir
 (`~/.local/share/pyspace/python`, populated by `pyspace python install`).
 Each is queried with `sys.implementation` / `version_info`. Selection
 precedence: explicit spec (`--python` or `[tool.pyspace] python`) →
-`PYSPACE_PYTHON` → `.python-version` → CPython / highest version.
+`PYSPACE_PYTHON` → `.python-version` → highest-versioned CPython (then
+highest-versioned interpreter).
 
 ## Resolution
 
@@ -36,9 +37,10 @@ precedence: explicit spec (`--python` or `[tool.pyspace] python`) →
 resolves against the PyPI JSON API with a simple-index HTML fallback for
 indexes/mirrors (`PYPI_INDEX_URL`). For each requirement it picks the
 newest version satisfying the specifier whose files support the target
-`requires-python`, evaluates environment markers, and walks
-`Requires-Dist` transitively. Result: a deterministic pin set written to
-`pyspace.lock`.
+`requires-python`, evaluates environment markers (including extras such as
+`Requires-Dist: dep; extra == "foo"`), and walks `Requires-Dist`
+transitively; dependency cycles are resolved without recursing forever.
+Result: a deterministic pin set written to `pyspace.lock`.
 
 URL requirements (`name @ file:...`, `name @ git+...`) are split out
 before index resolution (`src/source.rs`): path deps read
@@ -79,8 +81,10 @@ whose `{name}-{version}.dist-info` already exists in site-packages,
 downloads the rest hash-verified into the wheel cache with a progress
 bar, and extracts them into `.venv/lib/pythonX.Y/site-packages`
 — including `.data/{scheme}` routing and console scripts generated from
-`entry_points.txt` into `.venv/bin`. Afterwards, anything in
-site-packages not present in the lockfile is uninstalled. Packages with a
+`entry_points.txt` into `.venv/bin` (dotted attributes like
+`pkg.mod:Class.method` are supported). Afterwards, anything in
+site-packages not present in the lockfile is uninstalled, including console
+scripts declared in removed packages' `entry_points.txt`. Packages with a
 `[package.source]` table skip the installed-check and are rebuilt from
 their checkout on every sync, so local edits are picked up immediately;
 index packages are skipped when `{name}-{version}.dist-info` already
@@ -91,7 +95,8 @@ exists.
 When a locked package has no compatible wheel, `sync` builds one:
 
 1. Download and unpack the `.tar.gz`/`.zip` sdist (path traversal is
-   rejected during extraction).
+   rejected during extraction; safe relative symlinks/hard links are kept
+   and executable modes preserved).
 2. Read `[build-system]` from its `pyproject.toml` — `requires`,
    `build-backend`, `backend-path`. Absent tables fall back to the PEP 517
    legacy defaults (`setuptools.build_meta:__legacy__`).
@@ -100,8 +105,8 @@ When a locked package has no compatible wheel, `sync` builds one:
    builds via `.complete` markers).
 4. Run the project interpreter on an embedded PEP 517 driver script that
    calls `build_wheel()` and returns the wheel filename.
-5. Cache the built wheel (with a `.built` marker keyed to the sdist) and
-   install it like any other wheel.
+5. Cache the built wheel (with a `.built` marker keyed to the sdist and the
+   target interpreter/platform) and install it like any other wheel.
 
 Backend stderr (last ~15 lines) is surfaced on failure.
 

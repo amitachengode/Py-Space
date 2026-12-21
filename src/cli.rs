@@ -69,7 +69,7 @@ pub struct AddArgs {
     #[arg(long)]
     pub dev: bool,
     /// Show what would change without editing the manifest or lockfile
-    /// (may still create .venv or clone git dependencies)
+    /// (may still clone git dependencies to read their metadata)
     #[arg(long)]
     pub dry_run: bool,
     /// Skip automatic .gitignore rule updates for this invocation

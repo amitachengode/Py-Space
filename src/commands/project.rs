@@ -88,7 +88,6 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
     let req: pep508_rs::Requirement = pep508_rs::Requirement::parse(&package_arg, &cwd)
         .map_err(|e| anyhow::anyhow!("invalid requirement: {e}"))?;
     let python_spec = project::load(&cwd)?.pyspace.python.clone();
-    ensure_venv(&root, python_spec.as_deref())?;
     if args.dry_run {
         println!(
             "would add `{}` ({}) to {}",
@@ -106,6 +105,7 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
         }
         return Ok(());
     }
+    ensure_venv(&root, python_spec.as_deref())?;
     // Snapshot the manifest so a failed lock/sync can roll the edit
     // back without touching pre-existing entries for the same
     // package (remove_dependency would delete those too).
@@ -180,13 +180,13 @@ pub(crate) async fn remove(args: &cli::RemoveArgs) -> Result<()> {
         }
         return Ok(());
     }
-    let python_spec = project::load(&cwd)?.pyspace.python.clone();
-    ensure_venv(&root, python_spec.as_deref())?;
     let removed = project::remove_dependency(&root, &args.package)?;
     if removed == 0 {
         println!("`{}` not found in manifest", args.package);
         return Ok(());
     }
+    let python_spec = project::load(&cwd)?.pyspace.python.clone();
+    ensure_venv(&root, python_spec.as_deref())?;
     println!(
         "Removed `{}` ({} entr{})",
         args.package,
@@ -273,9 +273,12 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
             .package
             .iter()
             .filter(|p| {
-                site_packages
-                    .as_ref()
-                    .is_none_or(|sp| !install::is_installed(sp, &p.name, &p.version))
+                // Path/git sources are rebuilt on every real sync, so they
+                // are never "already up to date".
+                p.source.is_some()
+                    || site_packages
+                        .as_ref()
+                        .is_none_or(|sp| !install::is_installed(sp, &p.name, &p.version))
             })
             .collect();
         if pending.is_empty() {
@@ -372,6 +375,9 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
                     .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?
             }
         };
+        // Uninstall any previous version of this package first so stale
+        // dist-info dirs, files, and console scripts don't linger.
+        let _ = install::uninstall(&site_packages, &venv_bin, &pkg.name)?;
         install::install_wheel(&wheel, &site_packages, &venv_bin)
             .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
         if let Some(pb) = &pkg_pb {

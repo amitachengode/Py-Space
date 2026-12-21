@@ -341,18 +341,37 @@ fn registry_base_url() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_REGISTRY_BASE.to_string());
-    let trimmed = raw.trim().trim_end_matches('/').to_string();
-    // Safety: only allow https remote registries (or http localhost for tests).
-    if trimmed.starts_with("https://") {
-        return trimmed;
+    // Safety: only allow https remote registries (or http on loopback for tests).
+    validate_registry_base(&raw).unwrap_or_else(|| DEFAULT_REGISTRY_BASE.to_string())
+}
+
+/// Accept HTTPS registry URLs, plus plain HTTP only when the host is an
+/// actual loopback address (not merely a string prefix like
+/// `localhost.example.com`).
+fn validate_registry_base(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
     }
-    if trimmed.starts_with("http://127.0.0.1")
-        || trimmed.starts_with("http://localhost")
-        || trimmed.starts_with("http://[::1]")
-    {
-        return trimmed;
+    let url = reqwest::Url::parse(trimmed).ok()?;
+    match url.scheme() {
+        "https" => Some(trimmed.to_string()),
+        "http" => {
+            if !url.username().is_empty() || url.password().is_some() {
+                return None;
+            }
+            let host = url.host_str()?;
+            let loopback = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .is_some_and(|ip| ip.is_loopback());
+            loopback.then(|| trimmed.to_string())
+        }
+        _ => None,
     }
-    DEFAULT_REGISTRY_BASE.to_string()
 }
 
 fn ttl() -> Duration {
@@ -555,6 +574,31 @@ mod tests {
             strip_specifier("  requests ~= 2.0 ; python_version>'3'"),
             "requests"
         );
+    }
+
+    #[test]
+    fn registry_base_rejects_spoofed_loopback_hosts() {
+        assert_eq!(
+            validate_registry_base("https://registry.example/base/"),
+            Some("https://registry.example/base".to_string())
+        );
+        for ok in [
+            "http://localhost:8080",
+            "http://127.0.0.1:9000",
+            "http://[::1]:8000",
+        ] {
+            assert_eq!(validate_registry_base(ok), Some(ok.to_string()));
+        }
+        for bad in [
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://10.0.0.1",
+            "http://example.com",
+            "ftp://localhost",
+            "not a url",
+        ] {
+            assert_eq!(validate_registry_base(bad), None, "should reject {bad}");
+        }
     }
 
     #[test]

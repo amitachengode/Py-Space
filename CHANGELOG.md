@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Registry and publish repository URL validation only accepts real loopback
+  hosts (`localhost`, loopback IPs) for plain HTTP, rejecting prefix-spoofed
+  domains and URLs with embedded credentials
+- Cache metadata filenames are sanitized against path traversal, cache clean
+  refuses ancestors of `$HOME`/the current directory, and package/version
+  URL path segments are percent-encoded
+- sdist tar extraction rejects escaping symlinks/hard links and skips unsafe
+  entry types, while preserving executable file modes and handling safe
+  relative links
+- Failed package downloads remove partial/corrupt files (including
+  `pyspace python install`), so a retry never reuses a truncated artifact
+
+### Fixed
+
+- `pyspace python`/`which` default interpreter selection now picks the
+  highest-versioned CPython instead of the lowest one
+- Resolver now evaluates extras markers (`Requires-Dist: dep; extra == ...`)
+  when a package is requested with extras, and handles dependency cycles
+  without infinite recursion or dropping the cycle edge
+- `add --dry-run` no longer creates `.venv` or updates `.gitignore`, and
+  `remove` of a missing package no longer creates `.venv`
+- `.gitignore` management is enabled by default again for projects without
+  explicit `[tool.pyspace.gitignore]` settings (default `enabled`,
+  `create_if_missing`, and `auto_update` were accidentally false)
+- `sync --dry-run` now reports path/git source packages as pending, matching
+  real sync behavior (sources are always rebuilt)
+- `sync` uninstalls a previous version of a package before installing the
+  new one, and uninstall no longer removes packages whose names share a
+  prefix (e.g. removing `foo` no longer removes `foo-bar`)
+- Console-script entry points with dotted attributes (e.g.
+  `pkg.mod:Class.method`) generate valid wrappers, and `uninstall` removes
+  scripts declared in `entry_points.txt`
+- Distribution selection no longer falls back to an incompatible wheel when
+  no compatible wheel or sdist is available
+- Partial build environments are cleaned before rebuilding, and built-wheel
+  cache keys now include the target interpreter/platform
+- Simple-index version parsing handles wheels with build tags
+- `requirement_name` parses direct references (`name @ file://...`) and tabs
+  correctly
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

@@ -228,6 +228,10 @@ impl PyPiClient {
         let Some(api) = &self.json_api else {
             return Ok(None);
         };
+        let norm = normalize_name(name);
+        if norm.is_empty() {
+            return Err(PyPiError::NotFound(name.to_string()));
+        }
         let key = format!("{name}@{version}");
         if let Some(dir) = &self.metadata_cache
             && crate::cache::metadata_fresh_in(dir, &key)
@@ -236,7 +240,11 @@ impl PyPiClient {
         {
             return Ok(Some(extract_requires_dist(&v)));
         }
-        let url = format!("{api}/{name}/{version}/json");
+        let url = format!(
+            "{api}/{}/{}/json",
+            encode_path_segment(&norm),
+            encode_path_segment(version)
+        );
         let resp = self.get(&url).await?;
         let text = resp.text().await?;
         if let Some(dir) = &self.metadata_cache {
@@ -257,7 +265,11 @@ impl PyPiClient {
             return Ok(json_response_to_metadata(resp));
         }
 
-        let url = format!("{api}/{name}/json");
+        let norm = normalize_name(name);
+        if norm.is_empty() {
+            return Err(PyPiError::NotFound(name.to_string()));
+        }
+        let url = format!("{api}/{}/json", encode_path_segment(&norm));
         let resp = self.get(&url).await?;
         let text = resp.text().await?;
         if let Some(dir) = &self.metadata_cache {
@@ -270,7 +282,10 @@ impl PyPiClient {
 
     async fn fetch_simple(&self, name: &str) -> Result<PackageMetadata, PyPiError> {
         let norm = normalize_name(name);
-        let url = format!("{}/{}", self.index_url, norm);
+        if norm.is_empty() {
+            return Err(PyPiError::NotFound(name.to_string()));
+        }
+        let url = format!("{}/{}", self.index_url, encode_path_segment(&norm));
         let resp = self.get(&url).await?;
         let html = resp.text().await?;
         parse_simple_index(&html, &norm, &format!("{url}/"))
@@ -299,28 +314,40 @@ impl PyPiClient {
         });
         let mut downloaded = 0u64;
 
-        while let Some(chunk) = resp.chunk().await? {
-            if let Some(h) = hasher.as_mut() {
-                use sha2::Digest;
-                h.update(&chunk);
+        let streamed: Result<(), PyPiError> = async {
+            while let Some(chunk) = resp.chunk().await? {
+                if let Some(h) = hasher.as_mut() {
+                    use sha2::Digest;
+                    h.update(&chunk);
+                }
+                tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await?;
+                downloaded += chunk.len() as u64;
+                pb.set_position(downloaded);
             }
-            tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await?;
-            downloaded += chunk.len() as u64;
-            pb.set_position(downloaded);
+            Ok(())
         }
+        .await;
+        if let Err(e) = streamed {
+            drop(out);
+            pb.finish_and_clear();
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(e);
+        }
+        drop(out);
         pb.finish_and_clear();
-        println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
 
         if let (Some(expected), Some(h)) = (&file.sha256, hasher) {
             use sha2::Digest;
             let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
             if actual != *expected {
+                let _ = tokio::fs::remove_file(dest).await;
                 return Err(PyPiError::Parse(
                     file.filename.clone(),
                     format!("sha256 mismatch: expected {expected}, got {actual}"),
                 ));
             }
         }
+        println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
         Ok(downloaded)
     }
 }
@@ -580,15 +607,31 @@ fn extract_version(filename: &str, name: &str) -> Option<String> {
     // heuristic: version is everything up to the final two '-' segments for
     // wheels (pyver-abi-plat) or first '-' for sdists.
     if filename.ends_with(".whl") {
-        // Wheel filenames end with {pyver}-{abi}-{plat} — three segments.
+        // Wheel filenames end with {pyver}-{abi}-{plat} — three segments,
+        // optionally preceded by a build tag. The version itself is the
+        // first segment (normalized versions never contain '-').
         let parts: Vec<&str> = rest.split('-').collect();
         if parts.len() >= 4 {
-            return Some(parts[..parts.len() - 3].join("-"));
+            return Some(parts[0].to_string());
         }
         None
     } else {
         rest.split('-').next().map(|s| s.to_string())
     }
+}
+
+/// Percent-encode a single URL path segment so package/version strings
+/// cannot inject extra path components.
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn resolve_url(href: &str, page_url: &str) -> String {
@@ -713,6 +756,10 @@ mod tests {
             )
             .as_deref(),
             Some("4.12.2")
+        );
+        assert_eq!(
+            extract_version("demo-1.0-1-py3-none-any.whl", "demo").as_deref(),
+            Some("1.0")
         );
     }
 

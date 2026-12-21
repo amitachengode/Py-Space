@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use pep440_rs::{Version, VersionSpecifiers};
 use pep508_rs::marker::MarkerEnvironment;
-use pep508_rs::{Requirement, VersionOrUrl};
+use pep508_rs::{ExtraName, Requirement, VersionOrUrl};
 use thiserror::Error;
 
 use crate::pypi::{DistFile, MetadataSource, PackageMetadata, PyPiError};
@@ -229,6 +229,9 @@ struct ResolveState<'a, 'b, M: MetadataSource + ?Sized> {
     python: &'b crate::python::Version,
     env: &'b MarkerEnvironment,
     chosen: BTreeMap<String, ResolvedPackage>,
+    /// Extras already expanded for each chosen package, so requesting the
+    /// same package again with additional extras pulls in only the new deps.
+    active_extras: BTreeMap<String, Vec<ExtraName>>,
     meta_cache: BTreeMap<String, PackageMetadata>,
 }
 
@@ -243,17 +246,24 @@ where
     M: MetadataSource + ?Sized + Sync + Send,
 {
     let env = marker_env(python);
+    // Top-level requirements are evaluated with no active extras; transitive
+    // requirements are filtered against the parent package's extras before
+    // they are queued.
+    let mut queue: Vec<Requirement> = requirements
+        .iter()
+        .map(|r| parse_req(r))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|r| r.evaluate_markers(&env, &[]))
+        .collect();
     let mut state = ResolveState {
         source,
         python,
         env: &env,
         chosen: BTreeMap::new(),
+        active_extras: BTreeMap::new(),
         meta_cache: BTreeMap::new(),
     };
-    let mut queue: Vec<Requirement> = requirements
-        .iter()
-        .map(|r| parse_req(r))
-        .collect::<Result<_, _>>()?;
     resolve_queue(&mut state, &mut queue).await?;
     Ok(Resolution {
         packages: state.chosen,
@@ -272,22 +282,42 @@ where
             if matches!(req.version_or_url, Some(VersionOrUrl::Url(_))) {
                 return Err(ResolveError::UrlRequirement(req.to_string()));
             }
-            // Markers are evaluated with the requiring package's extras
-            // already bound by the caller pushing filtered deps — here we
-            // evaluate the requirement's own marker in the target env.
-            if !req.evaluate_markers(state.env, &req.extras) {
-                continue;
-            }
-
             let name = req_name(&req);
-            if let Some(existing) = state.chosen.get(&name) {
-                if specifier_matches(&req, &existing.version) {
-                    continue;
+            if let Some((version, raw_deps)) = state
+                .chosen
+                .get(&name)
+                .map(|p| (p.version.clone(), p.requires_dist.clone()))
+            {
+                if !specifier_matches(&req, &version) {
+                    return Err(ResolveError::Conflict(
+                        name,
+                        format!("already pinned to {version}"),
+                    ));
                 }
-                return Err(ResolveError::Conflict(
-                    name,
-                    format!("already pinned to {}", existing.version),
-                ));
+                // A later requirement may ask for extras on an already
+                // chosen package — resolve just the newly enabled deps.
+                if !req.extras.is_empty() {
+                    let known = state.active_extras.get(&name).cloned().unwrap_or_default();
+                    let new_extras: Vec<ExtraName> = req
+                        .extras
+                        .iter()
+                        .filter(|e| !known.contains(e))
+                        .cloned()
+                        .collect();
+                    if !new_extras.is_empty() {
+                        state
+                            .active_extras
+                            .entry(name.clone())
+                            .or_default()
+                            .extend(new_extras.iter().cloned());
+                        let deps: Vec<Requirement> = parse_deps(&raw_deps)
+                            .into_iter()
+                            .filter(|d| d.evaluate_markers(state.env, &new_extras))
+                            .collect();
+                        queue.extend(deps);
+                    }
+                }
+                continue;
             }
 
             let versions = candidate_versions(state, &req).await?;
@@ -308,7 +338,25 @@ where
             for version in versions {
                 let meta = get_meta(state, &name).await?;
                 let raw_deps = raw_deps_of(state.source, &meta, &name, &version).await?;
-                let snapshot = state.chosen.clone();
+                let snapshot_chosen = state.chosen.clone();
+                let snapshot_extras = state.active_extras.clone();
+                // Insert provisionally before resolving dependencies so a
+                // dependency cycle back to this package terminates instead
+                // of recursing forever.
+                state.chosen.insert(
+                    name.clone(),
+                    ResolvedPackage {
+                        version: version.clone(),
+                        files: meta.releases.get(&version).cloned().unwrap_or_default(),
+                        requires_dist: raw_deps.clone(),
+                        source: None,
+                    },
+                );
+                if !parent_extras.is_empty() {
+                    state
+                        .active_extras
+                        .insert(name.clone(), parent_extras.clone());
+                }
                 let mut sub_queue: Vec<Requirement> = parse_deps(&raw_deps)
                     .into_iter()
                     .filter(|d| d.evaluate_markers(state.env, &parent_extras))
@@ -316,20 +364,12 @@ where
 
                 match resolve_queue(state, &mut sub_queue).await {
                     Ok(()) => {
-                        state.chosen.insert(
-                            name.clone(),
-                            ResolvedPackage {
-                                version: version.clone(),
-                                files: meta.releases.get(&version).cloned().unwrap_or_default(),
-                                requires_dist: raw_deps,
-                                source: None,
-                            },
-                        );
                         pinned = true;
                         break;
                     }
                     Err(e) => {
-                        state.chosen = snapshot; // backtrack
+                        state.chosen = snapshot_chosen; // backtrack
+                        state.active_extras = snapshot_extras;
                         last_err = Some(e);
                     }
                 }
@@ -443,6 +483,34 @@ mod tests {
             err,
             ResolveError::Conflict(..) | ResolveError::NoCandidate(..)
         ));
+    }
+
+    #[tokio::test]
+    async fn resolves_extras_dependencies() {
+        let mut src = MockSource::new();
+        src.add("dep", &[("1.0", &[])]);
+        src.add(
+            "pkg",
+            &[(
+                "1.0",
+                &["base", "dep; extra == 'cli'", "missing; extra == 'other'"],
+            )],
+        );
+        src.add("base", &[("1.0", &[])]);
+        let res = resolve(&src, &["pkg[cli]".into()], &py()).await.unwrap();
+        assert!(res.packages.contains_key("dep"));
+        assert!(res.packages.contains_key("base"));
+        assert!(!res.packages.contains_key("missing"));
+    }
+
+    #[tokio::test]
+    async fn handles_dependency_cycles() {
+        let mut src = MockSource::new();
+        src.add("a", &[("1.0", &["b"])]);
+        src.add("b", &[("1.0", &["a"])]);
+        let res = resolve(&src, &["a".into()], &py()).await.unwrap();
+        assert_eq!(res.packages["a"].version, "1.0");
+        assert_eq!(res.packages["b"].version, "1.0");
     }
 
     #[tokio::test]

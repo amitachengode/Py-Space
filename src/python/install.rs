@@ -141,15 +141,26 @@ async fn download_file(url: &str, dest: &Path, label: &str) -> Result<(), Python
         source: e,
     })?;
     let mut downloaded = 0u64;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| PythonError::Download(e.to_string()))?
-    {
-        std::io::Write::write_all(&mut out, &chunk).map_err(|e| PythonError::Io {
-            path: dest.to_path_buf(),
-            source: e,
-        })?;
+    loop {
+        let chunk = match resp.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(e) => {
+                drop(out);
+                pb.finish_and_clear();
+                let _ = std::fs::remove_file(dest);
+                return Err(PythonError::Download(e.to_string()));
+            }
+        };
+        if let Err(e) = std::io::Write::write_all(&mut out, &chunk) {
+            drop(out);
+            pb.finish_and_clear();
+            let _ = std::fs::remove_file(dest);
+            return Err(PythonError::Io {
+                path: dest.to_path_buf(),
+                source: e,
+            });
+        }
         downloaded += chunk.len() as u64;
         pb.set_position(downloaded);
     }
@@ -289,12 +300,14 @@ pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
             source: e,
         })?;
     }
-    std::fs::create_dir_all(&stage).map_err(|e| PythonError::Io {
-        path: stage.clone(),
-        source: e,
-    })?;
-    extract_archive(&tmp, &stage)?;
+    let extracted = std::fs::create_dir_all(&stage)
+        .map_err(|e| PythonError::Io {
+            path: stage.clone(),
+            source: e,
+        })
+        .and_then(|_| extract_archive(&tmp, &stage));
     let _ = std::fs::remove_file(&tmp);
+    extracted?;
 
     if dest_dir.exists() {
         std::fs::remove_dir_all(&dest_dir).map_err(|e| PythonError::Io {

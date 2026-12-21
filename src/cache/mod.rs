@@ -51,7 +51,28 @@ pub fn metadata_dir() -> PathBuf {
 
 /// Metadata cache file for a normalized package name under `dir`.
 pub fn metadata_path_in(dir: &std::path::Path, name: &str) -> PathBuf {
-    dir.join(format!("{}.json", crate::pypi::normalize_name(name)))
+    dir.join(format!("{}.json", cache_key(name)))
+}
+
+/// Turn an arbitrary package/version identifier into a single safe filename
+/// component. Normalization alone does not strip `/` or `..`, so a hostile
+/// index release name could otherwise escape the metadata cache directory.
+fn cache_key(name: &str) -> String {
+    let normalized = crate::pypi::normalize_name(name);
+    let mut key: String = normalized
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if key.is_empty() || key.chars().all(|c| c == '.') {
+        key = "_".to_string();
+    }
+    key
 }
 
 /// Is the cached metadata for `name` fresh (younger than TTL)?
@@ -113,13 +134,26 @@ pub fn clean() -> Result<u64, CacheError> {
 }
 
 /// Refuse to recursively delete obviously dangerous roots that a mistyped
-/// `PYSPACE_CACHE_DIR` could point at.
+/// `PYSPACE_CACHE_DIR` could point at, including ancestors of HOME or the
+/// current working directory.
 fn unsafe_to_delete(path: &std::path::Path) -> bool {
-    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    resolved.parent().is_none()
-        || std::env::var_os("HOME")
-            .is_some_and(|home| std::path::Path::new(&home) == resolved.as_path())
-        || std::env::current_dir().is_ok_and(|cwd| cwd == resolved)
+    if path.as_os_str().is_empty() {
+        return true;
+    }
+    let resolved = path.canonicalize().unwrap_or_else(|_| {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    });
+    if resolved.parent().is_none() {
+        return true;
+    }
+    let covers = |protected: PathBuf| {
+        let protected = protected.canonicalize().unwrap_or(protected);
+        protected == resolved || protected.starts_with(&resolved)
+    };
+    std::env::var_os("HOME").is_some_and(|home| covers(PathBuf::from(home)))
+        || std::env::current_dir().is_ok_and(covers)
 }
 
 fn dir_size(path: &std::path::Path) -> std::io::Result<u64> {
@@ -136,7 +170,7 @@ fn dir_size(path: &std::path::Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-/// (wheel count, metadata count, total bytes) for `pyspace cache status`-style output.
+/// (wheel count, total entry count, total bytes) for `pyspace cache status`-style output.
 pub fn stats() -> (usize, usize, u64) {
     let count = |dir: &std::path::Path, ext: Option<&str>| -> (usize, u64) {
         let mut n = 0;
@@ -183,10 +217,34 @@ mod tests {
     }
 
     #[test]
+    fn metadata_path_sanitizes_traversal_names() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["../../etc/passwd", "..", "", "a/b/c", "..\\..\\x"] {
+            let path = metadata_path_in(dir.path(), name);
+            assert_eq!(
+                path.parent(),
+                Some(dir.path()),
+                "path escaped cache dir for {name:?}: {path:?}"
+            );
+        }
+        write_metadata_in(dir.path(), "../../etc/passwd", "{}").unwrap();
+        assert!(
+            read_metadata_in(dir.path(), "../../etc/passwd")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
     fn unsafe_to_delete_guards_dangerous_roots() {
         assert!(unsafe_to_delete(std::path::Path::new("/")));
         assert!(unsafe_to_delete(std::path::Path::new("")));
         let dir = tempfile::tempdir().unwrap();
         assert!(!unsafe_to_delete(dir.path()));
+        let cwd = std::env::current_dir().unwrap();
+        assert!(unsafe_to_delete(&cwd));
+        if let Some(parent) = cwd.parent() {
+            assert!(unsafe_to_delete(parent));
+        }
     }
 }

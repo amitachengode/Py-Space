@@ -26,7 +26,7 @@ pub enum ProjectError {
 }
 
 /// `[tool.pyspace.gitignore]` config (new schema) or legacy array.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct GitignoreConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -48,6 +48,19 @@ pub struct GitignoreConfig {
 
 fn default_true() -> bool {
     true
+}
+
+impl Default for GitignoreConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            create_if_missing: true,
+            auto_update: true,
+            ignore_packages: Vec::new(),
+            custom: std::collections::BTreeMap::new(),
+            patterns: Vec::new(),
+        }
+    }
 }
 
 /// Accept either legacy array form:
@@ -285,7 +298,8 @@ fn toml_basic_string(value: &str) -> String {
 /// (`requests[security]>=2.0; python_version>"3.8"` -> `requests`).
 pub fn requirement_name(spec: &str) -> String {
     let head = spec
-        .split([';', '[', ' ', '<', '>', '=', '!', '~'])
+        .trim()
+        .split([';', '[', ' ', '\t', '<', '>', '=', '!', '~', '@'])
         .next()
         .unwrap_or("");
     crate::pypi::normalize_name(head)
@@ -582,6 +596,17 @@ dev-dependencies = ["ruff"]
     }
 
     #[test]
+    fn default_gitignore_config_enables_management() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), "proj", "3.12").unwrap();
+        let p = parse(dir.path()).unwrap();
+        let cfg = p.pyspace.gitignore.config();
+        assert!(cfg.enabled);
+        assert!(cfg.create_if_missing);
+        assert!(cfg.auto_update);
+    }
+
+    #[test]
     fn requirement_name_extracts() {
         assert_eq!(requirement_name("requests"), "requests");
         assert_eq!(requirement_name("requests[security]>=2.0"), "requests");
@@ -590,6 +615,9 @@ dev-dependencies = ["ruff"]
             "flask"
         );
         assert_eq!(requirement_name("zope.interface"), "zope-interface");
+        assert_eq!(requirement_name("demo @ file:///tmp/demo"), "demo");
+        assert_eq!(requirement_name("demo@file:///tmp/demo"), "demo");
+        assert_eq!(requirement_name("demo[cli]\t>=1.0"), "demo");
     }
 
     #[test]

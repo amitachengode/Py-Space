@@ -37,7 +37,7 @@ pub fn site_packages(venv_root: &Path) -> Result<PathBuf, InstallError> {
 }
 
 /// Pick the best distribution file for installation: the first wheel
-/// compatible with the target interpreter, then an sdist, then anything.
+/// compatible with the target interpreter, then an sdist.
 pub fn select_dist<'a>(
     files: &'a [DistFile],
     interpreter: &crate::python::Interpreter,
@@ -46,7 +46,6 @@ pub fn select_dist<'a>(
         .iter()
         .find(|f| f.packagetype == "bdist_wheel" && wheel_supported(&f.filename, interpreter))
         .or_else(|| files.iter().find(|f| f.packagetype == "sdist"))
-        .or_else(|| files.first())
 }
 
 /// Wheel filename tag check: `{dist}-{version}(-{build})?-{pytag}-{abitag}-{plattag}`.
@@ -261,18 +260,19 @@ pub fn install_wheel(
     Ok(dist_info)
 }
 
-/// Parse `{dist}.dist-info/entry_points.txt` `[console_scripts]` and write
-/// executable wrappers into `venv_bin`.
-fn generate_entry_points(
-    site_packages: &Path,
-    dist_info: &str,
-    venv_bin: &Path,
-) -> std::io::Result<()> {
-    let ep_path = site_packages.join(dist_info).join("entry_points.txt");
-    let Ok(text) = std::fs::read_to_string(&ep_path) else {
-        return Ok(()); // no entry points — fine
-    };
+/// One validated `[console_scripts]` entry from `entry_points.txt`.
+struct EntryPoint {
+    name: String,
+    module: String,
+    /// Dotted attribute path within `module`, if present.
+    func: Option<String>,
+}
 
+/// Parse and validate `[console_scripts]` entries. Invalid script names or
+/// module/attribute paths are skipped so a crafted wheel can't inject code
+/// or escape `venv/bin`.
+fn parse_console_scripts(text: &str) -> Vec<EntryPoint> {
+    let mut entries = Vec::new();
     let mut in_console_scripts = false;
     for line in text.lines() {
         let line = line.trim();
@@ -291,7 +291,7 @@ fn generate_entry_points(
         if !valid_script_name(name) {
             continue;
         }
-        // target: module.path:func  (func may be missing → module itself)
+        // target: module.path:func.attr  (func may be missing → module itself)
         let (module, func) = match target.split_once(':') {
             Some((m, f)) => (m.trim(), Some(f.trim())),
             None => (target, None),
@@ -302,16 +302,53 @@ fn generate_entry_points(
         {
             continue;
         }
-        let call = match func {
-            Some(f) => format!("from {module} import {f} as _ep_main\nsys.exit(_ep_main())"),
-            None => format!("import {module} as _ep_main\nsys.exit(_ep_main.main())"),
+        entries.push(EntryPoint {
+            name: name.to_string(),
+            module: module.to_string(),
+            func: func.map(str::to_string),
+        });
+    }
+    entries
+}
+
+/// Parse `{dist}.dist-info/entry_points.txt` `[console_scripts]` and write
+/// executable wrappers into `venv_bin`.
+fn generate_entry_points(
+    site_packages: &Path,
+    dist_info: &str,
+    venv_bin: &Path,
+) -> std::io::Result<()> {
+    let ep_path = site_packages.join(dist_info).join("entry_points.txt");
+    let Ok(text) = std::fs::read_to_string(&ep_path) else {
+        return Ok(()); // no entry points — fine
+    };
+
+    for ep in parse_console_scripts(&text) {
+        let call = match &ep.func {
+            Some(f) => {
+                // Traverse dotted attributes via getattr instead of emitting
+                // invalid `from module import Class.method`.
+                let mut lines = vec![
+                    format!("import {} as _ep_mod", ep.module),
+                    "_ep_main = _ep_mod".to_string(),
+                ];
+                for part in f.split('.') {
+                    lines.push(format!("_ep_main = getattr(_ep_main, '{part}')"));
+                }
+                lines.push("sys.exit(_ep_main())".to_string());
+                lines.join("\n")
+            }
+            None => format!(
+                "import {} as _ep_main\nsys.exit(_ep_main.main())",
+                ep.module
+            ),
         };
         let script = format!(
             "#!{python}\nimport sys\n{call}\n",
             python = venv_bin.join("python").display(),
             call = call
         );
-        let out = venv_bin.join(name);
+        let out = venv_bin.join(&ep.name);
         std::fs::write(&out, script)?;
         #[cfg(unix)]
         {
@@ -389,19 +426,26 @@ pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::
     let norm = crate::pypi::normalize_name(name);
     let underscore = norm.replace('-', "_");
     let mut removed = false;
+    let mut scripts: Vec<String> = Vec::new();
 
     for entry in std::fs::read_dir(site_packages)? {
         let entry = entry?;
         let fname = entry.file_name().to_string_lossy().to_string();
-        // dist-info dirs are {name}-{version}.dist-info (name may use _ or -)
+        // dist-info dirs are {name}-{version}.dist-info (name may use _ or -).
+        // Match the distribution name exactly so uninstalling `foo` does not
+        // remove `foo-bar`'s dist-info.
         let is_dist_info = fname.ends_with(".dist-info")
-            && (fname.starts_with(&format!("{norm}-"))
-                || fname.starts_with(&format!("{underscore}-"))
-                || fname.starts_with(&format!("{norm}_")));
+            && dist_info_name(&fname).is_some_and(|n| n == norm || n == underscore);
         let is_pkg_dir = entry.path().is_dir() && (fname == norm || fname == underscore);
         // Single-file modules: {name}.py / {name_underscore}.py
         let is_py_module = entry.path().is_file()
             && (fname == format!("{norm}.py") || fname == format!("{underscore}.py"));
+        if is_dist_info {
+            // Capture console script names before deleting the dist-info.
+            if let Ok(text) = std::fs::read_to_string(entry.path().join("entry_points.txt")) {
+                scripts.extend(parse_console_scripts(&text).into_iter().map(|ep| ep.name));
+            }
+        }
         if is_dist_info || is_pkg_dir || is_py_module {
             let path = entry.path();
             if path.is_dir() {
@@ -413,11 +457,12 @@ pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::
         }
     }
 
-    // Remove console scripts in venv bin matching the package name.
+    // Remove console scripts declared by the package plus any script
+    // matching the package name.
     if let Ok(rd) = std::fs::read_dir(venv_bin) {
         for entry in rd.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            if fname == norm || fname == underscore {
+            if fname == norm || fname == underscore || scripts.contains(&fname) {
                 let _ = std::fs::remove_file(entry.path());
                 removed = true;
             }
@@ -426,16 +471,34 @@ pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::
     Ok(removed)
 }
 
-/// List installed package names by scanning `.dist-info` dirs.
-/// Returns normalized names (version part stripped).
+/// Distribution name from `{name}-{version}.dist-info` (normalized), or
+/// `None` if the filename is not a dist-info directory name.
+fn dist_info_name(fname: &str) -> Option<String> {
+    let stem = fname.strip_suffix(".dist-info")?;
+    // The version starts at the last '-' followed by a digit.
+    if let Some(idx) = stem.rfind('-')
+        && stem[idx + 1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
+    {
+        return Some(crate::pypi::normalize_name(&stem[..idx]));
+    }
+    Some(crate::pypi::normalize_name(stem))
+}
+
 /// True when `site-packages` already has `{name}-{version}.dist-info`
 /// for the normalized package name. A false negative just means we
 /// reinstall — never a correctness issue.
 pub fn is_installed(site_packages: &Path, name: &str, version: &str) -> bool {
-    let norm = crate::pypi::normalize_name(name).replace('-', "_");
+    let norm = crate::pypi::normalize_name(name);
+    let underscore = norm.replace('-', "_");
     site_packages
-        .join(format!("{norm}-{version}.dist-info"))
+        .join(format!("{underscore}-{version}.dist-info"))
         .is_dir()
+        || site_packages
+            .join(format!("{norm}-{version}.dist-info"))
+            .is_dir()
 }
 
 pub fn installed_packages(site_packages: &Path) -> std::io::Result<Vec<String>> {
@@ -571,6 +634,18 @@ mod tests {
     }
 
     #[test]
+    fn select_dist_returns_none_without_compatible_file() {
+        let files = vec![DistFile {
+            filename: "a-1-cp312-cp312-macosx_11_0_arm64.whl".into(),
+            url: String::new(),
+            sha256: None,
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        }];
+        assert!(select_dist(&files, &interp()).is_none());
+    }
+
+    #[test]
     fn routes_wheel_paths() {
         assert_eq!(
             route_path("foo/__init__.py").0.as_deref(),
@@ -642,6 +717,52 @@ mod tests {
         assert!(!dir.path().join("escape.py").exists());
         assert!(!dir.path().join("escape2.py").exists());
         assert!(!site.join("../escape.py").exists());
+    }
+
+    #[test]
+    fn uninstall_does_not_remove_prefix_named_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site-packages");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(site.join("foo-1.0.dist-info")).unwrap();
+        std::fs::create_dir_all(site.join("foo_bar-1.0.dist-info")).unwrap();
+        std::fs::create_dir_all(site.join("foo")).unwrap();
+        std::fs::create_dir_all(site.join("foo_bar")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        assert!(uninstall(&site, &bin, "foo").unwrap());
+        assert!(!site.join("foo-1.0.dist-info").exists());
+        assert!(!site.join("foo").exists());
+        assert!(site.join("foo_bar-1.0.dist-info").exists());
+        assert!(site.join("foo_bar").exists());
+    }
+
+    #[test]
+    fn console_scripts_support_dotted_attributes_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site-packages");
+        let bin = dir.path().join("bin");
+        let dist_info = site.join("demo-1.0.dist-info");
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            dist_info.join("entry_points.txt"),
+            "[console_scripts]\ndemo-cli = demo.cli:Runner.main\nplain = demo.cli:run\n",
+        )
+        .unwrap();
+        generate_entry_points(&site, "demo-1.0.dist-info", &bin).unwrap();
+        let script = std::fs::read_to_string(bin.join("demo-cli")).unwrap();
+        assert!(!script.contains("from demo.cli import Runner.main"));
+        assert!(script.contains("getattr(_ep_main, 'Runner')"));
+        assert!(script.contains("getattr(_ep_main, 'main')"));
+        assert!(bin.join("plain").exists());
+
+        // Uninstall removes declared scripts, not just a script named after
+        // the package.
+        std::fs::write(site.join("demo.py"), "X = 1\n").unwrap();
+        assert!(uninstall(&site, &bin, "demo").unwrap());
+        assert!(!dist_info.exists());
+        assert!(!bin.join("demo-cli").exists());
+        assert!(!bin.join("plain").exists());
     }
 
     #[test]
