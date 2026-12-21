@@ -42,7 +42,8 @@ pyspace build && PYPI_TOKEN=... pyspace publish
 | `pyspace add <pkg>` | Add a dependency, lock, and sync |
 | `pyspace remove <pkg>` | Remove a dependency, re-lock, and sync |
 | `pyspace sync [--dry-run] [--locked]` | Install locked dependencies into `.venv` |
-| `pyspace run [cmd]` | Run a command, or `src/main.py` with no args |
+| `pyspace run [--with <pkg>]... [cmd]` | Run a command in `.venv`, `src/main.py` with no args, or a cached ephemeral env with `--with`/PEP 723 scripts |
+| `pyspace tool run <pkg> [args...]` | Run an isolated CLI tool from a cached ephemeral env |
 | `pyspace venv [--python <spec>] [--clear]` | Create the project virtualenv |
 | `pyspace lock` | Resolve dependencies and write `pyspace.lock` |
 | `pyspace show` | Show the current project's manifest info |
@@ -80,6 +81,11 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   cache dir and linked into `.venv` via reflink/hardlink (copy fallback),
   and `PYSPACE_OFFLINE=1` serves cached metadata/wheels without touching the
   network, failing fast only when an artifact is missing from the cache.
+- Ephemeral environments: `pyspace run --with <pkg>` and `pyspace tool run <pkg>`
+  resolve into cached environments under `<cache>/envs/<hash>/` without
+  editing `pyproject.toml` or `pyspace.lock`. `pyspace run script.py` reads
+  PEP 723 `# /// script` metadata (`requires-python`, `dependencies`) and
+  runs the script with a cached isolated interpreter.
 - `.gitignore` managed block: base Python artifacts plus per-package rules
   fetched from the remote registry (namespace paths read from its
   `manifest.json`) and cached in `~/.cache/pyspace/registry/gitignore`.

@@ -16,6 +16,7 @@ pyspace is doing. Implementation lives in `src/`:
 | `build` | PEP 517 backend drives: sdist/source → wheel, project sdist/wheel |
 | `publish` | Legacy index upload API client + artifact metadata extraction |
 | `cache` | Global cache at `~/.cache/pyspace` |
+| `commands/ephemeral` | Cached ephemeral environments for `run --with`, PEP 723 scripts, and `tool run` |
 | `config` | Global config at `~/.config/pyspace/config.toml` |
 | `gitignore` | Managed `.gitignore` block |
 | `gitignore_registry` | Manifest-driven remote per-package gitignore rules + disk cache (no bundled defaults) |
@@ -80,6 +81,10 @@ dependency metadata at all — they lock with no transitive deps.
   body on HTTP 304
 - `build/` — isolated PEP 517 build environments, unpacked sdists,
   build outputs, keyed by a hash of the build requirements
+- `envs/` — cached ephemeral environments (`envs/<hash>/.venv`, plus a
+  `pyspace.lock` and `.pyspace-env` marker). The hash covers the resolved
+  lockfile (or PEP 723 inline metadata) and target interpreter; reusing an
+  environment refreshes the marker mtime for cache pruning
 - `git/` — shallow clones of `git+` dependencies, reused across locks
 
 `pyspace cache clean` wipes all of it; `status` reports size.
@@ -164,3 +169,19 @@ Spawns the command with `.venv/bin` prepended to `PATH`, `VIRTUAL_ENV`
 pointing at `.venv`, and `PYTHONNOUSERSITE=1`. The child's exit code is
 propagated, so `pyspace run pytest` behaves like `pytest` in a shell with
 an activated venv.
+
+With `--with <pkg>` (or when the command is a PEP 723 script), pyspace
+instead resolves the requirement set and installs it into a cached
+ephemeral venv under `<cache>/envs/<hash>/.venv` using the same resolver,
+content-addressed wheel store, and link/copy installer as project syncs.
+The environment key hashes the resolved lockfile (or the script's inline
+metadata plus `--with` extras) and the target interpreter, so repeated
+runs reuse the environment. PEP 723 `requires-python` is enforced during
+interpreter selection; `requires-python` and `dependencies` are parsed from
+the `# /// script` TOML block. Ephemeral installs are quiet on stdout and
+never touch the project manifest or lockfile.
+
+`pyspace tool run <pkg> [args...]` uses the same ephemeral environment
+machinery outside (or inside) a project and locates the package's console
+script in the cached venv's `bin/` directory before executing it with the
+venv environment applied.

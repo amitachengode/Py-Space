@@ -108,6 +108,7 @@ fn help_lists_all_commands() {
         "cache",
         "build",
         "publish",
+        "tool",
     ] {
         assert!(stdout.contains(cmd), "missing {cmd} in help");
     }
@@ -137,6 +138,7 @@ fn help_subcommand_matches_help_flag() {
         "cache",
         "build",
         "publish",
+        "tool",
     ];
     for cmd in commands {
         let via_help = pyspace().args(["help", cmd]).output().unwrap();
@@ -337,5 +339,178 @@ fn add_and_remove_dry_runs_do_not_create_venv() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("not found in manifest"));
+    assert!(!dir.path().join(".venv").exists());
+}
+
+fn write_fixture_tool(root: &std::path::Path) {
+    let pkg = root.join("fixture-tool");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("pyproject.toml"),
+        r#"[project]
+name = "fixture-tool"
+version = "0.1.0"
+dependencies = []
+
+[build-system]
+requires = []
+build-backend = "backend"
+backend-path = ["."]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("backend.py"),
+        r#"import os
+import zipfile
+
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    name = "fixture_tool-0.1.0-py3-none-any.whl"
+    path = os.path.join(wheel_directory, name)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr(
+            "fixture_tool/__init__.py",
+            "def main():\n    import sys\n    print('fixture-tool-ok', *sys.argv[1:])\n",
+        )
+        z.writestr(
+            "fixture_tool-0.1.0.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: fixture-tool\nVersion: 0.1.0\n",
+        )
+        z.writestr(
+            "fixture_tool-0.1.0.dist-info/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        z.writestr(
+            "fixture_tool-0.1.0.dist-info/entry_points.txt",
+            "[console_scripts]\nfixture-tool = fixture_tool:main\n",
+        )
+    return name
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn run_pep723_script_uses_cached_ephemeral_env_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let script = dir.path().join("script.py");
+    std::fs::write(
+        &script,
+        r#"# /// script
+# requires-python = ">=3.8"
+# dependencies = []
+# ///
+import sys
+print("prefix=" + sys.prefix)
+print("args=" + ",".join(sys.argv[1:]))
+"#,
+    )
+    .unwrap();
+
+    let first = pyspace()
+        .args(["run", script.to_str().unwrap(), "one", "two"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_OFFLINE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&first.stdout);
+    assert!(stdout.contains("args=one,two"), "stdout: {stdout}");
+    let prefix_line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("prefix="))
+        .expect("prefix line");
+    assert!(
+        prefix_line.contains("/envs/"),
+        "expected ephemeral env prefix, got {prefix_line}"
+    );
+
+    // Second run reuses the same cached environment (no network, same prefix).
+    let second = pyspace()
+        .args(["run", script.to_str().unwrap(), "three"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_OFFLINE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let stdout2 = String::from_utf8_lossy(&second.stdout);
+    assert!(
+        stdout2.contains(&format!("prefix={prefix_line}")),
+        "stdout: {stdout2}"
+    );
+    assert!(stdout2.contains("args=three"), "stdout: {stdout2}");
+}
+
+#[test]
+fn run_with_and_tool_run_use_ephemeral_env_without_touching_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let manifest = "[project]\nname = \"proj\"\nversion = \"0.1.0\"\ndependencies = []\n";
+    std::fs::write(dir.path().join("pyproject.toml"), manifest).unwrap();
+    write_fixture_tool(dir.path());
+
+    let with_out = pyspace()
+        .args([
+            "run",
+            "--with",
+            "./fixture-tool",
+            "python",
+            "-c",
+            "import fixture_tool; print('with-ok', fixture_tool.__name__)",
+        ])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_OFFLINE", "1")
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        with_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&with_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&with_out.stdout).contains("with-ok fixture_tool"),
+        "stdout: {}",
+        String::from_utf8_lossy(&with_out.stdout)
+    );
+
+    let tool_out = pyspace()
+        .args(["tool", "run", "./fixture-tool", "hello", "world"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_OFFLINE", "1")
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        tool_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&tool_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&tool_out.stdout).contains("fixture-tool-ok hello world"),
+        "stdout: {}",
+        String::from_utf8_lossy(&tool_out.stdout)
+    );
+
+    // Ephemeral runs must not mutate the project manifest or write a lockfile.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("pyproject.toml")).unwrap(),
+        manifest
+    );
+    assert!(!dir.path().join("pyspace.lock").exists());
     assert!(!dir.path().join(".venv").exists());
 }

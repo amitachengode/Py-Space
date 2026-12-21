@@ -41,6 +41,9 @@ pyspace sync                   # install exactly what the lockfile says
 pyspace sync --locked          # sync, but fail if the lockfile is stale
 pyspace run pytest             # run any command inside .venv
 pyspace run                    # or run the project entry point src/main.py
+pyspace run --with rich python -c "import rich; print(rich.__version__)"  # cached ephemeral env
+pyspace run script.py          # PEP 723 inline metadata script
+pyspace tool run black --check .  # isolated CLI tool
 pyspace tree                   # show the locked dependency graph
 pyspace outdated               # see which packages have newer versions
 pyspace upgrade httpx          # bump one package (and its deps) to latest
@@ -101,7 +104,7 @@ pyspace venv --clear           # recreate .venv on the pinned version
 | `pyspace.lock` | Resolved pins + distribution files (TOML, v1) |
 | `.python-version` | Interpreter spec for `init`/`venv` |
 | `.venv/` | The project virtualenv (`--without-pip`) |
-| `~/.cache/pyspace/` | Global cache: wheels, index metadata, build envs, gitignore registry (`.gitignore` package rules fetched via `pyspace gitignore sync`) |
+| `~/.cache/pyspace/` | Global cache: wheels, index metadata, build envs, ephemeral envs, gitignore registry (`.gitignore` package rules fetched via `pyspace gitignore sync`) |
 | `~/.local/share/pyspace/python/` | Managed interpreters (`python install`) |
 | `~/.config/pyspace/config.toml` | Global config, incl. per-package gitignore rules |
 | `.gitignore` | Managed `# >>> managed by pyspace ... >>>` block (see below) |

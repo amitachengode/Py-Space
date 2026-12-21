@@ -19,6 +19,8 @@ pub enum Commands {
     Sync(SyncArgs),
     /// Run a command inside the project environment
     Run(RunArgs),
+    /// Run an isolated Python CLI tool in a cached environment
+    Tool(ToolArgs),
     /// Create the project virtualenv
     Venv(VenvArgs),
     /// Resolve dependencies and write the lockfile
@@ -101,10 +103,35 @@ pub struct SyncArgs {
 
 #[derive(Args, Debug)]
 pub struct RunArgs {
+    /// Extra package(s) to resolve into a cached ephemeral environment
+    /// (repeatable; does not modify pyproject.toml or pyspace.lock)
+    #[arg(long = "with", value_name = "PACKAGE")]
+    pub with: Vec<String>,
     /// Command and arguments to run inside the environment.
     /// With no command, runs `src/main.py` with the project interpreter.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct ToolArgs {
+    #[command(subcommand)]
+    pub action: ToolAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ToolAction {
+    /// Run a CLI tool in an isolated cached environment
+    Run(ToolRunArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct ToolRunArgs {
+    /// Package (and optional version specifier) providing the tool
+    pub package: String,
+    /// Arguments passed to the tool
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 }
 
 #[derive(Args, Debug)]

@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Content-addressed wheel store (`wheels/<sha256>/<filename>`) with
   one-time unpacking into `wheels/<sha256>/unpacked/` and reflink /
   hardlink installation into `.venv` (safe copy fallback)
+- `pyspace run --with <pkg>` resolves extra packages (plus project deps
+  when inside a project) into a cached ephemeral environment under
+  `envs/<hash>/` without modifying `pyproject.toml` or `pyspace.lock`
+- PEP 723 inline script metadata: `pyspace run <script.py>` parses
+  `# /// script` (`requires-python`, `dependencies`), honors
+  `requires-python` during interpreter selection, and caches an isolated
+  environment keyed by the script metadata hash
+- `pyspace tool run <pkg> [args...]` runs a package's console script in an
+  isolated cached ephemeral environment
 
 ### Changed
 

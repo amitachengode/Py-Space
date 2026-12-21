@@ -2,6 +2,7 @@
 //! CLI args and dispatches here.
 
 pub(crate) mod env;
+pub(crate) mod ephemeral;
 pub(crate) mod gitignore_cmd;
 pub(crate) mod misc;
 pub(crate) mod package;
@@ -9,12 +10,13 @@ pub(crate) mod project;
 pub(crate) mod python;
 
 use anyhow::Result;
+use futures_util::StreamExt;
 
 // `project`/`python` names are taken by the submodules below — alias the
 // crate modules they wrap.
 use crate::project as manifest;
 use crate::python as interpreters;
-use crate::{cache, config, gitignore, lock, pypi, resolve, source, venv};
+use crate::{build, cache, config, gitignore, install, lock, pypi, resolve, source, ui, venv};
 
 /// Create `.venv` when missing so `add`/`remove` work on a fresh project.
 /// Honors `[tool.pyspace] python` / `.python-version` via `select_with`.
@@ -298,6 +300,169 @@ pub(crate) fn source_dir(
         return source::ensure_clone(&url, cache_root);
     }
     anyhow::bail!("locked package has an empty source")
+}
+
+/// Install every package in `lockfile` into `venv_root`, reusing cached
+/// wheels and content-addressed store links. `project_root` resolves
+/// relative path sources; `announce` controls progress/status output so
+/// ephemeral environments stay quiet on stdout.
+pub(crate) async fn install_lockfile_into(
+    client: &pypi::PyPiClient,
+    interpreter: &interpreters::Interpreter,
+    cache_root: &std::path::Path,
+    lockfile: &lock::Lockfile,
+    project_root: &std::path::Path,
+    venv_root: &std::path::Path,
+    announce: bool,
+) -> Result<usize> {
+    let site_packages = install::site_packages(venv_root)?;
+    let venv_bin = venv_root.join("bin");
+    let cache_dir = cache::wheels_dir_in(cache_root);
+
+    use std::io::IsTerminal;
+    let mp = (announce && std::io::stderr().is_terminal()).then(indicatif::MultiProgress::new);
+    let pkg_pb = if announce {
+        mp.as_ref().map(|m| {
+            let pb = m.add(indicatif::ProgressBar::new(lockfile.package.len() as u64));
+            pb.set_style(
+                indicatif::ProgressStyle::with_template(
+                    "{msg:<24}{bar:30.green/black.bright} {pos}/{len}",
+                )
+                .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar())
+                .progress_chars("--"),
+            );
+            pb.set_message("installing");
+            pb
+        })
+    } else {
+        None
+    };
+    let print_line = |line: String| {
+        if !announce {
+            return;
+        }
+        match &mp {
+            Some(m) => {
+                let _ = m.println(line);
+            }
+            None => println!("{line}"),
+        }
+    };
+
+    // Prepare all wheel downloads concurrently (bounded by the client's
+    // semaphore and this stream's concurrency cap). Builds stay serial
+    // because they share PEP 517 scratch directories.
+    let concurrency = std::env::var("PYSPACE_HTTP_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .max(1);
+    let mut wheel_jobs: Vec<(String, pypi::DistFile)> = Vec::new();
+    for pkg in &lockfile.package {
+        if pkg.source.is_none() && install::is_installed(&site_packages, &pkg.name, &pkg.version) {
+            continue;
+        }
+        if pkg.source.is_some() {
+            continue;
+        }
+        let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
+        let dist = install::select_dist(&dists, interpreter)
+            .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?
+            .clone();
+        if dist.packagetype == "bdist_wheel" {
+            wheel_jobs.push((pkg.name.clone(), dist));
+        }
+    }
+    let mp_ref = mp.as_ref();
+    let fetched: std::collections::HashMap<String, Result<std::path::PathBuf, String>> =
+        futures_util::stream::iter(wheel_jobs)
+            .map(|(name, dist)| {
+                let cache_dir = &cache_dir;
+                async move {
+                    let res = install::fetch(client, &dist, cache_dir, &name, mp_ref)
+                        .await
+                        .map_err(|e| e.to_string());
+                    (name, res)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect();
+
+    let mut installed = 0usize;
+    for pkg in &lockfile.package {
+        if let Some(pb) = &pkg_pb {
+            pb.set_message(pkg.name.clone());
+        }
+        // Source deps (path/git) always rebuild — edits are picked up.
+        // Index deps skip when the same version is already installed.
+        if pkg.source.is_none() && install::is_installed(&site_packages, &pkg.name, &pkg.version) {
+            if let Some(pb) = &pkg_pb {
+                pb.inc(1);
+            }
+            continue;
+        }
+        let wheel = if let Some(src) = &pkg.source {
+            let srcdir = source_dir(project_root, cache_root, src)?;
+            print_line(format!("  building {} from source", pkg.name));
+            let env_root = cache_root.join("build");
+            let ctx = build::BuildContext {
+                client,
+                interpreter,
+                env_root: &env_root,
+                wheel_cache: &cache_dir,
+                mp: mp.as_ref(),
+            };
+            build::build_wheel_from_dir(&ctx, &srcdir, &pkg.name)
+                .await
+                .map_err(|e| anyhow::anyhow!("source build failed for {}: {e}", pkg.name))?
+        } else {
+            let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
+            let dist = install::select_dist(&dists, interpreter)
+                .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
+            if dist.packagetype == "bdist_wheel" {
+                match fetched.get(&pkg.name) {
+                    Some(Ok(path)) => path.clone(),
+                    Some(Err(e)) => {
+                        anyhow::bail!("download failed for {}: {e}", pkg.name)
+                    }
+                    None => {
+                        install::fetch(client, dist, &cache_dir, &pkg.name, mp.as_ref()).await?
+                    }
+                }
+            } else {
+                // sdist → PEP 517 build into a wheel first.
+                print_line(format!("  building {} from sdist", pkg.name));
+                let env_root = cache_root.join("build");
+                let ctx = build::BuildContext {
+                    client,
+                    interpreter,
+                    env_root: &env_root,
+                    wheel_cache: &cache_dir,
+                    mp: mp.as_ref(),
+                };
+                build::build_wheel(&ctx, dist, &pkg.name)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("sdist build failed for {}: {e}", pkg.name))?
+            }
+        };
+        // Uninstall any previous version of this package first so stale
+        // dist-info dirs, files, and console scripts don't linger.
+        let _ = install::uninstall(&site_packages, &venv_bin, &pkg.name)?;
+        install::install_wheel(&wheel, &site_packages, &venv_bin)
+            .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
+        if let Some(pb) = &pkg_pb {
+            pb.inc(1);
+        }
+        installed += 1;
+        print_line(format!("[{}] {} == {}", ui::ok("+"), pkg.name, pkg.version));
+    }
+    if let Some(pb) = &pkg_pb {
+        pb.finish_and_clear();
+    }
+    Ok(installed)
 }
 
 pub(crate) fn human_bytes(bytes: u64) -> String {

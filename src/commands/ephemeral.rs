@@ -1,0 +1,537 @@
+//! Cached ephemeral environments for `run --with`, PEP 723 scripts, and
+//! `tool run`.
+//!
+//! Environments live under `<cache_root>/envs/<key>/.venv`, where `<key>`
+//! hashes the resolved lockfile (or inline script metadata) together with
+//! the target interpreter. Creation happens in a temporary sibling
+//! directory and is renamed into place once installation succeeds.
+
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use super::install_lockfile_into;
+use crate::{lock, pypi, python, source, venv};
+
+/// Parsed PEP 723 `# /// script` metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct ScriptMeta {
+    #[serde(default, rename = "requires-python")]
+    pub requires_python: Option<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+}
+
+/// Extract a PEP 723 script metadata block from Python source text.
+/// Returns `None` when the file has no `# /// script` block.
+pub(crate) fn parse_script_metadata(text: &str) -> Result<Option<ScriptMeta>> {
+    let mut lines = text.lines();
+    let mut found: Option<ScriptMeta> = None;
+    while let Some(line) = lines.next() {
+        if line.trim() != "# /// script" {
+            continue;
+        }
+        if found.is_some() {
+            anyhow::bail!("multiple PEP 723 `# /// script` metadata blocks found");
+        }
+        let mut body = String::new();
+        let mut closed = false;
+        for inner in lines.by_ref() {
+            if inner.trim() == "# ///" {
+                closed = true;
+                break;
+            }
+            let trimmed = inner.trim_start();
+            let Some(rest) = trimmed.strip_prefix('#') else {
+                anyhow::bail!("invalid PEP 723 script metadata: content lines must start with `#`");
+            };
+            body.push_str(rest.strip_prefix(' ').unwrap_or(rest));
+            body.push('\n');
+        }
+        if !closed {
+            anyhow::bail!("unterminated PEP 723 `# /// script` metadata block");
+        }
+        let meta: ScriptMeta = toml::from_str(&body)
+            .with_context(|| "failed to parse PEP 723 script metadata as TOML")?;
+        found = Some(meta);
+    }
+    Ok(found)
+}
+
+/// Read and parse PEP 723 metadata from `path`.
+pub(crate) fn read_script_metadata(path: &Path) -> Result<Option<ScriptMeta>> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read script {}", path.display()))?;
+    parse_script_metadata(&text)
+}
+
+/// Normalize a CLI requirement argument the same way `pyspace add` does:
+/// bare project paths become `name @ file:...` and `git+...` URLs become
+/// `name @ git+...`; ordinary PEP 508 requirements pass through unchanged.
+pub(crate) fn normalize_requirement(
+    arg: &str,
+    cwd: &Path,
+    base_dir: &Path,
+    cache_root: &Path,
+) -> Result<String> {
+    if source::looks_like_path(arg) {
+        source::path_requirement(arg, cwd, base_dir)?.ok_or_else(|| {
+            anyhow::anyhow!("`{arg}` is not a Python project directory (needs pyproject.toml)")
+        })
+    } else if arg.starts_with("git+") {
+        source::git_requirement(arg, cache_root)
+    } else {
+        Ok(arg.to_string())
+    }
+}
+
+/// Select an interpreter for a script, honoring `requires-python` from its
+/// inline metadata when present. Falls back to the highest matching CPython
+/// if the default selection does not satisfy the constraint.
+pub(crate) fn select_script_interpreter(
+    base_dir: &Path,
+    requires_python: Option<&str>,
+) -> Result<python::Interpreter> {
+    let default = python::select_with(base_dir, None)?;
+    let Some(spec_str) = requires_python else {
+        return Ok(default);
+    };
+    let specs = pep440_rs::VersionSpecifiers::from_str(spec_str.trim())
+        .map_err(|e| anyhow::anyhow!("invalid requires-python `{spec_str}`: {e}"))?;
+    let satisfies = |i: &python::Interpreter| -> bool {
+        pep440_rs::Version::from_str(&format!(
+            "{}.{}.{}",
+            i.version.major, i.version.minor, i.version.patch
+        ))
+        .map(|v| specs.contains(&v))
+        .unwrap_or(false)
+    };
+    if satisfies(&default) {
+        return Ok(default);
+    }
+    let mut candidates: Vec<_> = python::discover().into_iter().filter(satisfies).collect();
+    candidates.sort_by(|a, b| {
+        let a_cpython = a.implementation == "cpython";
+        let b_cpython = b.implementation == "cpython";
+        b_cpython
+            .cmp(&a_cpython)
+            .then(b.version.cmp(&a.version))
+            .then(a.path.cmp(&b.path))
+    });
+    candidates.into_iter().next().ok_or_else(|| {
+        anyhow::anyhow!(
+            "script requires Python {spec_str}, but no installed interpreter satisfies it — install one with `pyspace python install`"
+        )
+    })
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn interpreter_key(interpreter: &python::Interpreter) -> String {
+    format!(
+        "python={} {}.{}.{}",
+        interpreter.implementation,
+        interpreter.version.major,
+        interpreter.version.minor,
+        interpreter.version.patch
+    )
+}
+
+/// Canonical, order-independent fingerprint of a resolved lockfile plus the
+/// target interpreter. Used to key cached ephemeral environments.
+fn lockfile_key_material(
+    lockfile: &lock::Lockfile,
+    interpreter: &python::Interpreter,
+    extra: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str(&interpreter_key(interpreter));
+    out.push('\n');
+    out.push_str(&format!(
+        "requires_python={}\n",
+        lockfile.requires_python.as_deref().unwrap_or("")
+    ));
+    if !extra.is_empty() {
+        out.push_str(extra);
+        out.push('\n');
+    }
+    let mut packages = lockfile.package.clone();
+    packages.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
+    for pkg in packages {
+        out.push_str(&format!("package={}=={}\n", pkg.name, pkg.version));
+        let mut reqs = pkg.requires_dist.clone();
+        reqs.sort();
+        for req in reqs {
+            out.push_str(&format!("requires={req}\n"));
+        }
+        let mut files = pkg.files.clone();
+        files.sort_by(|a, b| {
+            a.filename
+                .cmp(&b.filename)
+                .then_with(|| a.sha256.cmp(&b.sha256))
+                .then_with(|| a.url.cmp(&b.url))
+                .then_with(|| a.packagetype.cmp(&b.packagetype))
+                .then_with(|| a.requires_python.cmp(&b.requires_python))
+        });
+        for f in files {
+            out.push_str(&format!(
+                "file={} sha256={} url={} type={}\n",
+                f.filename,
+                f.sha256.as_deref().unwrap_or(""),
+                f.url,
+                f.packagetype
+            ));
+        }
+        if let Some(src) = &pkg.source {
+            out.push_str(&format!(
+                "source_path={} source_git={}\n",
+                src.path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+                src.git.as_deref().unwrap_or("")
+            ));
+        }
+    }
+    out
+}
+
+fn script_key_material(
+    requires_python: Option<&str>,
+    requirements: &[String],
+    interpreter: &python::Interpreter,
+) -> String {
+    let mut deps = requirements.to_vec();
+    deps.sort();
+    format!(
+        "{}\nrequires_python={}\ndependencies={}\n",
+        interpreter_key(interpreter),
+        requires_python.unwrap_or(""),
+        deps.join("\n")
+    )
+}
+
+fn touch_marker(marker: &Path, key_material: &str, key: &str) {
+    // Rewriting the marker refreshes its mtime so `cache prune` can treat
+    // recently used environments as active.
+    let _ = std::fs::write(marker, format!("key={key}\n{key_material}\n"));
+}
+
+async fn ensure_env_for_lockfile(
+    client: &pypi::PyPiClient,
+    interpreter: &python::Interpreter,
+    cache_root: &Path,
+    base_dir: &Path,
+    lockfile: &lock::Lockfile,
+    key_material: &str,
+) -> Result<PathBuf> {
+    let key = sha256_hex(key_material);
+    let envs_dir = cache_root.join("envs");
+    let env_dir = envs_dir.join(&key);
+    let marker = env_dir.join(".pyspace-env");
+    let venv_root = env_dir.join(".venv");
+    if marker.is_file() && venv_root.join("pyvenv.cfg").is_file() {
+        touch_marker(&marker, key_material, &key);
+        return Ok(venv_root);
+    }
+
+    // Build directly at the final path: generated console-script shebangs
+    // embed the venv path, so a temporary directory that is later renamed
+    // would leave broken interpreters behind.
+    std::fs::create_dir_all(&envs_dir)?;
+    if env_dir.exists() {
+        std::fs::remove_dir_all(&env_dir)?;
+    }
+    std::fs::create_dir_all(&env_dir)?;
+
+    let result: Result<()> = async {
+        let venv = venv::create(&env_dir, interpreter)?;
+        install_lockfile_into(
+            client,
+            interpreter,
+            cache_root,
+            lockfile,
+            base_dir,
+            &venv.path,
+            false,
+        )
+        .await?;
+        lock::write(lockfile, &env_dir)?;
+        std::fs::write(
+            env_dir.join(".pyspace-env"),
+            format!("key={key}\n{key_material}\n"),
+        )?;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = result {
+        let _ = std::fs::remove_dir_all(&env_dir);
+        return Err(err);
+    }
+    Ok(venv_root)
+}
+
+/// Resolve `requirements` and return a cached ephemeral venv root, reusing
+/// an existing environment when the resolved lockfile and interpreter match.
+pub(crate) async fn ensure_ephemeral_env(
+    client: &pypi::PyPiClient,
+    interpreter: &python::Interpreter,
+    cache_root: &Path,
+    base_dir: &Path,
+    requirements: &[String],
+    requires_python: Option<&str>,
+) -> Result<PathBuf> {
+    let resolution = source::resolve_with_sources(
+        client,
+        requirements,
+        &interpreter.version,
+        base_dir,
+        cache_root,
+    )
+    .await?;
+    let lockfile = lock::from_resolution(&resolution, requires_python.map(str::to_string));
+    let key_material = lockfile_key_material(&lockfile, interpreter, "");
+    ensure_env_for_lockfile(
+        client,
+        interpreter,
+        cache_root,
+        base_dir,
+        &lockfile,
+        &key_material,
+    )
+    .await
+}
+
+/// Return a cached ephemeral venv for a PEP 723 script. The cache key is
+/// derived from the inline metadata (plus any `--with` requirements and
+/// target interpreter), so a warm cache needs no network access.
+pub(crate) async fn ensure_ephemeral_env_for_script(
+    client: &pypi::PyPiClient,
+    interpreter: &python::Interpreter,
+    cache_root: &Path,
+    base_dir: &Path,
+    requires_python: Option<&str>,
+    requirements: &[String],
+) -> Result<PathBuf> {
+    let key_material = script_key_material(requires_python, requirements, interpreter);
+    let key = sha256_hex(&key_material);
+    let env_dir = cache_root.join("envs").join(&key);
+    let marker = env_dir.join(".pyspace-env");
+    let venv_root = env_dir.join(".venv");
+    if marker.is_file() && venv_root.join("pyvenv.cfg").is_file() {
+        touch_marker(&marker, &key_material, &key);
+        return Ok(venv_root);
+    }
+    let resolution = source::resolve_with_sources(
+        client,
+        requirements,
+        &interpreter.version,
+        base_dir,
+        cache_root,
+    )
+    .await?;
+    let lockfile = lock::from_resolution(&resolution, requires_python.map(str::to_string));
+    ensure_env_for_lockfile(
+        client,
+        interpreter,
+        cache_root,
+        base_dir,
+        &lockfile,
+        &key_material,
+    )
+    .await
+}
+
+fn is_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn looks_like_venv_script(name: &str) -> bool {
+    name.starts_with("python")
+        || name.starts_with("pip")
+        || name.starts_with("activate")
+        || name == "Activate.ps1"
+        || name.starts_with("__")
+}
+
+/// Find the console script installed for `package` inside `venv_bin`.
+/// Prefers a script matching the package name; if the wheel exposes a
+/// single differently-named script, uses that instead.
+pub(crate) fn find_tool_executable(venv_bin: &Path, package: &str) -> Result<PathBuf> {
+    let name = crate::project::requirement_name(package);
+    if name.is_empty() {
+        anyhow::bail!("invalid package name `{package}`");
+    }
+    let candidates = [name.clone(), name.replace('-', "_")];
+    for candidate in &candidates {
+        let path = venv_bin.join(candidate);
+        if is_executable(&path) {
+            return Ok(path);
+        }
+        #[cfg(windows)]
+        {
+            let exe = venv_bin.join(format!("{candidate}.exe"));
+            if is_executable(&exe) {
+                return Ok(exe);
+            }
+        }
+    }
+
+    let mut tools: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(venv_bin) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if looks_like_venv_script(&fname) {
+                continue;
+            }
+            let path = entry.path();
+            if is_executable(&path) {
+                tools.push((fname, path));
+            }
+        }
+    }
+    tools.sort_by(|a, b| a.0.cmp(&b.0));
+    match tools.len() {
+        0 => anyhow::bail!(
+            "package `{package}` did not install a console script in {}",
+            venv_bin.display()
+        ),
+        1 => Ok(tools.remove(0).1),
+        _ => {
+            let names: Vec<&str> = tools.iter().map(|(n, _)| n.as_str()).collect();
+            anyhow::bail!(
+                "package `{package}` provides multiple tools ({}) — run one with `pyspace run --with {package} <tool>`",
+                names.join(", ")
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pep723_metadata() {
+        let text = r#"#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "requests<3",
+#   "rich",
+# ]
+# ///
+print("hi")
+"#;
+        let meta = parse_script_metadata(text).unwrap().unwrap();
+        assert_eq!(meta.requires_python.as_deref(), Some(">=3.11"));
+        assert_eq!(meta.dependencies, ["requests<3", "rich"]);
+    }
+
+    #[test]
+    fn missing_metadata_returns_none() {
+        assert!(parse_script_metadata("print('plain')\n").unwrap().is_none());
+    }
+
+    #[test]
+    fn invalid_and_unterminated_blocks_error() {
+        let unterminated = "# /// script\n# dependencies = []\n";
+        let err = parse_script_metadata(unterminated).unwrap_err().to_string();
+        assert!(err.contains("unterminated"), "{err}");
+
+        let bad_line = "# /// script\nnot a comment\n# ///\n";
+        let err = parse_script_metadata(bad_line).unwrap_err().to_string();
+        assert!(err.contains("must start with `#`"), "{err}");
+
+        let bad_toml = "# /// script\n# dependencies = [\n# ///\n";
+        assert!(parse_script_metadata(bad_toml).is_err());
+
+        let duplicate =
+            "# /// script\n# dependencies = []\n# ///\n# /// script\n# dependencies = []\n# ///\n";
+        let err = parse_script_metadata(duplicate).unwrap_err().to_string();
+        assert!(err.contains("multiple"), "{err}");
+    }
+
+    #[test]
+    fn script_key_is_order_independent() {
+        let interp = python::Interpreter {
+            path: PathBuf::from("/usr/bin/python3"),
+            version: python::Version {
+                major: 3,
+                minor: 12,
+                patch: 0,
+            },
+            implementation: "cpython".into(),
+        };
+        let a = vec![
+            "rich".to_string(),
+            "requests".to_string(),
+            "pytest".to_string(),
+        ];
+        let b = vec![
+            "requests".to_string(),
+            "rich".to_string(),
+            "pytest".to_string(),
+        ];
+        assert_eq!(
+            script_key_material(Some(">=3.11"), &a, &interp),
+            script_key_material(Some(">=3.11"), &b, &interp)
+        );
+        assert_ne!(
+            script_key_material(Some(">=3.11"), &a, &interp),
+            script_key_material(Some(">=3.11"), &a[..2], &interp)
+        );
+    }
+
+    #[test]
+    fn finds_tool_executable_by_name_and_unique_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path();
+        let make_exec = |name: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, "#!/bin/sh\necho hi\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+        make_exec("python");
+        make_exec("activate");
+        let tool = make_exec("my-tool");
+        assert_eq!(find_tool_executable(bin, "my-tool").unwrap(), tool);
+        // Single non-venv executable is used even if its name differs.
+        assert_eq!(find_tool_executable(bin, "other-pkg").unwrap(), tool);
+
+        make_exec("second-tool");
+        let err = find_tool_executable(bin, "other-pkg")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("multiple tools"), "{err}");
+    }
+}

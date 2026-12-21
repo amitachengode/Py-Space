@@ -2,9 +2,13 @@
 
 use anyhow::Result;
 
-use super::{ensure_venv, gitignore_extras, locked_package_names, venv_path_env};
+use super::ephemeral::{self, ScriptMeta};
+use super::{
+    cache_root_for, ensure_venv, gitignore_extras, locked_package_names, project_client,
+    venv_path_env,
+};
 use crate::cli;
-use crate::{gitignore, project, python, venv};
+use crate::{cache, gitignore, project, pypi, python, venv};
 
 pub(crate) fn venv_cmd(args: &cli::VenvArgs) -> Result<()> {
     let cwd = std::env::current_dir()?;
@@ -48,14 +52,26 @@ pub(crate) fn venv_cmd(args: &cli::VenvArgs) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn run(args: &cli::RunArgs) -> Result<()> {
+pub(crate) async fn run(args: &cli::RunArgs) -> Result<()> {
     let cwd = std::env::current_dir()?;
+    let script_path = args
+        .command
+        .first()
+        .and_then(|arg| existing_python_script(&cwd, arg));
+    let script_meta = match &script_path {
+        Some(path) => ephemeral::read_script_metadata(path)?,
+        None => None,
+    };
+    if script_meta.is_some() || !args.with.is_empty() {
+        return run_ephemeral(args, &cwd, script_path, script_meta).await;
+    }
+
+    // Existing behavior: project environment, with no args running src/main.py.
     let root = project::find_project_root(&cwd)?;
     let python_spec = project::load(&cwd)?.pyspace.python.clone();
     ensure_venv(&root, python_spec.as_deref())?;
     let venv_root = venv::venv_path(&root);
 
-    // No command → run the project's entry point, src/main.py.
     let command: Vec<std::ffi::OsString> = if args.command.is_empty() {
         let main_py = root.join("src/main.py");
         if !main_py.is_file() {
@@ -72,12 +88,202 @@ pub(crate) fn run(args: &cli::RunArgs) -> Result<()> {
         args.command.iter().map(std::ffi::OsString::from).collect()
     };
 
-    let new_path = venv_path_env(&venv_root)?;
+    exec_in_env(&venv_root, command)
+}
 
+fn existing_python_script(cwd: &std::path::Path, arg: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(arg);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    };
+    if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("py") {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn script_command(
+    venv_root: &std::path::Path,
+    script: &std::path::Path,
+    rest: &[String],
+) -> Vec<std::ffi::OsString> {
+    let mut command: Vec<std::ffi::OsString> = vec![
+        venv_root.join("bin/python").into_os_string(),
+        script.as_os_str().to_os_string(),
+    ];
+    command.extend(rest.iter().map(std::ffi::OsString::from));
+    command
+}
+
+fn optional_project(
+    cwd: &std::path::Path,
+) -> Result<Option<(std::path::PathBuf, project::PyProject)>> {
+    match project::find_project_root(cwd) {
+        Ok(root) => Ok(Some((root.clone(), project::load(&root)?))),
+        Err(_) => Ok(None),
+    }
+}
+
+async fn run_ephemeral(
+    args: &cli::RunArgs,
+    cwd: &std::path::Path,
+    script_path: Option<std::path::PathBuf>,
+    script_meta: Option<ScriptMeta>,
+) -> Result<()> {
+    let project_ctx = optional_project(cwd)?;
+
+    let (client, cache_root, interpreter, base_dir, mut requirements, requires_python) =
+        if let Some(meta) = &script_meta {
+            let script = script_path
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("internal error: script metadata without path"))?;
+            let base_dir = script
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(|| cwd.to_path_buf());
+            let interpreter =
+                ephemeral::select_script_interpreter(&base_dir, meta.requires_python.as_deref())?;
+            let (client, cache_root) = match &project_ctx {
+                Some((root, cfg)) => (
+                    project_client(root, cfg)?.with_quiet(true),
+                    cache_root_for(root, cfg),
+                ),
+                None => (
+                    pypi::PyPiClient::new(None)?
+                        .with_metadata_cache(cache::metadata_dir())
+                        .with_quiet(true),
+                    cache::root(),
+                ),
+            };
+            let mut requirements = meta.dependencies.clone();
+            requirements.extend(args.with.iter().cloned());
+            (
+                client,
+                cache_root,
+                interpreter,
+                base_dir,
+                requirements,
+                meta.requires_python.clone(),
+            )
+        } else {
+            match &project_ctx {
+                Some((root, cfg)) => {
+                    let interpreter = python::select_with(root, cfg.pyspace.python.as_deref())?;
+                    let mut requirements = cfg.project.dependencies.clone();
+                    requirements.extend(cfg.pyspace.dev_dependencies.iter().cloned());
+                    requirements.extend(args.with.iter().cloned());
+                    let client = project_client(root, cfg)?.with_quiet(true);
+                    (
+                        client,
+                        cache_root_for(root, cfg),
+                        interpreter,
+                        root.clone(),
+                        requirements,
+                        cfg.project.requires_python.clone(),
+                    )
+                }
+                None => {
+                    let interpreter = python::select_with(cwd, None)?;
+                    let client = pypi::PyPiClient::new(None)?
+                        .with_metadata_cache(cache::metadata_dir())
+                        .with_quiet(true);
+                    (
+                        client,
+                        cache::root(),
+                        interpreter,
+                        cwd.to_path_buf(),
+                        args.with.clone(),
+                        None,
+                    )
+                }
+            }
+        };
+
+    // Normalize bare paths/git URLs among --with (and script) requirements.
+    // Project manifest dependencies are already PEP 508 and resolved against
+    // `base_dir`, so only normalize the CLI/script-provided entries.
+    if let Some(meta) = &script_meta {
+        let count = meta.dependencies.len() + args.with.len();
+        let normalized = requirements
+            .iter()
+            .take(count)
+            .map(|arg| ephemeral::normalize_requirement(arg, cwd, &base_dir, &cache_root))
+            .collect::<Result<Vec<_>>>()?;
+        requirements = normalized;
+    } else if !args.with.is_empty() {
+        let prefix = requirements.len() - args.with.len();
+        let normalized = requirements[prefix..]
+            .iter()
+            .map(|arg| ephemeral::normalize_requirement(arg, cwd, &base_dir, &cache_root))
+            .collect::<Result<Vec<_>>>()?;
+        requirements.truncate(prefix);
+        requirements.extend(normalized);
+    }
+
+    let venv_root = if script_meta.is_some() {
+        ephemeral::ensure_ephemeral_env_for_script(
+            &client,
+            &interpreter,
+            &cache_root,
+            &base_dir,
+            requires_python.as_deref(),
+            &requirements,
+        )
+        .await?
+    } else {
+        ephemeral::ensure_ephemeral_env(
+            &client,
+            &interpreter,
+            &cache_root,
+            &base_dir,
+            &requirements,
+            requires_python.as_deref(),
+        )
+        .await?
+    };
+
+    let command: Vec<std::ffi::OsString> = if let Some(script) = &script_path {
+        script_command(&venv_root, script, &args.command[1..])
+    } else if args.command.is_empty() {
+        let main_py = project_ctx
+            .as_ref()
+            .map(|(root, _)| root.join("src/main.py"));
+        let Some(main_py) = main_py else {
+            anyhow::bail!(
+                "no command given and no project found — usage: pyspace run --with <package> <command> [args...]"
+            );
+        };
+        if !main_py.is_file() {
+            anyhow::bail!(
+                "no command given and {} does not exist — usage: pyspace run <command> [args...]",
+                main_py.display()
+            );
+        }
+        vec![
+            venv_root.join("bin/python").into_os_string(),
+            main_py.into_os_string(),
+        ]
+    } else if let Some(script) = existing_python_script(cwd, &args.command[0]) {
+        script_command(&venv_root, &script, &args.command[1..])
+    } else {
+        args.command.iter().map(std::ffi::OsString::from).collect()
+    };
+
+    exec_in_env(&venv_root, command)
+}
+
+fn exec_in_env(venv_root: &std::path::Path, command: Vec<std::ffi::OsString>) -> Result<()> {
+    if command.is_empty() {
+        anyhow::bail!("no command given");
+    }
+    let new_path = venv_path_env(venv_root)?;
     let status = std::process::Command::new(&command[0])
         .args(&command[1..])
         .env("PATH", new_path)
-        .env("VIRTUAL_ENV", &venv_root)
+        .env("VIRTUAL_ENV", venv_root)
         .env("PYTHONNOUSERSITE", "1")
         .status()
         .map_err(|e| {
@@ -91,6 +297,49 @@ pub(crate) fn run(args: &cli::RunArgs) -> Result<()> {
             }
         })?;
     std::process::exit(status.code().unwrap_or(1));
+}
+
+pub(crate) async fn tool(args: &cli::ToolArgs) -> Result<()> {
+    match &args.action {
+        cli::ToolAction::Run(run_args) => tool_run(run_args).await,
+    }
+}
+
+async fn tool_run(args: &cli::ToolRunArgs) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let project_ctx = optional_project(&cwd)?;
+    let (client, cache_root, interpreter, base_dir) = match &project_ctx {
+        Some((root, cfg)) => (
+            project_client(root, cfg)?.with_quiet(true),
+            cache_root_for(root, cfg),
+            python::select_with(root, cfg.pyspace.python.as_deref())?,
+            root.clone(),
+        ),
+        None => (
+            pypi::PyPiClient::new(None)?
+                .with_metadata_cache(cache::metadata_dir())
+                .with_quiet(true),
+            cache::root(),
+            python::select_with(&cwd, None)?,
+            cwd.clone(),
+        ),
+    };
+    let requirement =
+        ephemeral::normalize_requirement(&args.package, &cwd, &base_dir, &cache_root)?;
+    let requirements = [requirement.clone()];
+    let venv_root = ephemeral::ensure_ephemeral_env(
+        &client,
+        &interpreter,
+        &cache_root,
+        &base_dir,
+        &requirements,
+        None,
+    )
+    .await?;
+    let exe = ephemeral::find_tool_executable(&venv_root.join("bin"), &requirement)?;
+    let mut command: Vec<std::ffi::OsString> = vec![exe.into_os_string()];
+    command.extend(args.args.iter().map(std::ffi::OsString::from));
+    exec_in_env(&venv_root, command)
 }
 
 /// Print eval-able shell commands that activate `.venv` in the current

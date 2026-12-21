@@ -113,11 +113,39 @@ skipped. `--dry-run` lists what would be installed. `--locked` verifies
 the lockfile is fresh (re-resolves in memory and compares pins) and fails
 with "run `pyspace lock`" when it isn't — useful in CI.
 
-## `pyspace run [command] [args...]`
+## `pyspace run [--with <pkg>]... [command] [args...]`
 
 Run any command with `.venv/bin` first on `PATH` and `VIRTUAL_ENV` set —
 `.venv` is created automatically if missing. Console scripts installed by
-packages work directly, and the child exit code is propagated.
+packages work directly, and the child exit code is propagated. With no
+command, runs `src/main.py` with the project interpreter.
+
+- `--with <pkg>` (repeatable) resolves the extra package(s) — plus project
+  dependencies when inside a project — into a cached ephemeral environment
+  under `<cache>/envs/<hash>/.venv`. It never edits `pyproject.toml` or
+  `pyspace.lock`. Bare paths and `git+` URLs are accepted like `pyspace add`.
+  Outside a project, `pyspace run --with <pkg> <command>` works standalone.
+- **PEP 723 inline scripts:** when the first argument is a Python file with
+  a `# /// script` block, pyspace parses `requires-python` and
+  `dependencies`, selects a matching interpreter, builds/reuses an isolated
+  cached environment keyed by the script metadata hash, and runs the script
+  with that interpreter. `--with` can add extra packages to the same env.
+  The script's remaining arguments are passed through.
+
+```sh
+pyspace run --with rich python -c "from rich import print; print('[bold]hi[/bold]')"
+pyspace run script.py arg1 arg2
+```
+
+## `pyspace tool run <pkg> [args...]`
+
+Resolve `<pkg>` (with an optional PEP 508 version specifier, e.g.
+`black==24.10.0`, or a local path) into an isolated cached ephemeral
+environment and execute its console script with the remaining arguments.
+The tool name is matched against the package name, or the single console
+script the package installs when the names differ. Works outside a project
+and never modifies the current project's manifest or lockfile; stdout/stderr
+and the exit code belong to the tool.
 
 With no command, runs the project entry point `src/main.py` with the
 project interpreter:

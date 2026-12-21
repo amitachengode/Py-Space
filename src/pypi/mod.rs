@@ -156,6 +156,8 @@ pub struct PyPiClient {
     concurrency: Arc<Semaphore>,
     /// Fail fast instead of touching the network (`PYSPACE_OFFLINE`).
     offline: bool,
+    /// Suppress download progress lines (ephemeral environments).
+    quiet: bool,
 }
 
 impl PyPiClient {
@@ -198,6 +200,7 @@ impl PyPiClient {
             retry_base,
             concurrency: Arc::new(Semaphore::new(concurrency)),
             offline: crate::cache::offline_mode(),
+            quiet: false,
         })
     }
 
@@ -246,6 +249,13 @@ impl PyPiClient {
     /// Whether this client refuses network requests.
     pub fn is_offline(&self) -> bool {
         self.offline
+    }
+
+    /// Suppress per-download status lines (used by ephemeral environments
+    /// whose stdout belongs to the executed script/tool).
+    pub fn with_quiet(mut self, quiet: bool) -> Self {
+        self.quiet = quiet;
+        self
     }
 
     async fn acquire_permit(
@@ -617,7 +627,9 @@ impl PyPiClient {
                     ));
                 }
             }
-            println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
+            if !self.quiet {
+                println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
+            }
             return Ok(downloaded);
         }
         Err(last_err.unwrap_or_else(|| PyPiError::Timeout(self.timeout, file.url.clone())))
