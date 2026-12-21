@@ -3,6 +3,7 @@
 //! `upgrade`.
 
 use anyhow::Result;
+use futures_util::StreamExt;
 
 use super::{cache_root_for, ensure_venv, gitignore_extras, project_client, source_dir};
 use crate::cli;
@@ -328,6 +329,49 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
         None => println!("{line}"),
     };
 
+    // Prepare all wheel downloads concurrently (bounded by the client's
+    // semaphore and this stream's concurrency cap). Builds stay serial
+    // because they share PEP 517 scratch directories.
+    let concurrency = std::env::var("PYSPACE_HTTP_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .max(1);
+    let mut wheel_jobs: Vec<(String, pypi::DistFile)> = Vec::new();
+    for pkg in &lockfile.package {
+        if pkg.source.is_none() && install::is_installed(&site_packages, &pkg.name, &pkg.version) {
+            continue;
+        }
+        if pkg.source.is_some() {
+            continue;
+        }
+        let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
+        let dist = install::select_dist(&dists, &interpreter)
+            .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?
+            .clone();
+        if dist.packagetype == "bdist_wheel" {
+            wheel_jobs.push((pkg.name.clone(), dist));
+        }
+    }
+    let mp_ref = mp.as_ref();
+    let fetched: std::collections::HashMap<String, Result<std::path::PathBuf, String>> =
+        futures_util::stream::iter(wheel_jobs)
+            .map(|(name, dist)| {
+                let client = &client;
+                let cache_dir = &cache_dir;
+                async move {
+                    let res = install::fetch(client, &dist, cache_dir, &name, mp_ref)
+                        .await
+                        .map_err(|e| e.to_string());
+                    (name, res)
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .collect();
+
     let mut installed = 0usize;
     for pkg in &lockfile.package {
         if let Some(pb) = &pkg_pb {
@@ -359,7 +403,15 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
             let dist = install::select_dist(&dists, &interpreter)
                 .ok_or_else(|| anyhow::anyhow!("no files for {}", pkg.name))?;
             if dist.packagetype == "bdist_wheel" {
-                install::fetch(&client, dist, &cache_dir, &pkg.name, mp.as_ref()).await?
+                match fetched.get(&pkg.name) {
+                    Some(Ok(path)) => path.clone(),
+                    Some(Err(e)) => {
+                        anyhow::bail!("download failed for {}: {e}", pkg.name)
+                    }
+                    None => {
+                        install::fetch(&client, dist, &cache_dir, &pkg.name, mp.as_ref()).await?
+                    }
+                }
             } else {
                 // sdist → PEP 517 build into a wheel first.
                 print_line(format!("  building {} from sdist", pkg.name));

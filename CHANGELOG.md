@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Bounded-concurrency HTTP fetching for resolver metadata prefetch, wheel
+  downloads, and build-dependency installs, with configurable timeout,
+  retry count, backoff base, and concurrency
+  (`PYSPACE_HTTP_TIMEOUT_SECS`, `PYSPACE_HTTP_RETRIES`,
+  `PYSPACE_HTTP_RETRY_BASE_MS`, `PYSPACE_HTTP_CONCURRENCY`)
+- Conditional metadata cache with `ETag` / `Last-Modified` revalidation
+  and sidecar cache metadata; warm `lock`, `sync`, `outdated`, and `info`
+  calls reuse cached index responses
+- Content-addressed wheel store (`wheels/<sha256>/<filename>`) with
+  one-time unpacking into `wheels/<sha256>/unpacked/` and reflink /
+  hardlink installation into `.venv` (safe copy fallback)
+
+### Changed
+
+- `PYSPACE_OFFLINE=1` now fails fast with actionable errors naming the
+  missing metadata, wheel, or git clone and cache path instead of touching
+  the network; cached metadata is served regardless of TTL
+- Resolver prefetches metadata concurrently and `sync` downloads wheels
+  concurrently while keeping deterministic output ordering
+
 ## [0.3.2] - 2026-12-21
 
 ### Fixed

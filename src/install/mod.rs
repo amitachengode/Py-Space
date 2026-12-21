@@ -130,8 +130,85 @@ fn platform_member_ok(member: &str) -> bool {
     }
 }
 
-/// Download `file` into `cache_dir`, verify sha256, and return the path.
-/// Reuses an existing cached file when present and hash-valid.
+/// True when `value` is a 64-character hex sha256 digest.
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sha256_hex(path: &Path) -> std::io::Result<String> {
+    use sha2::Digest;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Locate an already-cached copy of `filename` in the content-addressed
+/// store (or the legacy flat layout).
+fn find_cached_by_filename(cache_dir: &Path, filename: &str) -> Option<PathBuf> {
+    let legacy = cache_dir.join(filename);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(cache_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_sha256_hex)
+        })
+        .map(|dir| dir.join(filename))
+        .filter(|p| p.is_file())
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+fn move_into_content_store(src: &Path, dest: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dest.exists() {
+        std::fs::remove_file(dest)?;
+    }
+    match std::fs::rename(src, dest) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            std::fs::copy(src, dest)?;
+            let _ = std::fs::remove_file(src);
+            Ok(())
+        }
+    }
+}
+
+fn offline_missing(filename: &str, cache_dir: &Path) -> InstallError {
+    PyPiError::Offline(format!(
+        "distribution `{filename}` is not cached under {}",
+        cache_dir.display()
+    ))
+    .into()
+}
+
+/// Download `file` into the content-addressed cache under `cache_dir`,
+/// verify sha256, and return the path.
+///
+/// Layout: `<cache_dir>/<sha256>/<filename>`. Legacy flat cache entries
+/// (`<cache_dir>/<filename>`) are reused and migrated on sight. Files with
+/// no index digest are hashed after download and then addressed by content.
 pub async fn fetch(
     client: &PyPiClient,
     file: &DistFile,
@@ -149,17 +226,63 @@ pub async fn fetch(
     if filename != file.filename {
         return Err(InstallError::BadFilename(file.filename.clone()));
     }
-    let dest = cache_dir.join(filename);
 
-    if dest.exists() {
-        if verify_sha256(&dest, file.sha256.as_deref()).unwrap_or(false) {
+    let expected_hash = file
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_sha256_hex(s))
+        .map(str::to_ascii_lowercase);
+
+    if let Some(hash) = &expected_hash {
+        let dest = cache_dir.join(hash).join(filename);
+        if dest.exists() {
+            if verify_sha256(&dest, Some(hash)).unwrap_or(false) {
+                return Ok(dest);
+            }
+            // Corrupt cache entry — refetch.
+            let _ = std::fs::remove_file(&dest);
+        }
+        // Migrate a legacy flat cache entry if it verifies.
+        let legacy = cache_dir.join(filename);
+        if legacy.is_file() && verify_sha256(&legacy, Some(hash)).unwrap_or(false) {
+            move_into_content_store(&legacy, &dest)?;
             return Ok(dest);
         }
-        // Corrupt cache entry — refetch.
-        std::fs::remove_file(&dest)?;
+        if client.is_offline() {
+            return Err(offline_missing(filename, cache_dir));
+        }
+        client.download(file, &dest, label, mp).await?;
+        return Ok(dest);
     }
 
-    client.download(file, &dest, label, mp).await?;
+    // No usable index digest: reuse any cached file with this basename and
+    // migrate it into the content-addressed layout.
+    if let Some(existing) = find_cached_by_filename(cache_dir, filename) {
+        let hash = sha256_hex(&existing)?;
+        let dest = cache_dir.join(&hash).join(filename);
+        if existing != dest {
+            move_into_content_store(&existing, &dest)?;
+        }
+        return Ok(dest);
+    }
+
+    if client.is_offline() {
+        return Err(offline_missing(filename, cache_dir));
+    }
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = cache_dir.join(format!(".download-{}-{nonce}.tmp", std::process::id()));
+    client.download(file, &tmp, label, mp).await?;
+    let hash = match sha256_hex(&tmp) {
+        Ok(hash) => hash,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    };
+    let dest = cache_dir.join(&hash).join(filename);
+    move_into_content_store(&tmp, &dest)?;
     Ok(dest)
 }
 
@@ -186,27 +309,187 @@ fn verify_sha256(path: &Path, expected: Option<&str>) -> std::io::Result<bool> {
     Ok(actual == expected)
 }
 
+const UNPACKED_MARKER: &str = ".pyspace-complete";
+
+/// Where the unpacked wheel tree lives in the content-addressed cache.
+fn wheel_unpacked_dir(wheel_path: &Path) -> PathBuf {
+    let parent = wheel_path.parent().unwrap_or_else(|| Path::new("."));
+    let parent_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if is_sha256_hex(parent_name) {
+        parent.join("unpacked")
+    } else {
+        let hash = sha256_hex(wheel_path).unwrap_or_else(|_| "unknown".to_string());
+        parent.join("unpacked").join(hash)
+    }
+}
+
+/// Extract a wheel into `store` once; later installs link from this tree.
+/// Extraction happens in a temporary sibling directory and is renamed into
+/// place once complete, so concurrent installs never observe a partial tree.
+fn unpack_wheel_to_store(wheel_path: &Path, store: &Path) -> Result<(), InstallError> {
+    let marker = store.join(UNPACKED_MARKER);
+    if marker.is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = store.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = store.with_file_name(format!(".unpacked-{}-{nonce}.tmp", std::process::id()));
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    std::fs::create_dir_all(&tmp)?;
+    let result = (|| -> Result<(), InstallError> {
+        let file = std::fs::File::open(wheel_path)?;
+        let mut archive = zip::ZipArchive::new(file)?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let name = entry.name()?.into_owned();
+            if name.ends_with('/') {
+                continue;
+            }
+            // Wheels are zip archives — reject absolute paths and `..`
+            // components so a malicious wheel can't escape the store or,
+            // later, site-packages (zip-slip).
+            let Some(rel) = sanitize_rel(std::path::Path::new(&name)) else {
+                continue;
+            };
+            let out = tmp.join(&rel);
+            if let Some(parent) = out.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mode = entry.unix_mode();
+            let mut outfile = std::fs::File::create(&out)?;
+            std::io::copy(&mut entry, &mut outfile)?;
+            #[cfg(unix)]
+            if let Some(mode) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o777));
+            }
+            #[cfg(not(unix))]
+            let _ = mode;
+        }
+        std::fs::write(tmp.join(UNPACKED_MARKER), b"ok\n")?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    if store.exists() {
+        let _ = std::fs::remove_dir_all(store);
+    }
+    match std::fs::rename(&tmp, store) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // Another process may have won the race; accept its complete tree.
+            if marker.is_file() {
+                let _ = std::fs::remove_dir_all(&tmp);
+                Ok(())
+            } else {
+                let _ = std::fs::remove_dir_all(&tmp);
+                Err(e.into())
+            }
+        }
+    }
+}
+
+fn collect_store_files(
+    dir: &Path,
+    base: &Path,
+    out: &mut Vec<(PathBuf, String)>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_store_files(&path, base, out)?;
+        } else if path.is_file() {
+            let rel = path.strip_prefix(base).unwrap_or(&path);
+            let name = rel.to_string_lossy().replace('\\', "/");
+            if name == UNPACKED_MARKER || name.starts_with(".pyspace-") {
+                continue;
+            }
+            out.push((path, name));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn try_reflink(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let src_file = std::fs::File::open(src)?;
+    let dst_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
+    // FICLONE requests a copy-on-write clone from the filesystem. It is the
+    // only way to ask for a reflink without shelling out; failure falls
+    // back to hardlink/copy below.
+    let ret = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
+    if ret == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        drop(dst_file);
+        let _ = std::fs::remove_file(dst);
+        Err(err)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_reflink(_src: &Path, _dst: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "reflink unsupported on this platform",
+    ))
+}
+
+/// Link a cached file into the venv: reflink when supported, else hardlink,
+/// else copy. Never fails just because cache and venv live on different
+/// filesystems.
+fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dst.symlink_metadata().is_ok() {
+        let _ = std::fs::remove_file(dst);
+    }
+    if try_reflink(src, dst).is_ok() {
+        return Ok(());
+    }
+    if std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
 /// Install a wheel file into `site_packages`. Returns the `.dist-info`
-/// directory name installed.
+/// directory name installed. Files are unpacked once into the
+/// content-addressed cache and linked (reflink/hardlink/copy) into place.
 pub fn install_wheel(
     wheel_path: &Path,
     site_packages: &Path,
     venv_bin: &Path,
 ) -> Result<String, InstallError> {
-    let file = std::fs::File::open(wheel_path)?;
-    let mut archive = zip::ZipArchive::new(file)?;
+    let store = wheel_unpacked_dir(wheel_path);
+    unpack_wheel_to_store(wheel_path, &store)?;
+    let mut files = Vec::new();
+    collect_store_files(&store, &store, &mut files)?;
+    files.sort_by(|a, b| a.1.cmp(&b.1));
 
     let mut dist_info = None;
     std::fs::create_dir_all(site_packages)?;
     std::fs::create_dir_all(venv_bin)?;
 
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let name = entry.name()?.into_owned();
-        if name.ends_with('/') {
-            continue;
-        }
-
+    for (src, name) in files {
         // {dist}-{ver}.data/scripts/* go to the venv's bin dir.
         if let Some(idx) = name.find(".data/scripts/") {
             let script = &name[idx + ".data/scripts/".len()..];
@@ -215,8 +498,7 @@ pub fn install_wheel(
                 continue;
             }
             let out = venv_bin.join(script_name);
-            let mut outfile = std::fs::File::create(&out)?;
-            std::io::copy(&mut entry, &mut outfile)?;
+            link_or_copy(&src, &out)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -228,9 +510,7 @@ pub fn install_wheel(
         // Route .data/{scheme}/... entries to their install scheme.
         let (rel, is_dist_info) = route_path(&name);
         let Some(rel) = rel else { continue };
-        // Wheels are zip archives — reject absolute paths and `..`
-        // components so a malicious wheel can't write outside
-        // site-packages (zip-slip).
+        // Sanitize again after `.data` stripping (defense in depth).
         let Some(rel) = sanitize_rel(std::path::Path::new(&rel)) else {
             continue;
         };
@@ -242,17 +522,18 @@ pub fn install_wheel(
         }
 
         let out = site_packages.join(&rel);
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut outfile = std::fs::File::create(&out)?;
-        std::io::copy(&mut entry, &mut outfile)?;
+        link_or_copy(&src, &out)?;
         let _ = is_dist_info;
     }
 
     let dist_info = dist_info.ok_or(InstallError::NoDistInfo)?;
     // Mark installer provenance.
     let installer = site_packages.join(&dist_info).join("INSTALLER");
+    // The file may be hardlinked to the cache store — unlink before writing
+    // so provenance never mutates the shared cached copy.
+    if installer.exists() {
+        let _ = std::fs::remove_file(&installer);
+    }
     std::fs::write(installer, "pyspace\n")?;
 
     // Generate console-script wrappers from entry_points.txt.
@@ -796,6 +1077,123 @@ mod tests {
                 .file_name()
                 .and_then(|n| n.to_str()),
             Some("pkg-1.0-py3-none-any.whl")
+        );
+    }
+    #[tokio::test]
+    async fn fetch_reuses_content_store_and_fails_fast_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("wheels");
+        let filename = "demo-1.0-py3-none-any.whl";
+        let cached = cache_dir.join("abc").join(filename);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, b"wheel-bytes").unwrap();
+        let hash = sha256_hex(&cached).unwrap();
+        let final_path = cache_dir.join(&hash).join(filename);
+        std::fs::create_dir_all(final_path.parent().unwrap()).unwrap();
+        std::fs::rename(&cached, &final_path).unwrap();
+
+        let file = DistFile {
+            filename: filename.into(),
+            url: "http://127.0.0.1:1/should-not-be-contacted".into(),
+            sha256: Some(hash.clone()),
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        let client = PyPiClient::new(None)
+            .unwrap()
+            .with_offline(true)
+            .with_retries(0, std::time::Duration::from_millis(1));
+        let path = fetch(&client, &file, &cache_dir, "demo", None)
+            .await
+            .unwrap();
+        assert_eq!(path, final_path);
+        assert!(path.is_file());
+
+        // Missing artifact in offline mode fails fast with an actionable error.
+        let missing = DistFile {
+            filename: "missing-1.0-py3-none-any.whl".into(),
+            url: "http://127.0.0.1:1/missing.whl".into(),
+            sha256: None,
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        let err = fetch(&client, &missing, &cache_dir, "missing", None)
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("PYSPACE_OFFLINE=1"), "{msg}");
+        assert!(msg.contains("not cached"), "{msg}");
+        assert!(msg.contains(&cache_dir.display().to_string()), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn fetch_migrates_legacy_flat_cache_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("wheels");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let filename = "legacy-1.0-py3-none-any.whl";
+        let legacy = cache_dir.join(filename);
+        std::fs::write(&legacy, b"legacy-wheel").unwrap();
+        let hash = sha256_hex(&legacy).unwrap();
+        let file = DistFile {
+            filename: filename.into(),
+            url: "http://127.0.0.1:1/legacy.whl".into(),
+            sha256: Some(hash.clone()),
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        let client = PyPiClient::new(None)
+            .unwrap()
+            .with_offline(true)
+            .with_retries(0, std::time::Duration::from_millis(1));
+        let path = fetch(&client, &file, &cache_dir, "legacy", None)
+            .await
+            .unwrap();
+        assert_eq!(path, cache_dir.join(&hash).join(filename));
+        assert!(path.is_file());
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn install_unpacks_once_into_content_store_and_keeps_installer_separate() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = "a".repeat(64);
+        let wheel_dir = dir.path().join("wheels").join(&hash);
+        std::fs::create_dir_all(&wheel_dir).unwrap();
+        let wheel = wheel_dir.join("demo-1.0-py3-none-any.whl");
+        {
+            let f = std::fs::File::create(&wheel).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            use std::io::Write;
+            zw.start_file("demo/__init__.py", opts).unwrap();
+            zw.write_all(b"X = 1\n").unwrap();
+            zw.start_file("demo-1.0.dist-info/METADATA", opts).unwrap();
+            zw.write_all(b"Name: demo\nVersion: 1.0\n").unwrap();
+            zw.start_file("demo-1.0.dist-info/INSTALLER", opts).unwrap();
+            zw.write_all(b"original\n").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let site1 = dir.path().join("venv1/site-packages");
+        let bin1 = dir.path().join("venv1/bin");
+        let site2 = dir.path().join("venv2/site-packages");
+        let bin2 = dir.path().join("venv2/bin");
+        install_wheel(&wheel, &site1, &bin1).unwrap();
+        install_wheel(&wheel, &site2, &bin2).unwrap();
+
+        let store = wheel_dir.join("unpacked");
+        assert!(store.join(".pyspace-complete").is_file());
+        assert!(store.join("demo/__init__.py").is_file());
+        assert!(site1.join("demo/__init__.py").is_file());
+        assert!(site2.join("demo/__init__.py").is_file());
+        assert_eq!(
+            std::fs::read_to_string(site1.join("demo-1.0.dist-info/INSTALLER")).unwrap(),
+            "pyspace\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(store.join("demo-1.0.dist-info/INSTALLER")).unwrap(),
+            "original\n"
         );
     }
 }

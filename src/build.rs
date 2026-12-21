@@ -11,6 +11,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::Digest;
 use thiserror::Error;
@@ -327,6 +328,7 @@ async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<Pa
     let resolution =
         resolve::resolve(ctx.client, &build_requires(bs), &ctx.interpreter.version).await?;
     let bin = env.join("bin");
+    let mut jobs: Vec<(String, DistFile)> = Vec::new();
     for (name, pkg) in &resolution.packages {
         let dist = install::select_dist(&pkg.files, ctx.interpreter)
             .ok_or_else(|| BuildError::Backend((*name).clone(), "no dist files".into()))?;
@@ -336,8 +338,29 @@ async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<Pa
                 "build dependency has no wheel".into(),
             ));
         }
-        let wheel = install::fetch(ctx.client, dist, ctx.wheel_cache, name, ctx.mp).await?;
-        install::install_wheel(&wheel, &site, &bin)?;
+        jobs.push((name.clone(), dist.clone()));
+    }
+    let results: Vec<(String, Result<PathBuf, InstallError>)> = futures_util::stream::iter(jobs)
+        .map(|(name, dist)| {
+            let client = ctx.client;
+            let wheel_cache = ctx.wheel_cache;
+            let mp = ctx.mp;
+            async move {
+                let res = install::fetch(client, &dist, wheel_cache, &name, mp).await;
+                (name, res)
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    let mut fetched = std::collections::BTreeMap::new();
+    for (name, result) in results {
+        fetched.insert(name, result?);
+    }
+    for name in resolution.packages.keys() {
+        if let Some(wheel) = fetched.get(name) {
+            install::install_wheel(wheel, &site, &bin)?;
+        }
     }
     std::fs::create_dir_all(&env)?;
     std::fs::write(&done, "")?;

@@ -4,8 +4,8 @@ A fast Python project and environment manager written in Rust — inspired by
 [uv](https://github.com/astral-sh/uv).
 
 > **Personal project:** not a supported product or a drop-in replacement for
-> established tools; behavior may change. Resolution and installs are
-> currently serial. See [CHANGELOG.md](CHANGELOG.md) for release notes.
+> established tools; behavior may change. See [CHANGELOG.md](CHANGELOG.md) for
+> release notes.
 
 ## Install
 
@@ -70,8 +70,16 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   for `publish`.
 - Environment: `PYPI_INDEX_URL`, `PYSPACE_PYTHON`, `PYSPACE_CACHE_DIR`,
   `PYSPACE_OFFLINE`, `PYSPACE_NO_GITIGNORE`, `PYSPACE_REGISTRY_URL`,
-  `PYSPACE_REGISTRY_TTL_SECS`; `PYPI_TOKEN` or `PYPI_USERNAME` +
+  `PYSPACE_REGISTRY_TTL_SECS`, `PYSPACE_HTTP_TIMEOUT_SECS`,
+  `PYSPACE_HTTP_RETRIES`, `PYSPACE_HTTP_RETRY_BASE_MS`,
+  `PYSPACE_HTTP_CONCURRENCY`; `PYPI_TOKEN` or `PYPI_USERNAME` +
   `PYPI_PASSWORD` for `publish`; `RUST_LOG` for logs.
+- Metadata and wheel downloads use bounded concurrency with retries and
+  exponential backoff on transient errors. Cached index responses honor
+  `ETag` / `Last-Modified`, wheels are stored content-addressed under the
+  cache dir and linked into `.venv` via reflink/hardlink (copy fallback),
+  and `PYSPACE_OFFLINE=1` serves cached metadata/wheels without touching the
+  network, failing fast only when an artifact is missing from the cache.
 - `.gitignore` managed block: base Python artifacts plus per-package rules
   fetched from the remote registry (namespace paths read from its
   `manifest.json`) and cached in `~/.cache/pyspace/registry/gitignore`.

@@ -72,6 +72,15 @@ for you) and commit the updated `pyspace.lock`.
 
 ## `pyspace publish` fails
 
+- **Offline cache misses** — `PYSPACE_OFFLINE=1` never hangs on the
+  network; it fails fast when metadata, a wheel, or a git clone is not in
+  the cache. The error names the missing artifact and cache path. Run the
+  command once without `PYSPACE_OFFLINE` (e.g. `pyspace lock` and
+  `pyspace sync`) to populate the cache, then retry offline.
+- **Transient index failures** — 5xx/408/429 and network errors are retried
+  with exponential backoff. Tune with `PYSPACE_HTTP_TIMEOUT_SECS`,
+  `PYSPACE_HTTP_RETRIES`, `PYSPACE_HTTP_RETRY_BASE_MS`, and
+  `PYSPACE_HTTP_CONCURRENCY`.
 - **No credentials** — set `PYPI_TOKEN` (preferred), or `PYPI_USERNAME` +
   `PYPI_PASSWORD`, or put `token`/`username`+`password` in
   `~/.config/pyspace/credentials.toml`. Run `pyspace publish --dry-run`

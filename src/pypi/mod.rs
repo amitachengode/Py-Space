@@ -1,12 +1,20 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::header::{ACCEPT, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED};
 use serde::Deserialize;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 const DEFAULT_INDEX: &str = "https://pypi.org/simple";
 const PYPI_JSON_API: &str = "https://pypi.org/pypi";
 const USER_AGENT: &str = concat!("pyspace/", env!("CARGO_PKG_VERSION"));
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_RETRIES: u32 = 2;
+const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(200);
+const DEFAULT_CONCURRENCY: usize = 8;
 
 #[derive(Debug, Error)]
 pub enum PyPiError {
@@ -20,6 +28,12 @@ pub enum PyPiError {
     Parse(String, String),
     #[error("request timed out after {0:?} fetching `{1}`")]
     Timeout(Duration, String),
+    #[error(
+        "offline mode (PYSPACE_OFFLINE=1): {0} is not in the cache — run the command once without PYSPACE_OFFLINE=1 to populate it"
+    )]
+    Offline(String),
+    #[error("HTTP client closed while fetching `{0}`")]
+    Closed(String),
     #[error("filesystem error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -129,12 +143,26 @@ pub struct PyPiClient {
     /// JSON API base URL — `Some` only when the index is pypi.org
     json_api: Option<String>,
     /// Optional on-disk metadata cache dir (see `crate::cache`).
-    metadata_cache: Option<std::path::PathBuf>,
+    metadata_cache: Option<PathBuf>,
+    /// How long cached metadata is served without revalidation.
+    metadata_ttl: Duration,
+    /// Per-request timeout.
+    timeout: Duration,
+    /// Retry count after the initial attempt.
+    retries: u32,
+    /// Base delay for exponential backoff (`base * 2^attempt`).
+    retry_base: Duration,
+    /// Bounds concurrent in-flight HTTP requests.
+    concurrency: Arc<Semaphore>,
+    /// Fail fast instead of touching the network (`PYSPACE_OFFLINE`).
+    offline: bool,
 }
 
 impl PyPiClient {
     /// Build a client. `index_url` defaults to PyPI; `PYPI_INDEX_URL` env var
-    /// overrides when no explicit value is given.
+    /// overrides when no explicit value is given. Network tuning env vars:
+    /// `PYSPACE_HTTP_TIMEOUT_SECS`, `PYSPACE_HTTP_RETRIES`,
+    /// `PYSPACE_HTTP_RETRY_BASE_MS`, `PYSPACE_HTTP_CONCURRENCY`.
     pub fn new(index_url: Option<String>) -> Result<Self, PyPiError> {
         let index_url = index_url
             .or_else(|| std::env::var("PYPI_INDEX_URL").ok())
@@ -147,9 +175,16 @@ impl PyPiClient {
             None
         };
 
+        let timeout = env_secs("PYSPACE_HTTP_TIMEOUT_SECS", DEFAULT_TIMEOUT);
+        let retries = env_u32("PYSPACE_HTTP_RETRIES").unwrap_or(DEFAULT_RETRIES);
+        let retry_base = env_millis("PYSPACE_HTTP_RETRY_BASE_MS", DEFAULT_RETRY_BASE);
+        let concurrency = env_usize("PYSPACE_HTTP_CONCURRENCY")
+            .unwrap_or(DEFAULT_CONCURRENCY)
+            .max(1);
+
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .build()?;
 
         Ok(Self {
@@ -157,48 +192,220 @@ impl PyPiClient {
             index_url,
             json_api,
             metadata_cache: None,
+            metadata_ttl: crate::cache::METADATA_TTL,
+            timeout,
+            retries,
+            retry_base,
+            concurrency: Arc::new(Semaphore::new(concurrency)),
+            offline: crate::cache::offline_mode(),
         })
     }
 
     /// Enable disk caching of JSON API responses in `dir`.
-    pub fn with_metadata_cache(mut self, dir: std::path::PathBuf) -> Self {
+    pub fn with_metadata_cache(mut self, dir: PathBuf) -> Self {
         self.metadata_cache = Some(dir);
         self
     }
 
-    /// GET with up to 3 attempts on 5xx/timeouts, linear backoff.
-    async fn get(&self, url: &str) -> Result<reqwest::Response, PyPiError> {
-        let mut last_err = None;
-        for attempt in 0..3 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(200 * attempt as u64)).await;
+    /// Override the metadata freshness TTL (mainly for tests).
+    #[cfg(test)]
+    pub fn with_metadata_ttl(mut self, ttl: Duration) -> Self {
+        self.metadata_ttl = ttl;
+        self
+    }
+
+    /// Override the per-request timeout.
+    #[cfg(test)]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Override retry count and exponential backoff base delay.
+    #[cfg(test)]
+    pub fn with_retries(mut self, retries: u32, base_delay: Duration) -> Self {
+        self.retries = retries;
+        self.retry_base = base_delay;
+        self
+    }
+
+    /// Override the maximum number of concurrent HTTP requests.
+    #[cfg(test)]
+    pub fn with_max_concurrency(mut self, max: usize) -> Self {
+        self.concurrency = Arc::new(Semaphore::new(max.max(1)));
+        self
+    }
+
+    /// Force offline mode on/off (defaults to `PYSPACE_OFFLINE`).
+    #[cfg(test)]
+    pub fn with_offline(mut self, offline: bool) -> Self {
+        self.offline = offline;
+        self
+    }
+
+    /// Whether this client refuses network requests.
+    pub fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    async fn acquire_permit(
+        &self,
+        url: &str,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, PyPiError> {
+        self.concurrency
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| PyPiError::Closed(url.to_string()))
+    }
+
+    /// Fetch text with an ETag / Last-Modified-aware on-disk cache.
+    ///
+    /// - Fresh cached bodies are returned without network access.
+    /// - Stale bodies are revalidated with `If-None-Match` /
+    ///   `If-Modified-Since`; HTTP 304 reuses the cached body.
+    /// - Offline mode serves any cached body (fresh or stale) and fails
+    ///   fast with an actionable error when nothing is cached.
+    async fn fetch_cached_text(
+        &self,
+        cache_key: &str,
+        label: &str,
+        url: &str,
+        accept: Option<&str>,
+    ) -> Result<String, PyPiError> {
+        let cached_body = self.metadata_cache.as_ref().and_then(|dir| {
+            crate::cache::read_metadata_in(dir, cache_key)
+                .ok()
+                .flatten()
+        });
+
+        if let Some(dir) = &self.metadata_cache {
+            if cached_body.is_some()
+                && crate::cache::metadata_fresh_within(dir, cache_key, self.metadata_ttl)
+                && let Some(body) = cached_body.clone()
+            {
+                return Ok(body);
             }
-            match self.http.get(url).send().await {
-                Ok(resp) if resp.status().is_success() => return Ok(resp),
-                Ok(resp) if resp.status().as_u16() == 404 => {
-                    return Err(PyPiError::NotFound(url.to_string()));
+            if self.offline {
+                if let Some(body) = cached_body {
+                    return Ok(body);
                 }
-                Ok(resp) if resp.status().is_server_error() => {
-                    last_err = Some(PyPiError::Http {
-                        status: resp.status().as_u16(),
-                        package: url.to_string(),
-                    });
-                }
-                Ok(resp) => {
-                    return Err(PyPiError::Http {
-                        status: resp.status().as_u16(),
-                        package: url.to_string(),
-                    });
-                }
-                Err(e) if e.is_timeout() => {
-                    last_err = Some(PyPiError::Timeout(Duration::from_secs(30), url.to_string()));
-                }
-                Err(e) => return Err(PyPiError::Network(e)),
+                return Err(PyPiError::Offline(format!(
+                    "{label} (cache: {})",
+                    dir.display()
+                )));
             }
+        } else if self.offline {
+            return Err(PyPiError::Offline(label.to_string()));
         }
-        // Every non-returning path above sets `last_err`, so it is always
-        // populated if the loop exhausts its attempts.
-        Err(last_err.expect("retry loop invariant: last_err is set"))
+
+        let mut meta = self
+            .metadata_cache
+            .as_ref()
+            .map(|dir| crate::cache::read_metadata_meta_in(dir, cache_key))
+            .unwrap_or_default();
+        let mut use_conditional = cached_body.is_some();
+        let attempts = self.retries.saturating_add(1);
+        let mut last_err: Option<PyPiError> = None;
+
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(backoff_delay(self.retry_base, attempt - 1)).await;
+            }
+            let permit = self.acquire_permit(url).await?;
+            let mut req = self.http.get(url).timeout(self.timeout);
+            if let Some(accept) = accept {
+                req = req.header(ACCEPT, accept);
+            }
+            if use_conditional {
+                if let Some(etag) = meta.etag.as_deref().filter(|e| !e.is_empty()) {
+                    req = req.header(IF_NONE_MATCH, etag);
+                }
+                if let Some(lm) = meta.last_modified.as_deref().filter(|e| !e.is_empty()) {
+                    req = req.header(IF_MODIFIED_SINCE, lm);
+                }
+            }
+            let resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    drop(permit);
+                    last_err = Some(if e.is_timeout() {
+                        PyPiError::Timeout(self.timeout, url.to_string())
+                    } else {
+                        PyPiError::Network(e)
+                    });
+                    continue;
+                }
+            };
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_MODIFIED {
+                let etag = header_string(&resp, ETAG).or(meta.etag.clone());
+                let lm = header_string(&resp, LAST_MODIFIED).or(meta.last_modified.clone());
+                drop(permit);
+                if let (Some(dir), Some(body)) = (&self.metadata_cache, cached_body.clone()) {
+                    let _ = crate::cache::mark_metadata_fetched_in(
+                        dir,
+                        cache_key,
+                        etag,
+                        lm,
+                        Some(url.to_string()),
+                    );
+                    return Ok(body);
+                }
+                // 304 without a cached body: retry unconditionally.
+                use_conditional = false;
+                meta = crate::cache::MetadataMeta::default();
+                last_err = Some(PyPiError::Parse(
+                    label.to_string(),
+                    "HTTP 304 without a cached response".into(),
+                ));
+                continue;
+            }
+            if status == reqwest::StatusCode::NOT_FOUND {
+                drop(permit);
+                return Err(PyPiError::NotFound(url.to_string()));
+            }
+            if status.is_success() {
+                let etag = header_string(&resp, ETAG);
+                let lm = header_string(&resp, LAST_MODIFIED);
+                let text = match resp.text().await {
+                    Ok(text) => text,
+                    Err(e) => {
+                        drop(permit);
+                        last_err = Some(if e.is_timeout() {
+                            PyPiError::Timeout(self.timeout, url.to_string())
+                        } else {
+                            PyPiError::Network(e)
+                        });
+                        continue;
+                    }
+                };
+                drop(permit);
+                if let Some(dir) = &self.metadata_cache {
+                    let _ = crate::cache::write_metadata_in(dir, cache_key, &text);
+                    let new_meta = crate::cache::MetadataMeta {
+                        etag,
+                        last_modified: lm,
+                        url: Some(url.to_string()),
+                        fetched_at: Some(crate::cache::now_unix()),
+                    };
+                    let _ = crate::cache::write_metadata_meta_in(dir, cache_key, &new_meta);
+                }
+                return Ok(text);
+            }
+            let code = status.as_u16();
+            drop(permit);
+            let err = PyPiError::Http {
+                status: code,
+                package: url.to_string(),
+            };
+            if retryable_status(status) {
+                last_err = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+        Err(last_err.unwrap_or_else(|| PyPiError::Timeout(self.timeout, url.to_string())))
     }
 
     /// Fetch all metadata for `name`. Tries the JSON API when available,
@@ -208,6 +415,9 @@ impl PyPiClient {
             match self.fetch_json(name, api).await {
                 Ok(meta) => return Ok(meta),
                 Err(PyPiError::NotFound(_)) => {}
+                // Offline with no cached JSON response: fall back to a cached
+                // simple-index response if one exists.
+                Err(PyPiError::Offline(_)) => return self.fetch_simple(name).await,
                 Err(e) => {
                     tracing::debug!(
                         "JSON API failed for {name}, falling back to simple index: {e}"
@@ -233,48 +443,38 @@ impl PyPiClient {
             return Err(PyPiError::NotFound(name.to_string()));
         }
         let key = format!("{name}@{version}");
-        if let Some(dir) = &self.metadata_cache
-            && crate::cache::metadata_fresh_in(dir, &key)
-            && let Ok(Some(text)) = crate::cache::read_metadata_in(dir, &key)
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-        {
-            return Ok(Some(extract_requires_dist(&v)));
-        }
         let url = format!(
             "{api}/{}/{}/json",
             encode_path_segment(&norm),
             encode_path_segment(version)
         );
-        let resp = self.get(&url).await?;
-        let text = resp.text().await?;
-        if let Some(dir) = &self.metadata_cache {
-            let _ = crate::cache::write_metadata_in(dir, &key, &text);
-        }
+        let text = self
+            .fetch_cached_text(
+                &key,
+                &format!("dependency metadata for `{name}=={version}`"),
+                &url,
+                Some("application/json"),
+            )
+            .await?;
         let v: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| PyPiError::Parse(name.to_string(), e.to_string()))?;
         Ok(Some(extract_requires_dist(&v)))
     }
 
     async fn fetch_json(&self, name: &str, api: &str) -> Result<PackageMetadata, PyPiError> {
-        // Serve fresh cached metadata without hitting the network.
-        if let Some(dir) = &self.metadata_cache
-            && crate::cache::metadata_fresh_in(dir, name)
-            && let Ok(Some(text)) = crate::cache::read_metadata_in(dir, name)
-            && let Ok(resp) = serde_json::from_str::<JsonResponse>(&text)
-        {
-            return Ok(json_response_to_metadata(resp));
-        }
-
         let norm = normalize_name(name);
         if norm.is_empty() {
             return Err(PyPiError::NotFound(name.to_string()));
         }
         let url = format!("{api}/{}/json", encode_path_segment(&norm));
-        let resp = self.get(&url).await?;
-        let text = resp.text().await?;
-        if let Some(dir) = &self.metadata_cache {
-            let _ = crate::cache::write_metadata_in(dir, name, &text);
-        }
+        let text = self
+            .fetch_cached_text(
+                name,
+                &format!("package `{name}`"),
+                &url,
+                Some("application/json"),
+            )
+            .await?;
         let body: JsonResponse = serde_json::from_str(&text)
             .map_err(|e| PyPiError::Parse(name.to_string(), e.to_string()))?;
         Ok(json_response_to_metadata(body))
@@ -286,14 +486,23 @@ impl PyPiClient {
             return Err(PyPiError::NotFound(name.to_string()));
         }
         let url = format!("{}/{}", self.index_url, encode_path_segment(&norm));
-        let resp = self.get(&url).await?;
-        let html = resp.text().await?;
+        let key = format!("simple-{norm}");
+        let html = self
+            .fetch_cached_text(
+                &key,
+                &format!("package `{name}` from the simple index"),
+                &url,
+                Some("text/html"),
+            )
+            .await?;
         parse_simple_index(&html, &norm, &format!("{url}/"))
             .map_err(|e| PyPiError::Parse(name.to_string(), e))
     }
+
     /// Download a distribution file to `dest`, verifying sha256 when the
     /// index provided one. Streams to disk with a progress bar.
-    /// Returns bytes written.
+    /// Returns bytes written. Retries transient 5xx/network failures with
+    /// exponential backoff.
     pub async fn download(
         &self,
         file: &DistFile,
@@ -301,55 +510,159 @@ impl PyPiClient {
         label: &str,
         mp: Option<&indicatif::MultiProgress>,
     ) -> Result<u64, PyPiError> {
-        let mut resp = self.get(&file.url).await?;
-        let pb = download_bar(label, resp.content_length(), mp);
-
+        if self.offline {
+            return Err(PyPiError::Offline(format!(
+                "distribution `{}`",
+                file.filename
+            )));
+        }
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let mut out = tokio::fs::File::create(dest).await?;
-        let mut hasher = file.sha256.is_some().then(|| {
-            use sha2::Digest;
-            sha2::Sha256::new()
-        });
-        let mut downloaded = 0u64;
-
-        let streamed: Result<(), PyPiError> = async {
-            while let Some(chunk) = resp.chunk().await? {
-                if let Some(h) = hasher.as_mut() {
-                    use sha2::Digest;
-                    h.update(&chunk);
+        let attempts = self.retries.saturating_add(1);
+        let mut last_err: Option<PyPiError> = None;
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(backoff_delay(self.retry_base, attempt - 1)).await;
+            }
+            let permit = self.acquire_permit(&file.url).await?;
+            let resp = match self.http.get(&file.url).timeout(self.timeout).send().await {
+                Ok(resp) => resp,
+                Err(e) => {
+                    drop(permit);
+                    last_err = Some(if e.is_timeout() {
+                        PyPiError::Timeout(self.timeout, file.url.clone())
+                    } else {
+                        PyPiError::Network(e)
+                    });
+                    continue;
                 }
-                tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await?;
-                downloaded += chunk.len() as u64;
-                pb.set_position(downloaded);
+            };
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                drop(permit);
+                return Err(PyPiError::NotFound(file.url.clone()));
             }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = streamed {
+            if !status.is_success() {
+                drop(permit);
+                let err = PyPiError::Http {
+                    status: status.as_u16(),
+                    package: file.url.clone(),
+                };
+                if retryable_status(status) {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+            let mut resp = resp;
+            let pb = download_bar(label, resp.content_length(), mp);
+            let mut out = match tokio::fs::File::create(dest).await {
+                Ok(out) => out,
+                Err(e) => {
+                    pb.finish_and_clear();
+                    drop(permit);
+                    return Err(PyPiError::Io(e));
+                }
+            };
+            let mut hasher = file.sha256.is_some().then(|| {
+                use sha2::Digest;
+                sha2::Sha256::new()
+            });
+            let mut downloaded = 0u64;
+            let mut transient: Option<PyPiError> = None;
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if let Some(h) = hasher.as_mut() {
+                            use sha2::Digest;
+                            h.update(&chunk);
+                        }
+                        if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await
+                        {
+                            transient = Some(PyPiError::Io(e));
+                            break;
+                        }
+                        downloaded += chunk.len() as u64;
+                        pb.set_position(downloaded);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        transient = Some(if e.is_timeout() {
+                            PyPiError::Timeout(self.timeout, file.url.clone())
+                        } else {
+                            PyPiError::Network(e)
+                        });
+                        break;
+                    }
+                }
+            }
             drop(out);
-            pb.finish_and_clear();
-            let _ = tokio::fs::remove_file(dest).await;
-            return Err(e);
-        }
-        drop(out);
-        pb.finish_and_clear();
-
-        if let (Some(expected), Some(h)) = (&file.sha256, hasher) {
-            use sha2::Digest;
-            let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            if actual != *expected {
+            drop(permit);
+            if let Some(err) = transient {
+                pb.finish_and_clear();
                 let _ = tokio::fs::remove_file(dest).await;
-                return Err(PyPiError::Parse(
-                    file.filename.clone(),
-                    format!("sha256 mismatch: expected {expected}, got {actual}"),
-                ));
+                last_err = Some(err);
+                continue;
             }
+            pb.finish_and_clear();
+            if let (Some(expected), Some(h)) = (&file.sha256, hasher) {
+                use sha2::Digest;
+                let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+                if actual != *expected {
+                    let _ = tokio::fs::remove_file(dest).await;
+                    return Err(PyPiError::Parse(
+                        file.filename.clone(),
+                        format!("sha256 mismatch: expected {expected}, got {actual}"),
+                    ));
+                }
+            }
+            println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
+            return Ok(downloaded);
         }
-        println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
-        Ok(downloaded)
+        Err(last_err.unwrap_or_else(|| PyPiError::Timeout(self.timeout, file.url.clone())))
     }
+}
+
+fn header_string(resp: &reqwest::Response, name: reqwest::header::HeaderName) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+fn retryable_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || matches!(status.as_u16(), 408 | 429)
+}
+
+fn backoff_delay(base: Duration, retry_index: u32) -> Duration {
+    let factor = 1u32.checked_shl(retry_index.min(10)).unwrap_or(1024);
+    base.saturating_mul(factor)
+}
+
+fn env_u32(name: &str) -> Option<u32> {
+    std::env::var(name).ok()?.trim().parse::<u32>().ok()
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.trim().parse::<usize>().ok()
+}
+
+fn env_secs(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(Duration::from_secs_f64)
+        .unwrap_or(default)
+}
+
+fn env_millis(name: &str, default: Duration) -> Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(default)
 }
 
 /// Progress bar for a single file download. Hidden when stderr isn't a
@@ -662,6 +975,7 @@ fn resolve_url(href: &str, page_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
 
     #[test]
     fn normalize_names() {
@@ -774,6 +1088,313 @@ mod tests {
     fn client_mirror_has_no_json_api() {
         let client = PyPiClient::new(Some("https://mirror.example/simple".into())).unwrap();
         assert!(client.json_api.is_none());
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct TestRequest {
+        path: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl TestRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    struct TestResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+        delay: Duration,
+    }
+
+    impl TestResponse {
+        fn ok(body: impl Into<String>) -> Self {
+            Self {
+                status: 200,
+                headers: Vec::new(),
+                body: body.into(),
+                delay: Duration::ZERO,
+            }
+        }
+        fn status(status: u16) -> Self {
+            Self {
+                status,
+                headers: Vec::new(),
+                body: String::new(),
+                delay: Duration::ZERO,
+            }
+        }
+        fn header(mut self, k: &str, v: &str) -> Self {
+            self.headers.push((k.to_string(), v.to_string()));
+            self
+        }
+        fn delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+    }
+
+    async fn start_server<F>(
+        handler: F,
+    ) -> (
+        String,
+        Arc<Mutex<Vec<TestRequest>>>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )
+    where
+        F: Fn(&TestRequest) -> TestResponse + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let handler = Arc::new(handler);
+        let task = tokio::spawn({
+            let log = log.clone();
+            let max_active = max_active.clone();
+            let in_flight = in_flight.clone();
+            async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let log = log.clone();
+                    let max_active = max_active.clone();
+                    let in_flight = in_flight.clone();
+                    let handler = handler.clone();
+                    tokio::spawn(async move {
+                        let mut data = Vec::new();
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match stream.read(&mut buf).await {
+                                Ok(0) => return,
+                                Ok(n) => {
+                                    data.extend_from_slice(&buf[..n]);
+                                    if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&data);
+                        let mut lines = text.split("\r\n");
+                        let path = lines
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let mut headers = Vec::new();
+                        for line in lines {
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+                            }
+                        }
+                        let req = TestRequest { path, headers };
+                        let resp = handler(&req);
+                        let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(cur, Ordering::SeqCst);
+                        if !resp.delay.is_zero() {
+                            tokio::time::sleep(resp.delay).await;
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        log.lock().unwrap().push(req);
+                        let reason = match resp.status {
+                            200 => "OK",
+                            304 => "Not Modified",
+                            404 => "Not Found",
+                            500 => "Internal Server Error",
+                            _ => "Status",
+                        };
+                        let mut out = format!(
+                            "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                            resp.status,
+                            reason,
+                            resp.body.len()
+                        );
+                        for (k, v) in resp.headers {
+                            out.push_str(&format!("{k}: {v}\r\n"));
+                        }
+                        out.push_str("\r\n");
+                        let _ = stream.write_all(out.as_bytes()).await;
+                        let _ = stream.write_all(resp.body.as_bytes()).await;
+                    });
+                }
+            }
+        });
+        (format!("http://{addr}"), log, max_active, task)
+    }
+
+    const DEMO_HTML: &str = r#"<a href="demo-1.0-py3-none-any.whl">demo</a>"#;
+
+    #[tokio::test]
+    async fn retries_transient_5xx_with_backoff() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_h = attempts.clone();
+        let (base, log, _max, _task) = start_server(move |_req| {
+            let n = attempts_h.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                TestResponse::status(500)
+            } else {
+                TestResponse::ok(DEMO_HTML)
+            }
+        })
+        .await;
+        let client = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_retries(2, Duration::from_millis(1))
+            .with_timeout(Duration::from_secs(2));
+        let meta = client.package_metadata("demo").await.unwrap();
+        assert!(meta.releases.contains_key("1.0"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(log.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_404() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_h = attempts.clone();
+        let (base, _log, _max, _task) = start_server(move |_req| {
+            attempts_h.fetch_add(1, Ordering::SeqCst);
+            TestResponse::status(404)
+        })
+        .await;
+        let client = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_retries(3, Duration::from_millis(1));
+        let err = client.package_metadata("missing").await.unwrap_err();
+        assert!(matches!(err, PyPiError::NotFound(_)));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn conditional_cache_uses_etag_and_last_modified() {
+        let cache = tempfile::tempdir().unwrap();
+        let (base, log, _max, _task) = start_server(|req| {
+            if req.header("if-none-match") == Some("\"v1\"")
+                && req.header("if-modified-since").is_some()
+            {
+                TestResponse::status(304)
+            } else {
+                TestResponse::ok(DEMO_HTML)
+                    .header("ETag", "\"v1\"")
+                    .header("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+            }
+        })
+        .await;
+        let client = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_metadata_cache(cache.path().to_path_buf())
+            .with_metadata_ttl(Duration::ZERO)
+            .with_retries(0, Duration::from_millis(1));
+        let first = client.package_metadata("demo").await.unwrap();
+        let second = client.package_metadata("demo").await.unwrap();
+        assert!(first.releases.contains_key("1.0"));
+        assert!(second.releases.contains_key("1.0"));
+        let requests = log.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].header("if-none-match"), Some("\"v1\""));
+        assert_eq!(
+            requests[1].header("if-modified-since"),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT")
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_uses_cached_metadata_and_fails_fast_when_missing() {
+        let cache = tempfile::tempdir().unwrap();
+        let (base, log, _max, _task) = start_server(|_req| TestResponse::ok(DEMO_HTML)).await;
+        let online = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_metadata_cache(cache.path().to_path_buf())
+            .with_retries(0, Duration::from_millis(1));
+        online.package_metadata("demo").await.unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+
+        let offline = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_metadata_cache(cache.path().to_path_buf())
+            .with_metadata_ttl(Duration::ZERO)
+            .with_offline(true);
+        let meta = offline.package_metadata("demo").await.unwrap();
+        assert!(meta.releases.contains_key("1.0"));
+        let err = offline.package_metadata("not-cached").await.unwrap_err();
+        assert!(matches!(err, PyPiError::Offline(_)));
+        assert!(err.to_string().contains("PYSPACE_OFFLINE=1"));
+        // No network request was made by the offline client.
+        assert_eq!(log.lock().unwrap().len(), 1);
+
+        let dist = DistFile {
+            filename: "demo-1.0-py3-none-any.whl".into(),
+            url: format!("{base}/files/demo-1.0-py3-none-any.whl"),
+            sha256: None,
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        let dest = cache.path().join("wheel.whl");
+        let err = offline
+            .download(&dist, &dest, "demo", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PyPiError::Offline(_)));
+        assert!(!dest.exists());
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bounded_concurrency_limits_in_flight_requests() {
+        let (base, _log, max_active, _task) = start_server(|req| {
+            let name = req.path.rsplit('/').next().unwrap_or("demo").to_string();
+            TestResponse::ok(format!(
+                r#"<a href="{name}-1.0-py3-none-any.whl">{name}</a>"#
+            ))
+            .delay(Duration::from_millis(40))
+        })
+        .await;
+        let client = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_max_concurrency(2)
+            .with_retries(0, Duration::from_millis(1))
+            .with_timeout(Duration::from_secs(5));
+        let names: Vec<String> = (0..6).map(|i| format!("pkg{i}")).collect();
+        let results: Vec<_> = futures_util::stream::iter(names)
+            .map(|name| {
+                let client = &client;
+                async move { client.package_metadata(&name).await }
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        assert!(results.iter().all(|r| r.is_ok()), "{results:?}");
+        let peak = max_active.load(Ordering::SeqCst);
+        assert!(peak <= 2, "peak concurrency {peak} exceeded bound");
+        assert_eq!(peak, 2, "expected concurrent fetches, peak was {peak}");
+    }
+
+    #[tokio::test]
+    async fn timeout_is_reported() {
+        let (base, _log, _max, _task) =
+            start_server(|_req| TestResponse::ok(DEMO_HTML).delay(Duration::from_millis(300)))
+                .await;
+        let client = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_retries(0, Duration::from_millis(1))
+            .with_timeout(Duration::from_millis(40));
+        let err = client.package_metadata("demo").await.unwrap_err();
+        assert!(matches!(err, PyPiError::Timeout(..)), "{err:?}");
     }
 
     /// Live test against real PyPI. Run manually:

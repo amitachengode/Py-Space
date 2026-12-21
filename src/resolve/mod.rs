@@ -2,12 +2,16 @@ use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::str::FromStr;
 
+use futures_util::StreamExt;
 use pep440_rs::{Version, VersionSpecifiers};
 use pep508_rs::marker::MarkerEnvironment;
 use pep508_rs::{ExtraName, Requirement, VersionOrUrl};
 use thiserror::Error;
 
 use crate::pypi::{DistFile, MetadataSource, PackageMetadata, PyPiError};
+
+/// Maximum concurrent metadata prefetches issued by the resolver.
+const PREFETCH_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum ResolveError {
@@ -235,6 +239,39 @@ struct ResolveState<'a, 'b, M: MetadataSource + ?Sized> {
     meta_cache: BTreeMap<String, PackageMetadata>,
 }
 
+/// Warm `state.meta_cache` for `names` concurrently (bounded). Failures are
+/// ignored here and surface when the resolver actually requests that
+/// package, preserving deterministic error selection.
+async fn prefetch_metadata<M>(state: &mut ResolveState<'_, '_, M>, names: &[String])
+where
+    M: MetadataSource + ?Sized + Sync + Send,
+{
+    let source = state.source;
+    let mut seen = std::collections::BTreeSet::new();
+    let pending: Vec<String> = names
+        .iter()
+        .filter(|n| !state.meta_cache.contains_key(*n) && seen.insert((*n).clone()))
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    let results: Vec<(String, Result<PackageMetadata, PyPiError>)> =
+        futures_util::stream::iter(pending)
+            .map(|name| async move {
+                let res = source.package_metadata(&name).await;
+                (name, res)
+            })
+            .buffer_unordered(PREFETCH_CONCURRENCY)
+            .collect()
+            .await;
+    for (name, res) in results {
+        if let Ok(meta) = res {
+            state.meta_cache.insert(name, meta);
+        }
+    }
+}
+
 /// Resolve `requirements` (PEP 508 strings) for `python`. Deterministic:
 /// candidates are tried newest-first and output is sorted by name.
 pub async fn resolve<M>(
@@ -264,6 +301,8 @@ where
         active_extras: BTreeMap::new(),
         meta_cache: BTreeMap::new(),
     };
+    let names: Vec<String> = queue.iter().map(req_name).collect();
+    prefetch_metadata(&mut state, &names).await;
     resolve_queue(&mut state, &mut queue).await?;
     Ok(Resolution {
         packages: state.chosen,
@@ -314,7 +353,9 @@ where
                             .into_iter()
                             .filter(|d| d.evaluate_markers(state.env, &new_extras))
                             .collect();
+                        let dep_names: Vec<String> = deps.iter().map(req_name).collect();
                         queue.extend(deps);
+                        prefetch_metadata(state, &dep_names).await;
                     }
                 }
                 continue;
@@ -362,6 +403,8 @@ where
                     .filter(|d| d.evaluate_markers(state.env, &parent_extras))
                     .collect();
 
+                let sub_names: Vec<String> = sub_queue.iter().map(req_name).collect();
+                prefetch_metadata(state, &sub_names).await;
                 match resolve_queue(state, &mut sub_queue).await {
                     Ok(()) => {
                         pinned = true;

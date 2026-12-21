@@ -12,7 +12,7 @@ pyspace is doing. Implementation lives in `src/`:
 | `resolve` | PEP 508 requirements → pinned versions |
 | `source` | Path/git dependency acquisition + metadata |
 | `lock` | TOML lockfile read/write |
-| `install` | Wheel download/verify/extract into site-packages |
+| `install` | Content-addressed wheel cache + link/copy install into site-packages |
 | `build` | PEP 517 backend drives: sdist/source → wheel, project sdist/wheel |
 | `publish` | Legacy index upload API client + artifact metadata extraction |
 | `cache` | Global cache at `~/.cache/pyspace` |
@@ -42,6 +42,13 @@ newest version satisfying the specifier whose files support the target
 transitively; dependency cycles are resolved without recursing forever.
 Result: a deterministic pin set written to `pyspace.lock`.
 
+Metadata prefetches and wheel downloads run with bounded concurrency
+(`PYSPACE_HTTP_CONCURRENCY`, default 8) through a shared semaphore. Each request has a configurable
+timeout (`PYSPACE_HTTP_TIMEOUT_SECS`, default 30) and transient 5xx, 408,
+429, timeout, or network failures are retried with exponential backoff
+(`PYSPACE_HTTP_RETRIES`, default 2 retries; `PYSPACE_HTTP_RETRY_BASE_MS`,
+default 200 ms). 404 and other non-transient errors fail immediately.
+
 URL requirements (`name @ file:...`, `name @ git+...`) are split out
 before index resolution (`src/source.rs`): path deps read
 `pyproject.toml` metadata directly (paths are relative to the project
@@ -54,23 +61,33 @@ table in the lockfile instead of index files.
 Dependency metadata comes from PyPI's JSON API: the top-level
 `requires_dist` covers the latest release, and non-latest pins trigger a
 per-version `{name}/{version}/json` lookup (cached under
-`metadata/{name}@{version}.json`). Packages resolved through a non-PyPI
-simple index have no dependency metadata at all — they lock with no
-transitive deps.
+`metadata/`). Packages resolved through a non-PyPI simple index have no
+dependency metadata at all — they lock with no transitive deps.
 
 ## Caching
 
 `~/.cache/pyspace` (or `$XDG_CACHE_HOME/pyspace`) holds:
 
-- `wheels/` — downloaded `.whl` files, sha256-verified against index
-  metadata before reuse; also where sdist-built wheels are stored
-- `metadata/` — cached index responses, fresh for 5 minutes
-  (`cache::METADATA_TTL`)
+- `wheels/` — content-addressed wheel store: downloads live at
+  `wheels/<sha256>/<filename>` (legacy flat entries are migrated on use),
+  sha256-verified against index metadata before reuse, and unpacked once
+  per wheel into `wheels/<sha256>/unpacked/`; also where sdist-built wheels
+  are stored
+- `metadata/` — cached index responses with sidecar `.meta.json` files
+  storing `ETag`, `Last-Modified`, URL, and fetch time. Responses younger
+  than 5 minutes (`cache::METADATA_TTL`) are served from disk; stale ones
+  revalidate with `If-None-Match` / `If-Modified-Since` and reuse the cached
+  body on HTTP 304
 - `build/` — isolated PEP 517 build environments, unpacked sdists,
   build outputs, keyed by a hash of the build requirements
 - `git/` — shallow clones of `git+` dependencies, reused across locks
 
 `pyspace cache clean` wipes all of it; `status` reports size.
+
+With `PYSPACE_OFFLINE=1` (or any truthy value) the client never touches the
+network: cached metadata and wheels are used regardless of TTL, cached git
+clones are reused, and missing artifacts fail immediately with an error
+naming the cache location and how to populate it.
 
 ## Wheel installs
 
@@ -78,11 +95,13 @@ transitive deps.
 package (wheel tags are matched against the interpreter — wrong-platform
 wheels are skipped in favor of an sdist when needed), skips packages
 whose `{name}-{version}.dist-info` already exists in site-packages,
-downloads the rest hash-verified into the wheel cache with a progress
-bar, and extracts them into `.venv/lib/pythonX.Y/site-packages`
-— including `.data/{scheme}` routing and console scripts generated from
-`entry_points.txt` into `.venv/bin` (dotted attributes like
-`pkg.mod:Class.method` are supported). Afterwards, anything in
+downloads the rest concurrently, hash-verified into the content-addressed
+wheel cache with a progress bar, unpacks each wheel once into the cache,
+and links its files into `.venv/lib/pythonX.Y/site-packages` using a
+reflink (Linux `FICLONE`) when supported, then a hardlink, falling back to
+a copy across filesystems — including `.data/{scheme}` routing and console
+scripts generated from `entry_points.txt` into `.venv/bin` (dotted
+attributes like `pkg.mod:Class.method` are supported). Afterwards, anything in
 site-packages not present in the lockfile is uninstalled, including console
 scripts declared in removed packages' `entry_points.txt`. Packages with a
 `[package.source]` table skip the installed-check and are rebuilt from

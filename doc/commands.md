@@ -189,6 +189,14 @@ Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
   clones are not counted)
 - `clean` — delete the whole cache (wheels, metadata, build envs, git clones)
 
+Index metadata is cached with `ETag` / `Last-Modified` conditional
+revalidation (5-minute TTL), wheels are stored content-addressed by sha256
+and linked into `.venv` via reflink/hardlink with copy fallback. Network
+tuning: `PYSPACE_HTTP_TIMEOUT_SECS`, `PYSPACE_HTTP_RETRIES`,
+`PYSPACE_HTTP_RETRY_BASE_MS`, `PYSPACE_HTTP_CONCURRENCY`. With
+`PYSPACE_OFFLINE=1` cached artifacts are used offline and missing ones fail
+fast with an actionable error.
+
 ## `pyspace gitignore sync | status | apply [--dry-run]`
 
 Manage the package-specific rules written into the managed `.gitignore`

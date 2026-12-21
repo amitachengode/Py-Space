@@ -217,6 +217,12 @@ pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
     if dir.join(".git").exists() {
         return Ok(dir);
     }
+    if crate::cache::offline_mode() {
+        anyhow::bail!(
+            "offline mode (PYSPACE_OFFLINE=1): git dependency `{url}` is not cached at {} — run once without PYSPACE_OFFLINE=1 to clone it",
+            dir.display()
+        );
+    }
     if dir.exists() {
         std::fs::remove_dir_all(&dir)?;
     }
