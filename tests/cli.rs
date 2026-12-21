@@ -183,6 +183,11 @@ fn nested_help_forms_work() {
             vec!["cache", "help", "status"],
             vec!["cache", "status", "--help"],
         ),
+        (vec!["help", "cache", "dir"], vec!["cache", "dir", "--help"]),
+        (
+            vec!["cache", "help", "prune"],
+            vec!["cache", "prune", "--help"],
+        ),
     ] {
         let a = pyspace().args(&via_help).output().unwrap();
         let b = pyspace().args(&via_flag).output().unwrap();
@@ -513,4 +518,355 @@ fn run_with_and_tool_run_use_ephemeral_env_without_touching_manifest() {
     );
     assert!(!dir.path().join("pyspace.lock").exists());
     assert!(!dir.path().join(".venv").exists());
+}
+
+fn write_local_pkg(base: &std::path::Path, name: &str) {
+    let pkg = base.join(name);
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::write(
+        pkg.join("pyproject.toml"),
+        format!("[project]\nname = \"{name}\"\nversion = \"0.1.0\"\ndependencies = []\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn lock_check_and_offline_work_without_rewriting() {
+    let base = tempfile::tempdir().unwrap();
+    let proj = base.path().join("proj");
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_local_pkg(base.path(), "localpkg");
+    let manifest = "[project]\nname = \"lock-check-proj\"\nversion = \"0.1.0\"\nrequires-python = \">=3.9\"\ndependencies = [\"localpkg @ file:../localpkg\"]\n";
+    std::fs::write(proj.join("pyproject.toml"), manifest).unwrap();
+
+    // Missing lock: --check fails and does not create one.
+    let out = pyspace()
+        .args(["lock", "--check", "--offline"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("missing") || stderr.contains("No such file"),
+        "{stderr}"
+    );
+    assert!(!proj.join("pyspace.lock").exists());
+
+    // Create the lock offline using only local source metadata.
+    let out = pyspace()
+        .args(["lock", "--offline"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock_before = std::fs::read_to_string(proj.join("pyspace.lock")).unwrap();
+    assert!(lock_before.contains("localpkg"), "{lock_before}");
+
+    // Fresh lock: --check succeeds and leaves the file byte-identical.
+    let out = pyspace()
+        .args(["lock", "--check", "--offline"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("up to date"));
+    assert_eq!(
+        std::fs::read_to_string(proj.join("pyspace.lock")).unwrap(),
+        lock_before
+    );
+
+    // Stale lock (manifest requires-python changed): --check fails and
+    // does not rewrite the lockfile.
+    std::fs::write(
+        proj.join("pyproject.toml"),
+        manifest.replace(">=3.9", ">=3.10"),
+    )
+    .unwrap();
+    let out = pyspace()
+        .args(["lock", "--check", "--offline"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("out of date"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(proj.join("pyspace.lock")).unwrap(),
+        lock_before
+    );
+
+    // sync accepts --offline and works from the lock without network.
+    let out = pyspace()
+        .args(["sync", "--dry-run", "--offline"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("localpkg"),
+        "stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn export_hashes_and_dependency_group_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        r#"[project]
+name = "groups-cli-proj"
+version = "0.1.0"
+dependencies = ["base"]
+
+[dependency-groups]
+dev = ["devdep"]
+docs = ["docsdep", { include-group = "lint" }]
+lint = ["lintdep"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("pyspace.lock"),
+        r#"version = 1
+
+[[package]]
+name = "base"
+version = "1.0.0"
+
+[[package.files]]
+filename = "base-1.0.0-py3-none-any.whl"
+url = "https://example.invalid/base.whl"
+sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+packagetype = "bdist_wheel"
+
+[[package.files]]
+filename = "base-1.0.0.tar.gz"
+url = "https://example.invalid/base.tar.gz"
+sha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+packagetype = "sdist"
+
+[[package]]
+name = "devdep"
+version = "2.0.0"
+
+[[package]]
+name = "docsdep"
+version = "3.0.0"
+
+[[package]]
+name = "lintdep"
+version = "4.0.0"
+"#,
+    )
+    .unwrap();
+
+    // Default export remains plain and excludes dev/other groups.
+    let out = pyspace()
+        .arg("export")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base==1.0.0"), "{stdout}");
+    assert!(!stdout.contains("devdep"), "{stdout}");
+    assert!(!stdout.contains("--hash"), "{stdout}");
+
+    // --hashes emits pip-compatible sha256 lines for all locked files.
+    let out = pyspace()
+        .args(["export", "--hashes"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base==1.0.0 \\"), "{stdout}");
+    assert!(stdout.contains("--hash=sha256:aaaa"), "stdout: {stdout}");
+    assert!(stdout.contains("--hash=sha256:bbbb"), "stdout: {stdout}");
+    // --no-hashes restores plain pins (and overrides an earlier --hashes).
+    let out = pyspace()
+        .args(["export", "--hashes", "--no-hashes"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base==1.0.0\n"), "{stdout}");
+    assert!(!stdout.contains("--hash"), "{stdout}");
+
+    // --with-dev includes the dev group; --group docs resolves includes.
+    let out = pyspace()
+        .args(["export", "--with-dev"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("devdep==2.0.0"), "{stdout}");
+    assert!(!stdout.contains("docsdep"), "{stdout}");
+
+    let out = pyspace()
+        .args(["export", "--group", "docs"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base==1.0.0"), "{stdout}");
+    assert!(stdout.contains("docsdep==3.0.0"), "{stdout}");
+    assert!(stdout.contains("lintdep==4.0.0"), "{stdout}");
+    assert!(!stdout.contains("devdep"), "{stdout}");
+
+    let out = pyspace()
+        .args(["export", "--with-dev", "--no-default-groups"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base==1.0.0"), "{stdout}");
+    assert!(!stdout.contains("devdep"), "{stdout}");
+
+    // tree honors the same group flags.
+    let out = pyspace()
+        .args(["tree", "--group", "docs"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base 1.0.0"), "{stdout}");
+    assert!(stdout.contains("devdep 2.0.0"), "{stdout}");
+    assert!(stdout.contains("docsdep 3.0.0"), "{stdout}");
+    assert!(stdout.contains("lintdep 4.0.0"), "{stdout}");
+
+    let out = pyspace()
+        .args(["tree", "--no-default-groups"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base 1.0.0"), "{stdout}");
+    assert!(!stdout.contains("devdep"), "{stdout}");
+
+    // sync --dry-run selects the requested closure.
+    let out = pyspace()
+        .args(["sync", "--dry-run"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base == 1.0.0"), "{stdout}");
+    assert!(stdout.contains("devdep == 2.0.0"), "{stdout}");
+    assert!(!stdout.contains("docsdep"), "{stdout}");
+
+    let out = pyspace()
+        .args(["sync", "--dry-run", "--group", "docs"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("docsdep == 3.0.0"), "{stdout}");
+    assert!(stdout.contains("lintdep == 4.0.0"), "{stdout}");
+
+    let out = pyspace()
+        .args(["sync", "--dry-run", "--no-default-groups"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("base == 1.0.0"), "{stdout}");
+    assert!(!stdout.contains("devdep"), "{stdout}");
+
+    // Unknown group is an actionable error.
+    let out = pyspace()
+        .args(["export", "--group", "nope"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unknown dependency group `nope`"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn cache_dir_and_prune_subcommands() {
+    let cache = tempfile::tempdir().unwrap();
+    let out = pyspace()
+        .arg("cache")
+        .arg("dir")
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        cache.path().to_str().unwrap()
+    );
+
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 60 * 60);
+    let stale_env = cache.path().join("envs/stale");
+    std::fs::create_dir_all(&stale_env).unwrap();
+    let stale_marker = stale_env.join(".pyspace-env");
+    std::fs::write(&stale_marker, "key=old\n").unwrap();
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_marker)
+        .unwrap();
+    file.set_modified(old).unwrap();
+
+    let fresh_env = cache.path().join("envs/fresh");
+    std::fs::create_dir_all(&fresh_env).unwrap();
+    std::fs::write(fresh_env.join(".pyspace-env"), "key=new\n").unwrap();
+
+    let out = pyspace()
+        .arg("cache")
+        .arg("prune")
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Cache pruned"), "{stdout}");
+    assert!(!stale_env.exists());
+    assert!(fresh_env.exists());
 }

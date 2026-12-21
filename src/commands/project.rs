@@ -8,6 +8,13 @@ use super::{cache_root_for, ensure_venv, gitignore_extras, project_client};
 use crate::cli;
 use crate::{gitignore, install, lock, project, pypi, python, source, ui, venv};
 
+/// Dependency-group selection shared by `sync`, `run`, `tree`, and `export`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GroupSelection {
+    pub groups: Vec<String>,
+    pub no_default_groups: bool,
+}
+
 pub(crate) fn init(args: &cli::InitArgs) -> Result<()> {
     let name = args.name.clone().unwrap_or_else(|| {
         std::env::current_dir()
@@ -60,6 +67,17 @@ pub(crate) fn show(_args: &cli::ShowArgs) -> Result<()> {
         println!("dev-dependencies:");
         for dep in &project.pyspace.dev_dependencies {
             println!("  - {dep}");
+        }
+    }
+    for (name, entries) in &project.dependency_groups {
+        println!("dependency-group[{name}]:");
+        for entry in entries {
+            match entry {
+                project::DependencyGroupEntry::Requirement(req) => println!("  - {req}"),
+                project::DependencyGroupEntry::Include { include_group } => {
+                    println!("  -> {include_group}");
+                }
+            }
         }
     }
     Ok(())
@@ -124,8 +142,8 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
     // bad requirement doesn't leave pyproject.toml permanently
     // broken.
     let result = async {
-        lock_project().await?;
-        sync_project(false, false).await
+        lock_project(false).await?;
+        sync_project(false, false, &GroupSelection::default()).await
     }
     .await;
     if let Err(e) = result {
@@ -193,8 +211,8 @@ pub(crate) async fn remove(args: &cli::RemoveArgs) -> Result<()> {
         removed,
         if removed == 1 { "y" } else { "ies" }
     );
-    lock_project().await?;
-    sync_project(false, false).await?;
+    lock_project(false).await?;
+    sync_project(false, false, &GroupSelection::default()).await?;
     if !args.keep_gitignore {
         // Reconcile removes orphaned managed sections while keeping shared patterns.
         super::reconcile_project_gitignore(&root).await;
@@ -203,7 +221,11 @@ pub(crate) async fn remove(args: &cli::RemoveArgs) -> Result<()> {
 }
 
 pub(crate) async fn sync(args: &cli::SyncArgs) -> Result<()> {
-    sync_project(args.dry_run, args.locked).await?;
+    let selection = GroupSelection {
+        groups: args.group.clone(),
+        no_default_groups: args.no_default_groups,
+    };
+    sync_project(args.dry_run, args.locked, &selection).await?;
     if !args.dry_run {
         let cwd = std::env::current_dir()?;
         let root = project::find_project_root(&cwd)?;
@@ -213,20 +235,37 @@ pub(crate) async fn sync(args: &cli::SyncArgs) -> Result<()> {
     Ok(())
 }
 
-/// Resolve project deps and write `pyspace.lock`.
-pub(crate) async fn lock_project() -> Result<()> {
+/// Resolve all project/group dependencies and write `pyspace.lock`.
+/// With `check`, verify freshness without rewriting the lockfile.
+pub(crate) async fn lock_project(check: bool) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let project = project::load(&cwd)?;
     let root = project::find_project_root(&cwd)?;
     let interpreter = python::select_with(&root, project.pyspace.python.as_deref())?;
     let client = project_client(&root, &project)?;
-    let mut reqs = project.project.dependencies.clone();
-    reqs.extend(project.pyspace.dev_dependencies.iter().cloned());
+    let reqs = project.all_requirements()?;
     let cache_root = cache_root_for(&root, &project);
     let resolution =
         source::resolve_with_sources(&client, &reqs, &interpreter.version, &root, &cache_root)
             .await?;
     let lockfile = lock::from_resolution(&resolution, project.project.requires_python.clone());
+    if check {
+        let path = lock::lock_path(&root);
+        let existing = match lock::read(&root) {
+            Ok(existing) => existing,
+            Err(lock::LockError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                anyhow::bail!("{} is missing — run `pyspace lock`", path.display());
+            }
+            Err(e) => anyhow::bail!("cannot read {}: {e}", path.display()),
+        };
+        if !lockfile.semantically_eq(&existing) {
+            anyhow::bail!("{} is out of date — run `pyspace lock`", path.display());
+        }
+        println!("{} is up to date", path.display());
+        return Ok(());
+    }
     let path = lock::write(&lockfile, &root)?;
     println!(
         "Wrote {} with {} packages",
@@ -236,8 +275,12 @@ pub(crate) async fn lock_project() -> Result<()> {
     Ok(())
 }
 
-/// Install everything in `pyspace.lock` into `.venv`.
-pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
+/// Install everything selected from `pyspace.lock` into `.venv`.
+pub(crate) async fn sync_project(
+    dry_run: bool,
+    locked: bool,
+    selection: &GroupSelection,
+) -> Result<()> {
     let cwd = std::env::current_dir()?;
     let root = project::find_project_root(&cwd)?;
     let manifest = project::load(&cwd)?;
@@ -246,8 +289,7 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
     // `--locked` is a verification mode: check freshness before the
     // dry-run return and before any filesystem writes.
     if locked {
-        let mut reqs = manifest.project.dependencies.clone();
-        reqs.extend(manifest.pyspace.dev_dependencies.iter().cloned());
+        let reqs = manifest.all_requirements()?;
         let interpreter = python::select_with(&root, python_spec.as_deref())?;
         let client = project_client(&root, &manifest)?;
         let cache_root = cache_root_for(&root, &manifest);
@@ -261,6 +303,9 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
         }
         println!("lockfile is up to date");
     }
+    let roots =
+        manifest.selected_requirements(&selection.groups, selection.no_default_groups, true)?;
+    let lockfile = selected_lockfile(&lockfile, &roots, &root)?;
     if dry_run {
         // Only report what a real sync would still install — packages
         // already present in .venv are skipped by the installer.
@@ -315,7 +360,8 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
         println!("all {} packages up to date", lockfile.package.len());
     }
 
-    // Uninstall anything in site-packages that is not in the lockfile.
+    // Uninstall anything in site-packages that is not in the selected
+    // lockfile subset.
     let locked: std::collections::BTreeSet<String> = lockfile
         .package
         .iter()
@@ -329,9 +375,65 @@ pub(crate) async fn sync_project(dry_run: bool, locked: bool) -> Result<()> {
     Ok(())
 }
 
-/// Print the locked dependency tree. Roots are the manifest's direct
-/// dependencies (plus dev-dependencies unless `--dev` narrows to them).
-pub(crate) fn tree_project(dev_only: bool) -> Result<()> {
+/// Filter a lockfile down to the transitive closure of `roots`. Errors
+/// when a selected manifest requirement is absent from the lockfile.
+fn selected_lockfile(
+    lockfile: &lock::Lockfile,
+    roots: &[String],
+    project_root: &std::path::Path,
+) -> Result<lock::Lockfile> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+
+    let by_name: HashMap<String, &lock::LockedPackage> = lockfile
+        .package
+        .iter()
+        .map(|pkg| (pypi::normalize_name(&pkg.name), pkg))
+        .collect();
+    let mut selected: HashSet<String> = HashSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    for req in roots {
+        let name = project::requirement_name(req);
+        if name.is_empty() {
+            continue;
+        }
+        if !by_name.contains_key(&name) {
+            anyhow::bail!(
+                "`{name}` from pyproject.toml is not in {} — run `pyspace lock`",
+                lock::lock_path(project_root).display()
+            );
+        }
+        if selected.insert(name.clone()) {
+            queue.push_back(name);
+        }
+    }
+    while let Some(name) = queue.pop_front() {
+        let Some(pkg) = by_name.get(&name) else {
+            continue;
+        };
+        for r in &pkg.requires_dist {
+            let dep = project::requirement_name(r);
+            if by_name.contains_key(&dep) && selected.insert(dep.clone()) {
+                queue.push_back(dep);
+            }
+        }
+    }
+    let package = lockfile
+        .package
+        .iter()
+        .filter(|pkg| selected.contains(&pypi::normalize_name(&pkg.name)))
+        .cloned()
+        .collect();
+    Ok(lock::Lockfile {
+        version: lockfile.version,
+        requires_python: lockfile.requires_python.clone(),
+        package,
+    })
+}
+
+/// Print the locked dependency tree. Roots are the selected manifest
+/// requirements (project deps plus the default `dev` group, `--group`
+/// additions, or dev-only with `--dev`).
+pub(crate) fn tree_project(args: &cli::TreeArgs) -> Result<()> {
     use std::collections::{HashMap, HashSet};
 
     let cwd = std::env::current_dir()?;
@@ -351,22 +453,21 @@ pub(crate) fn tree_project(dev_only: bool) -> Result<()> {
         .collect();
 
     let mut seen: HashSet<String> = HashSet::new();
-    let roots: Vec<&str> = if dev_only {
-        p.pyspace
-            .dev_dependencies
-            .iter()
-            .map(String::as_str)
-            .collect()
+    let roots: Vec<String> = if args.dev {
+        let mut roots = p.dev_requirements()?;
+        for group in &args.group {
+            for req in p.group_requirements(group)? {
+                if !roots.contains(&req) {
+                    roots.push(req);
+                }
+            }
+        }
+        roots
     } else {
-        p.project
-            .dependencies
-            .iter()
-            .map(String::as_str)
-            .chain(p.pyspace.dev_dependencies.iter().map(String::as_str))
-            .collect()
+        p.selected_requirements(&args.group, args.no_default_groups, true)?
     };
 
-    for req in roots {
+    for req in &roots {
         let name = project::requirement_name(req);
         if let Some(pkg) = by_name.get(&name) {
             print_tree(pkg, "", 0, true, &by_name, &mut seen);
@@ -447,18 +548,21 @@ pub(crate) fn export_requirements(args: &cli::ExportArgs) -> Result<()> {
         .map(|pkg| (pypi::normalize_name(&pkg.name), pkg))
         .collect();
 
-    let mut roots: Vec<&str> = Vec::new();
+    let mut roots: Vec<String> = Vec::new();
     if !args.dev {
-        roots.extend(p.project.dependencies.iter().map(String::as_str));
+        roots.extend(p.project.dependencies.iter().cloned());
     }
-    if args.dev || args.with_dev {
-        roots.extend(p.pyspace.dev_dependencies.iter().map(String::as_str));
+    if args.dev || (args.with_dev && !args.no_default_groups) {
+        roots.extend(p.dev_requirements()?);
+    }
+    for group in &args.group {
+        roots.extend(p.group_requirements(group)?);
     }
 
     // BFS the transitive closure of the selected roots.
     let mut selected: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
-    for req in roots {
+    for req in &roots {
         let name = project::requirement_name(req);
         if by_name.contains_key(&name) && selected.insert(name.clone()) {
             queue.push_back(name);
@@ -492,7 +596,22 @@ pub(crate) fn export_requirements(args: &cli::ExportArgs) -> Result<()> {
                     lines.push(format!("{} @ git+{}", pkg.name, git));
                 }
             } else {
-                lines.push(format!("{}=={}", pkg.name, pkg.version));
+                let mut entry = format!("{}=={}", pkg.name, pkg.version);
+                if args.hashes {
+                    let hashes: std::collections::BTreeSet<String> = pkg
+                        .files
+                        .iter()
+                        .filter_map(|f| f.sha256.as_deref())
+                        .map(str::trim)
+                        .filter(|h| !h.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .collect();
+                    for hash in hashes {
+                        entry.push_str(" \\\n    --hash=sha256:");
+                        entry.push_str(&hash);
+                    }
+                }
+                lines.push(entry);
             }
         }
     }
@@ -571,8 +690,8 @@ pub(crate) async fn upgrade_project(packages: &[String]) -> Result<()> {
     let p = project::load(&cwd)?;
 
     if packages.is_empty() {
-        lock_project().await?;
-        return sync_project(false, false).await;
+        lock_project(false).await?;
+        return sync_project(false, false, &GroupSelection::default()).await;
     }
 
     let lock = lock::read(&root)?;
@@ -606,12 +725,12 @@ pub(crate) async fn upgrade_project(packages: &[String]) -> Result<()> {
     }
 
     // Manifest requirement for direct deps being upgraded (keeps any
-    // user specifier); bare name for transitive ones.
+    // user specifier); bare name for transitive ones. Includes every
+    // dependency group because `lock` resolves all of them.
+    let all_reqs = p.all_requirements()?;
     let direct = |norm: &str| -> Option<String> {
-        p.project
-            .dependencies
+        all_reqs
             .iter()
-            .chain(p.pyspace.dev_dependencies.iter())
             .find(|r| project::requirement_name(r) == norm)
             .cloned()
     };
@@ -636,5 +755,5 @@ pub(crate) async fn upgrade_project(packages: &[String]) -> Result<()> {
             .await?;
     let lockfile = lock::from_resolution(&resolution, p.project.requires_python.clone());
     lock::write(&lockfile, &root)?;
-    sync_project(false, false).await
+    sync_project(false, false, &GroupSelection::default()).await
 }

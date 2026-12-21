@@ -34,7 +34,7 @@ async fn main() -> Result<()> {
     match cli.command {
         Commands::Init(args) => commands::project::init(&args),
         Commands::Show(args) => commands::project::show(&args),
-        Commands::Tree(args) => commands::project::tree_project(args.dev),
+        Commands::Tree(args) => commands::project::tree_project(&args),
         Commands::Export(args) => commands::project::export_requirements(&args),
         Commands::Outdated => commands::project::outdated_project().await,
         Commands::Upgrade(args) => commands::project::upgrade_project(&args.packages).await,
@@ -44,11 +44,21 @@ async fn main() -> Result<()> {
         Commands::Completions(args) => commands::misc::completions(&args),
         Commands::Add(args) => commands::project::add(&args).await,
         Commands::Remove(args) => commands::project::remove(&args).await,
-        Commands::Sync(args) => commands::project::sync(&args).await,
+        Commands::Sync(args) => {
+            if args.offline {
+                cache::set_cli_offline(true);
+            }
+            commands::project::sync(&args).await
+        }
         Commands::Run(args) => commands::env::run(&args).await,
         Commands::Tool(args) => commands::env::tool(&args).await,
         Commands::Venv(args) => commands::env::venv_cmd(&args),
-        Commands::Lock(_args) => commands::project::lock_project().await,
+        Commands::Lock(args) => {
+            if args.offline {
+                cache::set_cli_offline(true);
+            }
+            commands::project::lock_project(args.check).await
+        }
         Commands::Python(args) => commands::python::python_cmd(&args).await,
         Commands::Info(args) => commands::misc::info(&args).await,
         Commands::Cache(args) => commands::misc::cache_cmd(&args),

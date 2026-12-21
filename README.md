@@ -41,14 +41,14 @@ pyspace build && PYPI_TOKEN=... pyspace publish
 | `pyspace init` | Scaffold a new Python project |
 | `pyspace add <pkg>` | Add a dependency, lock, and sync |
 | `pyspace remove <pkg>` | Remove a dependency, re-lock, and sync |
-| `pyspace sync [--dry-run] [--locked]` | Install locked dependencies into `.venv` |
-| `pyspace run [--with <pkg>]... [cmd]` | Run a command in `.venv`, `src/main.py` with no args, or a cached ephemeral env with `--with`/PEP 723 scripts |
+| `pyspace sync [--dry-run] [--locked] [--group <name>]... [--no-default-groups] [--offline]` | Install locked dependencies into `.venv` |
+| `pyspace run [--with <pkg>]... [--group <name>]... [--no-default-groups] [cmd]` | Run a command in `.venv`, `src/main.py` with no args, or a cached ephemeral env with `--with`/PEP 723 scripts |
 | `pyspace tool run <pkg> [args...]` | Run an isolated CLI tool from a cached ephemeral env |
 | `pyspace venv [--python <spec>] [--clear]` | Create the project virtualenv |
-| `pyspace lock` | Resolve dependencies and write `pyspace.lock` |
+| `pyspace lock [--check] [--offline]` | Resolve dependencies and write `pyspace.lock` |
 | `pyspace show` | Show the current project's manifest info |
-| `pyspace tree [--dev]` | Show the locked dependency tree |
-| `pyspace export [-o <file>] [--dev] [--with-dev]` | Export locked packages as a requirements.txt pin list |
+| `pyspace tree [--dev] [--group <name>]... [--no-default-groups]` | Show the locked dependency tree |
+| `pyspace export [-o <file>] [--dev] [--with-dev] [--group <name>]... [--no-default-groups] [--hashes\|--no-hashes]` | Export locked packages as a requirements.txt pin list |
 | `pyspace outdated` | Show locked packages with newer versions available |
 | `pyspace upgrade [pkg...]` | Upgrade dependencies to the latest compatible versions |
 | `pyspace activate` / `shell` | Print activation script / spawn a shell with `.venv` |
@@ -56,7 +56,7 @@ pyspace build && PYPI_TOKEN=... pyspace publish
 | `pyspace completions <sh>` | Print a shell completion script |
 | `pyspace python [install/use/uninstall <spec>]` | List, install, pin, or remove interpreters |
 | `pyspace info <pkg>` | Show package metadata from the package index |
-| `pyspace cache clean/status` | Manage the global package cache |
+| `pyspace cache clean/status/dir/prune` | Manage the global package cache |
 | `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]` | Build sdist/wheel into `dist/` via PEP 517 |
 | `pyspace publish [--repository <url>] [--dry-run]` | Upload `dist/` artifacts to a package index |
 | `pyspace gitignore sync/status/apply` | Manage registry-backed per-package `.gitignore` rules |
@@ -66,6 +66,10 @@ pyspace build && PYPI_TOKEN=... pyspace publish
 - `[tool.pyspace]` in `pyproject.toml`: `python`, `dev-dependencies`,
   `index-url`, `cache-dir`, and `gitignore` options
   (`enabled`, `auto_update`, `create_if_missing`, `ignore_packages`, `custom`).
+  Standard PEP 735 `[dependency-groups]` are also supported
+  (`--group <name>` / `--no-default-groups` on `sync`, `run`, `tree`, and
+  `export`; `dev` is the default group and includes legacy
+  `dev-dependencies`).
 - `~/.config/pyspace/config.toml`: `[gitignore]` per-package patterns.
 - `~/.config/pyspace/credentials.toml`: `token`, or `username` + `password`
   for `publish`.
@@ -73,8 +77,8 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   `PYSPACE_OFFLINE`, `PYSPACE_NO_GITIGNORE`, `PYSPACE_REGISTRY_URL`,
   `PYSPACE_REGISTRY_TTL_SECS`, `PYSPACE_HTTP_TIMEOUT_SECS`,
   `PYSPACE_HTTP_RETRIES`, `PYSPACE_HTTP_RETRY_BASE_MS`,
-  `PYSPACE_HTTP_CONCURRENCY`; `PYPI_TOKEN` or `PYPI_USERNAME` +
-  `PYPI_PASSWORD` for `publish`; `RUST_LOG` for logs.
+  `PYSPACE_HTTP_CONCURRENCY`, `PYSPACE_CACHE_PRUNE_AGE_SECS`; `PYPI_TOKEN`
+  or `PYPI_USERNAME` + `PYPI_PASSWORD` for `publish`; `RUST_LOG` for logs.
 - Metadata and wheel downloads use bounded concurrency with retries and
   exponential backoff on transient errors. Cached index responses honor
   `ETag` / `Last-Modified`, wheels are stored content-addressed under the

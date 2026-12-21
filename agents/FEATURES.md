@@ -26,7 +26,7 @@ Feature status is tracked here. For the user-facing change history, see
 | Registry-backed per-package `.gitignore` rules (no bundled defaults) | — (extension) | [x] |
 | Phase 1: parallel fetching, ETag metadata cache, content-addressed hardlink/reflink store, offline fast-fail | — (extension) | [x] |
 | Phase 2: ephemeral `run --with`, PEP 723 scripts, `tool run` | — (extension) | [x] |
-| Phase 3: `lock --check/--offline`, export hashes, PEP 735 groups, `cache dir/prune` | — (extension) | [ ] |
+| Phase 3: `lock --check/--offline`, export hashes, PEP 735 groups, `cache dir/prune` | — (extension) | [x] |
 | Phase 4: non-blocking gitignore, per-index credentials, README/CLI polish | — (extension) | [ ] |
 
 ## Completion summary

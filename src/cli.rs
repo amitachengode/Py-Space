@@ -99,6 +99,15 @@ pub struct SyncArgs {
     /// Fail if pyspace.lock is out of date with pyproject.toml
     #[arg(long)]
     pub locked: bool,
+    /// Additional dependency group to install (repeatable)
+    #[arg(long = "group", value_name = "NAME")]
+    pub group: Vec<String>,
+    /// Do not include the default `dev` dependency group
+    #[arg(long)]
+    pub no_default_groups: bool,
+    /// Use cached metadata and artifacts only (never touch the network)
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Args, Debug)]
@@ -107,6 +116,12 @@ pub struct RunArgs {
     /// (repeatable; does not modify pyproject.toml or pyspace.lock)
     #[arg(long = "with", value_name = "PACKAGE")]
     pub with: Vec<String>,
+    /// Additional dependency group to include (repeatable)
+    #[arg(long = "group", value_name = "NAME")]
+    pub group: Vec<String>,
+    /// Do not include the default `dev` dependency group
+    #[arg(long)]
+    pub no_default_groups: bool,
     /// Command and arguments to run inside the environment.
     /// With no command, runs `src/main.py` with the project interpreter.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -139,6 +154,12 @@ pub struct TreeArgs {
     /// Only show dev dependencies
     #[arg(long)]
     pub dev: bool,
+    /// Additional dependency group to show (repeatable)
+    #[arg(long = "group", value_name = "NAME")]
+    pub group: Vec<String>,
+    /// Do not include the default `dev` dependency group
+    #[arg(long)]
+    pub no_default_groups: bool,
 }
 
 #[derive(Args, Debug)]
@@ -152,6 +173,18 @@ pub struct ExportArgs {
     /// Include dev dependencies alongside regular ones
     #[arg(long)]
     pub with_dev: bool,
+    /// Additional dependency group to export (repeatable)
+    #[arg(long = "group", value_name = "NAME")]
+    pub group: Vec<String>,
+    /// Do not include the default `dev` dependency group
+    #[arg(long)]
+    pub no_default_groups: bool,
+    /// Include SHA-256 hashes from pyspace.lock in requirements output
+    #[arg(long, overrides_with = "no_hashes")]
+    pub hashes: bool,
+    /// Omit hashes from requirements output (default)
+    #[arg(long, overrides_with = "hashes")]
+    pub no_hashes: bool,
 }
 
 #[derive(Args, Debug)]
@@ -182,6 +215,12 @@ pub struct LockArgs {
     /// No effect: lock always resolves to the latest compatible versions
     #[arg(long)]
     pub upgrade: bool,
+    /// Fail if pyspace.lock is missing or out of date without rewriting it
+    #[arg(long)]
+    pub check: bool,
+    /// Use cached metadata and artifacts only (never touch the network)
+    #[arg(long)]
+    pub offline: bool,
 }
 
 #[derive(Args, Debug)]
@@ -263,6 +302,10 @@ pub enum CacheAction {
     Clean,
     /// Show cache contents summary
     Status,
+    /// Print the resolved cache directory path
+    Dir,
+    /// Remove stale cache entries without touching active environments
+    Prune,
 }
 
 #[derive(Args, Debug)]

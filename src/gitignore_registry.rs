@@ -383,7 +383,7 @@ fn ttl() -> Duration {
 }
 
 pub fn offline_mode() -> bool {
-    env_truthy("PYSPACE_OFFLINE")
+    crate::cache::offline_mode()
 }
 
 pub fn disabled_by_env() -> bool {

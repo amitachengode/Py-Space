@@ -20,8 +20,9 @@ pyspace init my-api
 ## `pyspace show`
 
 Print project name, version, root, manifest path, configured Python, and
-all dependency groups (`dependencies`, `optional-dependencies`,
-`dev-dependencies`). Must be run inside a project.
+all dependency declarations (`dependencies`, `optional-dependencies`,
+legacy `dev-dependencies`, and PEP 735 `[dependency-groups]`). Must be
+run inside a project.
 
 ## `pyspace python [install <spec>] [use <spec>] [uninstall <spec>]`
 
@@ -94,17 +95,24 @@ manifest is a no-op that leaves `.venv` untouched. Packages no longer in
 the lockfile are uninstalled from `.venv`. `--dry-run` shows what would be
 removed without writing anything.
 
-## `pyspace lock [--upgrade]`
+## `pyspace lock [--upgrade] [--check] [--offline]`
 
 Resolve all dependencies against PyPI (honoring markers, `requires-python`,
 and version specifiers) and write `pyspace.lock`. Does not touch `.venv`.
-`--upgrade` is accepted for forward compatibility but currently has no
-effect — `lock` always resolves to the newest compatible versions.
+Resolution covers regular `dependencies`, legacy `[tool.pyspace]
+dev-dependencies`, and every PEP 735 `[dependency-groups]` entry (with
+`include-group` expanded), so the lockfile can serve any `--group`
+selection later. `--upgrade` is accepted for forward compatibility but
+currently has no effect — `lock` always resolves to the newest compatible
+versions. `--check` verifies the existing lockfile is semantically fresh
+and exits non-zero without rewriting it when missing or out of date
+(useful in CI). `--offline` (or `PYSPACE_OFFLINE=1`) uses only cached
+metadata and fails fast when a package is missing from the cache.
 
-## `pyspace sync [--dry-run] [--locked]`
+## `pyspace sync [--dry-run] [--locked] [--group <name>]... [--no-default-groups] [--offline]`
 
 Install everything pinned in `pyspace.lock` into `.venv`, then uninstall
-anything installed that is no longer locked. `.venv` is created
+anything installed that is no longer selected. `.venv` is created
 automatically if missing (`--dry-run` never creates one). Packages with no
 wheel are built from their sdist via PEP 517 (see
 [how-it-works](how-it-works.md#sdist-builds)); path/git dependencies are
@@ -113,18 +121,32 @@ skipped. `--dry-run` lists what would be installed. `--locked` verifies
 the lockfile is fresh (re-resolves in memory and compares pins) and fails
 with "run `pyspace lock`" when it isn't — useful in CI.
 
-## `pyspace run [--with <pkg>]... [command] [args...]`
+By default sync installs the transitive closure of `dependencies` plus the
+`dev` group (PEP 735 `[dependency-groups].dev` and legacy
+`[tool.pyspace] dev-dependencies`). `--group <name>` adds another PEP 735
+group (repeatable; `include-group` entries are expanded), and
+`--no-default-groups` omits the default `dev` group. `--offline` (or
+`PYSPACE_OFFLINE=1`) installs only from cached metadata/wheels and fails
+fast with an actionable error if an artifact is missing.
+
+## `pyspace run [--with <pkg>]... [--group <name>]... [--no-default-groups] [command] [args...]`
 
 Run any command with `.venv/bin` first on `PATH` and `VIRTUAL_ENV` set —
 `.venv` is created automatically if missing. Console scripts installed by
 packages work directly, and the child exit code is propagated. With no
 command, runs `src/main.py` with the project interpreter.
 
-- `--with <pkg>` (repeatable) resolves the extra package(s) — plus project
-  dependencies when inside a project — into a cached ephemeral environment
-  under `<cache>/envs/<hash>/.venv`. It never edits `pyproject.toml` or
-  `pyspace.lock`. Bare paths and `git+` URLs are accepted like `pyspace add`.
-  Outside a project, `pyspace run --with <pkg> <command>` works standalone.
+- `--with <pkg>` (repeatable) resolves the extra package(s) — plus selected
+  project dependencies when inside a project — into a cached ephemeral
+  environment under `<cache>/envs/<hash>/.venv`. It never edits
+  `pyproject.toml` or `pyspace.lock`. Bare paths and `git+` URLs are
+  accepted like `pyspace add`. Outside a project,
+  `pyspace run --with <pkg> <command>` works standalone.
+- `--group <name>` / `--no-default-groups` select dependency groups for the
+  project environment (or the project portion of a `--with` ephemeral
+  environment). Without `--with`, passing either flag syncs the selected
+  closure into `.venv` before running; without group flags `run` keeps its
+  existing no-sync behavior.
 - **PEP 723 inline scripts:** when the first argument is a Python file with
   a `# /// script` block, pyspace parses `requires-python` and
   `dependencies`, selects a matching interpreter, builds/reuses an isolated
@@ -156,21 +178,27 @@ pyspace run python script.py
 pyspace run pytest -x
 ```
 
-## `pyspace tree [--dev]`
+## `pyspace tree [--dev] [--group <name>]... [--no-default-groups]`
 
 Print the resolved dependency graph from `pyspace.lock` — each locked
 package with its `requires_dist` children, indented by depth. By default
-both regular and dev dependencies are shown; `--dev` restricts the roots
-to `[tool.pyspace] dev-dependencies`.
+the roots are `dependencies` plus the default `dev` group. `--group`
+adds another PEP 735 group (repeatable), `--no-default-groups` omits the
+default `dev` group, and `--dev` restricts the roots to dev requirements
+(plus any `--group` additions).
 
-## `pyspace export [-o <file>] [--dev] [--with-dev]`
+## `pyspace export [-o <file>] [--dev] [--with-dev] [--group <name>]... [--no-default-groups] [--hashes|--no-hashes]`
 
 Write a `requirements.txt`-compatible pin list to **stdout** by default:
-every locked package reachable from `dependencies` (plus dev groups with
+every locked package reachable from `dependencies` (plus dev/groups with
 the flags) as `name==version`, or `name @ git+...` / `name @ file://...`
 for source dependencies (paths emitted absolute). `-o`/`--output` writes
 to a file instead (relative paths resolve against the project root) and
-prints a confirmation line.
+prints a confirmation line. `--group <name>` adds a PEP 735 dependency
+group (repeatable) and `--no-default-groups` omits the default `dev`
+group. `--hashes` appends pip-compatible `--hash=sha256:<digest>` lines
+from the files recorded in `pyspace.lock`; output is plain pins by default
+(`--no-hashes` explicitly disables hashes).
 
 ## `pyspace outdated`
 
@@ -209,13 +237,20 @@ and `requires-python` ranges, and `Requires-Dist` for the latest version.
 `--index-url <url>` overrides the index (the `PYPI_INDEX_URL` env var is
 also honored by all index access).
 
-## `pyspace cache clean | status`
+## `pyspace cache clean | status | dir | prune`
 
 Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
 
 - `status` — wheel and metadata-entry counts plus size (build envs and git
   clones are not counted)
 - `clean` — delete the whole cache (wheels, metadata, build envs, git clones)
+- `dir` — print the resolved cache directory path
+- `prune` — remove stale entries from `envs/`, `build/`, `wheels/`,
+  `metadata/`, and `git/` that have not been touched within the age window
+  (default 30 days; override with `PYSPACE_CACHE_PRUNE_AGE_SECS`). Active
+  project `.venv`s are never touched, and cached wheels hardlinked or
+  reflinked into a venv remain usable after pruning; reused ephemeral envs
+  and build envs refresh their marker mtimes so they stay fresh.
 
 Index metadata is cached with `ETag` / `Last-Modified` conditional
 revalidation (5-minute TTL), wheels are stored content-addressed by sha256

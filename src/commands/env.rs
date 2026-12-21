@@ -68,8 +68,20 @@ pub(crate) async fn run(args: &cli::RunArgs) -> Result<()> {
 
     // Existing behavior: project environment, with no args running src/main.py.
     let root = project::find_project_root(&cwd)?;
-    let python_spec = project::load(&cwd)?.pyspace.python.clone();
-    ensure_venv(&root, python_spec.as_deref())?;
+    let manifest = project::load(&cwd)?;
+    let python_spec = manifest.pyspace.python.clone();
+    if !args.group.is_empty() || args.no_default_groups {
+        // Explicit group selection syncs the selected closure into `.venv`
+        // before running; without group flags `run` keeps its existing
+        // no-sync behavior.
+        let selection = super::project::GroupSelection {
+            groups: args.group.clone(),
+            no_default_groups: args.no_default_groups,
+        };
+        super::project::sync_project(false, false, &selection).await?;
+    } else {
+        ensure_venv(&root, python_spec.as_deref())?;
+    }
     let venv_root = venv::venv_path(&root);
 
     let command: Vec<std::ffi::OsString> = if args.command.is_empty() {
@@ -172,8 +184,8 @@ async fn run_ephemeral(
             match &project_ctx {
                 Some((root, cfg)) => {
                     let interpreter = python::select_with(root, cfg.pyspace.python.as_deref())?;
-                    let mut requirements = cfg.project.dependencies.clone();
-                    requirements.extend(cfg.pyspace.dev_dependencies.iter().cloned());
+                    let mut requirements =
+                        cfg.selected_requirements(&args.group, args.no_default_groups, true)?;
                     requirements.extend(args.with.iter().cloned());
                     let client = project_client(root, cfg)?.with_quiet(true);
                     (

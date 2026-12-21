@@ -41,7 +41,11 @@ newest version satisfying the specifier whose files support the target
 `requires-python`, evaluates environment markers (including extras such as
 `Requires-Dist: dep; extra == "foo"`), and walks `Requires-Dist`
 transitively; dependency cycles are resolved without recursing forever.
-Result: a deterministic pin set written to `pyspace.lock`.
+Result: a deterministic pin set written to `pyspace.lock`. Resolution
+covers regular dependencies, legacy `dev-dependencies`, and every PEP 735
+`[dependency-groups]` entry (`include-group` is expanded; cycles and
+unknown groups error), so later `sync`/`run`/`tree`/`export` calls can
+select any group from the same lockfile.
 
 Metadata prefetches and wheel downloads run with bounded concurrency
 (`PYSPACE_HTTP_CONCURRENCY`, default 8) through a shared semaphore. Each request has a configurable
@@ -87,7 +91,12 @@ dependency metadata at all — they lock with no transitive deps.
   environment refreshes the marker mtime for cache pruning
 - `git/` — shallow clones of `git+` dependencies, reused across locks
 
-`pyspace cache clean` wipes all of it; `status` reports size.
+`pyspace cache clean` wipes all of it; `status` reports size; `dir` prints
+the resolved cache path; `prune` removes stale entries older than the age
+window (default 30 days, `PYSPACE_CACHE_PRUNE_AGE_SECS` override) from
+`envs/`, `build/`, `wheels/`, `metadata/`, and `git/`. Active project
+`.venv`s are outside the cache and never touched, and files linked into a
+venv from a pruned wheel cache entry remain valid.
 
 With `PYSPACE_OFFLINE=1` (or any truthy value) the client never touches the
 network: cached metadata and wheels are used regardless of TTL, cached git

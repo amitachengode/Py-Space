@@ -29,6 +29,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   environment keyed by the script metadata hash
 - `pyspace tool run <pkg> [args...]` runs a package's console script in an
   isolated cached ephemeral environment
+- `pyspace lock --check` verifies `pyspace.lock` is fresh without rewriting
+  it (non-zero exit when missing or stale), and `lock --offline` /
+  `sync --offline` restrict resolution/install to cached metadata and
+  artifacts
+- `pyspace export --hashes` / `--no-hashes` emits or omits pip-compatible
+  `--hash=sha256:...` lines from `pyspace.lock` (plain pins remain the
+  default)
+- PEP 735 `[dependency-groups]` support (`include-group` expansion,
+  cycle/unknown-group errors) alongside legacy
+  `[tool.pyspace] dev-dependencies`, with `--group <name>` and
+  `--no-default-groups` on `sync`, `run`, `tree`, and `export`; `lock`
+  resolves every declared group
+- `pyspace cache dir` prints the resolved cache path and `pyspace cache
+  prune` removes stale cache entries (default 30 days,
+  `PYSPACE_CACHE_PRUNE_AGE_SECS` override) without touching active venvs
 
 ### Changed
 
@@ -37,6 +52,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the network; cached metadata is served regardless of TTL
 - Resolver prefetches metadata concurrently and `sync` downloads wheels
   concurrently while keeping deterministic output ordering
+- `sync` now installs only the transitive closure of the selected groups
+  and uninstalls packages outside that selection; `run` with group flags
+  syncs the selected closure before executing
+- Lockfiles now cover every PEP 735 dependency group, and `remove` also
+  removes matching entries from `[dependency-groups]`
 
 ## [0.3.2] - 2026-12-21
 

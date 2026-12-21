@@ -23,6 +23,10 @@ pub enum ProjectError {
     MissingName,
     #[error("manifest edit failed: {0}")]
     Edit(String),
+    #[error("unknown dependency group `{0}` (available groups: {1})")]
+    UnknownDependencyGroup(String, String),
+    #[error("dependency group cycle detected: {0}")]
+    DependencyGroupCycle(String),
 }
 
 /// `[tool.pyspace.gitignore]` config (new schema) or legacy array.
@@ -149,12 +153,24 @@ pub struct PySpaceConfig {
 pub struct Project {
     pub name: String,
     pub version: Option<String>,
-    #[serde(default)]
+    #[serde(default, rename = "requires-python")]
     pub requires_python: Option<String>,
     #[serde(default)]
     pub dependencies: Vec<String>,
     #[serde(default, rename = "optional-dependencies")]
     pub optional_dependencies: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// One entry in a PEP 735 `[dependency-groups]` array: either a
+/// requirement string or `{ include-group = "name" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum DependencyGroupEntry {
+    Requirement(String),
+    Include {
+        #[serde(rename = "include-group")]
+        include_group: String,
+    },
 }
 
 /// A parsed pyproject.toml.
@@ -164,12 +180,16 @@ pub struct PyProject {
     pub manifest_path: PathBuf,
     pub project: Project,
     pub pyspace: PySpaceConfig,
+    /// PEP 735 `[dependency-groups]` (top-level table).
+    pub dependency_groups: std::collections::BTreeMap<String, Vec<DependencyGroupEntry>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
     project: Option<Project>,
     tool: Option<Tool>,
+    #[serde(default, rename = "dependency-groups")]
+    dependency_groups: std::collections::BTreeMap<String, Vec<DependencyGroupEntry>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,7 +236,178 @@ pub fn parse(root: &Path) -> Result<PyProject, ProjectError> {
         manifest_path,
         project,
         pyspace,
+        dependency_groups: manifest.dependency_groups,
     })
+}
+
+impl PyProject {
+    /// Names of all declared dependency groups, sorted. Includes the
+    /// legacy `dev` group when `[tool.pyspace] dev-dependencies` is set.
+    pub fn dependency_group_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.dependency_groups.keys().cloned().collect();
+        if !self.pyspace.dev_dependencies.is_empty() && !names.iter().any(|n| n == "dev") {
+            names.push("dev".to_string());
+            names.sort();
+        }
+        names
+    }
+
+    /// Expand one dependency group, recursively resolving `include-group`
+    /// entries and rejecting unknown groups or cycles. Requirements are
+    /// returned in declaration order with duplicates removed.
+    pub fn expand_group(&self, name: &str) -> Result<Vec<String>, ProjectError> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        self.expand_group_inner(name, &mut stack, &mut out)?;
+        Ok(out)
+    }
+
+    fn expand_group_inner(
+        &self,
+        name: &str,
+        stack: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) -> Result<(), ProjectError> {
+        if let Some(pos) = stack.iter().position(|n| n == name) {
+            let mut chain: Vec<String> = stack[pos..].to_vec();
+            chain.push(name.to_string());
+            return Err(ProjectError::DependencyGroupCycle(chain.join(" -> ")));
+        }
+        let Some(entries) = self.dependency_groups.get(name) else {
+            return Err(ProjectError::UnknownDependencyGroup(
+                name.to_string(),
+                self.dependency_group_names().join(", "),
+            ));
+        };
+        stack.push(name.to_string());
+        for entry in entries {
+            match entry {
+                DependencyGroupEntry::Requirement(req) => {
+                    if !out.contains(req) {
+                        out.push(req.clone());
+                    }
+                }
+                DependencyGroupEntry::Include { include_group } => {
+                    self.expand_group_inner(include_group, stack, out)?;
+                }
+            }
+        }
+        stack.pop();
+        Ok(())
+    }
+
+    /// Requirements for one selectable group. The virtual `dev` group
+    /// combines legacy `[tool.pyspace] dev-dependencies` with the PEP 735
+    /// `[dependency-groups].dev` entry (if present) for backwards
+    /// compatibility.
+    pub fn group_requirements(&self, name: &str) -> Result<Vec<String>, ProjectError> {
+        if name != "dev" {
+            return self.expand_group(name);
+        }
+        let has_pep_dev = self.dependency_groups.contains_key("dev");
+        if self.pyspace.dev_dependencies.is_empty() && !has_pep_dev {
+            return Err(ProjectError::UnknownDependencyGroup(
+                name.to_string(),
+                self.dependency_group_names().join(", "),
+            ));
+        }
+        let mut out = Vec::new();
+        for req in &self.pyspace.dev_dependencies {
+            if !out.contains(req) {
+                out.push(req.clone());
+            }
+        }
+        if has_pep_dev {
+            for req in self.expand_group("dev")? {
+                if !out.contains(&req) {
+                    out.push(req);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every requirement that can be resolved for this project: regular
+    /// dependencies, legacy `[tool.pyspace] dev-dependencies`, and every
+    /// PEP 735 dependency group (expanded, with includes resolved). Used by
+    /// `lock` so the lockfile can serve any group selection later.
+    pub fn all_requirements(&self) -> Result<Vec<String>, ProjectError> {
+        let mut out = Vec::new();
+        let mut push = |req: &String| {
+            if !out.contains(req) {
+                out.push(req.clone());
+            }
+        };
+        for req in &self.project.dependencies {
+            push(req);
+        }
+        for req in &self.pyspace.dev_dependencies {
+            push(req);
+        }
+        for name in self.dependency_groups.keys() {
+            for req in self.expand_group(name)? {
+                push(&req);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Requirements selected by `--group` / `--no-default-groups` for
+    /// commands that install or run project dependencies. The default group
+    /// is `dev` (PEP 735 `[dependency-groups].dev` plus legacy
+    /// `[tool.pyspace] dev-dependencies`); `--no-default-groups` suppresses
+    /// both. When `include_project` is false only group requirements are
+    /// returned.
+    pub fn selected_requirements(
+        &self,
+        groups: &[String],
+        no_default_groups: bool,
+        include_project: bool,
+    ) -> Result<Vec<String>, ProjectError> {
+        let mut out = Vec::new();
+        let mut push = |req: &String| {
+            if !out.contains(req) {
+                out.push(req.clone());
+            }
+        };
+        if include_project {
+            for req in &self.project.dependencies {
+                push(req);
+            }
+        }
+        let has_dev =
+            !self.pyspace.dev_dependencies.is_empty() || self.dependency_groups.contains_key("dev");
+        if !no_default_groups && has_dev {
+            for req in self.group_requirements("dev")? {
+                push(&req);
+            }
+        }
+        for group in groups {
+            for req in self.group_requirements(group)? {
+                push(&req);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Dev requirements only: legacy `dev-dependencies` plus the PEP 735
+    /// `dev` group (used by `tree --dev` and `export --dev`).
+    pub fn dev_requirements(&self) -> Result<Vec<String>, ProjectError> {
+        let mut out = Vec::new();
+        for req in &self.pyspace.dev_dependencies {
+            if !out.contains(req) {
+                out.push(req.clone());
+            }
+        }
+        if self.dependency_groups.contains_key("dev") {
+            for req in self.expand_group("dev")? {
+                if !out.contains(&req) {
+                    out.push(req);
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Scaffold a minimal pyproject.toml and `.python-version` in `dir`.
@@ -399,7 +590,8 @@ pub fn remove_dependency(root: &Path, name: &str) -> Result<usize, ProjectError>
             doc.get_mut("tool"),
             &["pyspace", "dev-dependencies"],
             &target,
-        );
+        )
+        + remove_from_dependency_groups(&mut doc, &target);
 
     if removed > 0 {
         // Drop `[tool.pyspace]` / `[tool]` headers left empty by the
@@ -437,6 +629,43 @@ pub fn remove_dependency(root: &Path, name: &str) -> Result<usize, ProjectError>
         })?;
     }
     Ok(removed)
+}
+
+fn remove_from_dependency_groups(doc: &mut toml_edit::DocumentMut, target: &str) -> usize {
+    let Some(groups) = doc
+        .get_mut("dependency-groups")
+        .and_then(|i| i.as_table_like_mut())
+    else {
+        return 0;
+    };
+    let keys: Vec<String> = groups.iter().map(|(k, _)| k.to_string()).collect();
+    let mut removed = 0;
+    for key in &keys {
+        if let Some(arr) = groups
+            .get_mut(key)
+            .and_then(|i| i.as_value_mut())
+            .and_then(|v| v.as_array_mut())
+        {
+            let mut i = 0;
+            while i < arr.len() {
+                let matches = arr
+                    .get(i)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| requirement_name(s) == target);
+                if matches {
+                    arr.remove(i);
+                    removed += 1;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    let empty = groups.is_empty();
+    if empty {
+        doc.as_table_mut().remove("dependency-groups");
+    }
+    removed
 }
 
 fn remove_from_array(item: Option<&mut toml_edit::Item>, path: &[&str], target: &str) -> usize {
@@ -650,5 +879,136 @@ dev-dependencies = ["ruff"]
         init(dir.path(), "a", "3.12").unwrap();
         let err = init(dir.path(), "b", "3.12").unwrap_err();
         assert!(matches!(err, ProjectError::Io { .. }));
+    }
+
+    #[test]
+    fn parses_pep735_dependency_groups_with_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "groups-proj"
+version = "0.1.0"
+dependencies = ["requests"]
+
+[tool.pyspace]
+dev-dependencies = ["legacy-dev"]
+
+[dependency-groups]
+dev = ["pytest"]
+lint = ["ruff"]
+docs = ["sphinx", { include-group = "lint" }]
+all = [{ include-group = "dev" }, { include-group = "docs" }]
+"#,
+        )
+        .unwrap();
+
+        let p = parse(dir.path()).unwrap();
+        assert_eq!(
+            p.dependency_group_names(),
+            vec!["all", "dev", "docs", "lint"]
+        );
+        assert_eq!(p.expand_group("docs").unwrap(), ["sphinx", "ruff"]);
+        assert_eq!(p.expand_group("all").unwrap(), ["pytest", "sphinx", "ruff"]);
+
+        // Lock resolves regular deps + legacy dev + every PEP 735 group.
+        assert_eq!(
+            p.all_requirements().unwrap(),
+            ["requests", "legacy-dev", "pytest", "sphinx", "ruff"]
+        );
+        // Default selection includes project deps + legacy dev + PEP dev.
+        assert_eq!(
+            p.selected_requirements(&[], false, true).unwrap(),
+            ["requests", "legacy-dev", "pytest"]
+        );
+        // --no-default-groups drops the dev group.
+        assert_eq!(
+            p.selected_requirements(&[], true, true).unwrap(),
+            ["requests"]
+        );
+        // Explicit group adds docs (and its included lint group).
+        assert_eq!(
+            p.selected_requirements(&["docs".to_string()], true, true)
+                .unwrap(),
+            ["requests", "sphinx", "ruff"]
+        );
+        // --group dev is equivalent to the default dev group.
+        assert_eq!(
+            p.selected_requirements(&["dev".to_string()], true, true)
+                .unwrap(),
+            ["requests", "legacy-dev", "pytest"]
+        );
+        assert_eq!(p.dev_requirements().unwrap(), ["legacy-dev", "pytest"]);
+    }
+
+    #[test]
+    fn dependency_group_errors_for_unknown_and_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "bad-groups"
+version = "0.1.0"
+
+[dependency-groups]
+a = [{ include-group = "b" }]
+b = [{ include-group = "a" }]
+c = [{ include-group = "missing" }]
+"#,
+        )
+        .unwrap();
+        let p = parse(dir.path()).unwrap();
+        let err = p.expand_group("a").unwrap_err().to_string();
+        assert!(err.contains("cycle"), "{err}");
+        let err = p.expand_group("c").unwrap_err().to_string();
+        assert!(err.contains("unknown dependency group `missing`"), "{err}");
+        let err = p.group_requirements("nope").unwrap_err().to_string();
+        assert!(err.contains("unknown dependency group `nope`"), "{err}");
+        // Virtual dev group is unknown when neither legacy nor PEP dev exists.
+        let err = p.group_requirements("dev").unwrap_err().to_string();
+        assert!(err.contains("unknown dependency group `dev`"), "{err}");
+    }
+
+    #[test]
+    fn remove_dependency_also_removes_pep735_group_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "rm-groups"
+version = "0.1.0"
+dependencies = ["requests"]
+
+[dependency-groups]
+dev = ["pytest", "requests>=2"]
+lint = ["ruff"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(remove_dependency(dir.path(), "requests").unwrap(), 2);
+        let p = parse(dir.path()).unwrap();
+        assert!(p.project.dependencies.is_empty());
+        assert_eq!(p.expand_group("dev").unwrap(), ["pytest"]);
+        assert_eq!(p.expand_group("lint").unwrap(), ["ruff"]);
+        // Include-group entries stay intact and are not treated as requirements.
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "rm-include"
+version = "0.1.0"
+
+[dependency-groups]
+dev = ["pytest"]
+all = [{ include-group = "dev" }]
+"#,
+        )
+        .unwrap();
+        assert_eq!(remove_dependency(dir.path(), "dev").unwrap(), 0);
+        let p = parse(dir.path()).unwrap();
+        assert_eq!(p.expand_group("all").unwrap(), ["pytest"]);
     }
 }

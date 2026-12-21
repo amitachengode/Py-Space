@@ -317,6 +317,9 @@ async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<Pa
     let site = env.join("site-packages");
     let done = env.join(".complete");
     if done.exists() && site.is_dir() {
+        // Refresh the marker so `cache prune` treats recently used build
+        // environments as active.
+        let _ = std::fs::write(&done, "");
         return Ok(site);
     }
     // A previous build may have failed partway through installing build

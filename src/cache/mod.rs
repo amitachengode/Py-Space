@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -31,9 +32,16 @@ pub fn env_truthy(name: &str) -> bool {
     }
 }
 
-/// Global offline switch (`PYSPACE_OFFLINE`).
+static CLI_OFFLINE: AtomicBool = AtomicBool::new(false);
+
+/// Force offline mode for the current CLI invocation (`--offline`).
+pub fn set_cli_offline(offline: bool) {
+    CLI_OFFLINE.store(offline, Ordering::Relaxed);
+}
+
+/// Global offline switch (`PYSPACE_OFFLINE` or CLI `--offline`).
 pub fn offline_mode() -> bool {
-    env_truthy("PYSPACE_OFFLINE")
+    env_truthy("PYSPACE_OFFLINE") || CLI_OFFLINE.load(Ordering::Relaxed)
 }
 
 pub fn now_unix() -> u64 {
@@ -314,6 +322,279 @@ pub fn stats() -> (usize, usize, u64) {
     (wheels, meta + wheels, wbytes + mbytes)
 }
 
+/// Default age after which unreferenced cache entries are pruned.
+pub const DEFAULT_PRUNE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneStats {
+    pub removed: usize,
+    pub freed: u64,
+}
+
+/// Age threshold for `cache prune`; `PYSPACE_CACHE_PRUNE_AGE_SECS` overrides
+/// the 30-day default.
+pub fn prune_age() -> Duration {
+    std::env::var("PYSPACE_CACHE_PRUNE_AGE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_PRUNE_AGE)
+}
+
+/// Remove stale cache entries (old ephemeral environments, build envs,
+/// wheels, metadata, git clones, and temporary leftovers). Only entries
+/// older than [`prune_age`] are removed; recently used ephemeral envs have
+/// fresh `.pyspace-env` markers. Files linked into active `.venv`s are
+/// hardlinks/reflinks, so deleting the cache copy does not break them.
+pub fn prune() -> Result<PruneStats, CacheError> {
+    prune_in(&root(), prune_age())
+}
+
+fn prune_in(root: &Path, age: Duration) -> Result<PruneStats, CacheError> {
+    let mut stats = PruneStats::default();
+    if !root.exists() {
+        return Ok(stats);
+    }
+
+    prune_ephemeral_envs(&root.join("envs"), age, &mut stats);
+    prune_build_entries(&root.join("build"), age, &mut stats);
+    prune_wheels(&root.join("wheels"), age, &mut stats);
+    prune_metadata(&root.join("metadata"), age, &mut stats);
+    prune_git(&root.join("git"), age, &mut stats);
+    Ok(stats)
+}
+
+fn entry_size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_dir() {
+        let mut total = 0;
+        if let Ok(rd) = std::fs::read_dir(path) {
+            for entry in rd.flatten() {
+                total += entry_size(&entry.path());
+            }
+        }
+        total
+    } else {
+        meta.len()
+    }
+}
+
+fn remove_entry(path: &Path) -> Option<u64> {
+    let size = entry_size(path);
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let result = if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    result.ok().map(|_| size)
+}
+
+fn is_stale(path: &Path, age: Duration) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .map(|elapsed| elapsed >= age)
+        .unwrap_or(false)
+}
+
+fn newest_mtime(path: &Path) -> Option<SystemTime> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    let mut newest = meta.modified().ok();
+    if meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && let Ok(rd) = std::fs::read_dir(path)
+    {
+        for entry in rd.flatten() {
+            if let Some(child) = newest_mtime(&entry.path()) {
+                newest = Some(match newest {
+                    Some(current) if current >= child => current,
+                    _ => child,
+                });
+            }
+        }
+    }
+    newest
+}
+
+fn newest_is_stale(path: &Path, age: Duration) -> bool {
+    let Some(newest) = newest_mtime(path) else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(newest)
+        .map(|elapsed| elapsed >= age)
+        .unwrap_or(false)
+}
+
+fn remove_if_stale(path: &Path, age: Duration, stats: &mut PruneStats) -> bool {
+    if !is_stale(path, age) {
+        return false;
+    }
+    if let Some(freed) = remove_entry(path) {
+        stats.removed += 1;
+        stats.freed += freed;
+        return true;
+    }
+    false
+}
+
+fn prune_ephemeral_envs(dir: &Path, age: Duration, stats: &mut PruneStats) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            remove_if_stale(&path, age, stats);
+            continue;
+        }
+        let marker = path.join(".pyspace-env");
+        if marker.is_file() {
+            // Reusing an env refreshes the marker mtime; only prune envs
+            // that have not been touched within the age window.
+            if is_stale(&marker, age)
+                && let Some(freed) = remove_entry(&path)
+            {
+                stats.removed += 1;
+                stats.freed += freed;
+            }
+        } else if newest_is_stale(&path, age) {
+            // Incomplete/interrupted environment creation.
+            if let Some(freed) = remove_entry(&path) {
+                stats.removed += 1;
+                stats.freed += freed;
+            }
+        }
+    }
+}
+
+fn prune_build_entries(dir: &Path, age: Duration, stats: &mut PruneStats) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let marker = path.join(".complete");
+            let stale = if marker.is_file() {
+                is_stale(&marker, age)
+            } else {
+                newest_is_stale(&path, age)
+            };
+            if stale && let Some(freed) = remove_entry(&path) {
+                stats.removed += 1;
+                stats.freed += freed;
+            }
+        } else {
+            remove_if_stale(&path, age, stats);
+        }
+    }
+}
+
+fn prune_wheels(dir: &Path, age: Duration, stats: &mut PruneStats) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let name = entry.file_name();
+            let is_temp = name.to_string_lossy().starts_with('.');
+            let stale = if is_temp {
+                is_stale(&path, age)
+            } else {
+                newest_is_stale(&path, age)
+            };
+            if stale && let Some(freed) = remove_entry(&path) {
+                stats.removed += 1;
+                stats.freed += freed;
+            }
+        } else {
+            remove_if_stale(&path, age, stats);
+        }
+    }
+}
+
+fn prune_metadata(dir: &Path, age: Duration, stats: &mut PruneStats) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut sidecars: Vec<PathBuf> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".meta.json") {
+            sidecars.push(path);
+            continue;
+        }
+        if !name.ends_with(".json") {
+            remove_if_stale(&path, age, stats);
+            continue;
+        }
+        if is_stale(&path, age) {
+            let sidecar = path.with_file_name(format!(
+                "{}.meta.json",
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+            ));
+            if let Some(freed) = remove_entry(&path) {
+                stats.removed += 1;
+                stats.freed += freed;
+            }
+            if let Some(freed) = remove_entry(&sidecar) {
+                stats.removed += 1;
+                stats.freed += freed;
+            }
+        }
+    }
+    // Orphaned sidecars whose body is gone.
+    for sidecar in sidecars {
+        let body_name = sidecar
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".meta.json"))
+            .map(|n| format!("{n}.json"));
+        let body = body_name.map(|n| sidecar.with_file_name(n));
+        if body.is_some_and(|b| !b.exists()) {
+            remove_if_stale(&sidecar, age, stats);
+        }
+    }
+}
+
+fn prune_git(dir: &Path, age: Duration, stats: &mut PruneStats) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if newest_is_stale(&path, age)
+            && let Some(freed) = remove_entry(&path)
+        {
+            stats.removed += 1;
+            stats.freed += freed;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,5 +648,107 @@ mod tests {
         if let Some(parent) = cwd.parent() {
             assert!(unsafe_to_delete(parent));
         }
+    }
+
+    fn set_mtime(path: &Path, time: SystemTime) {
+        let file = if path.is_dir() {
+            std::fs::File::open(path).unwrap()
+        } else {
+            std::fs::OpenOptions::new().write(true).open(path).unwrap()
+        };
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn prune_removes_stale_entries_and_keeps_fresh_and_linked_files() {
+        let root = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+        let age = Duration::from_secs(24 * 60 * 60);
+
+        // Ephemeral envs: marker mtime decides staleness.
+        let stale_env = root.path().join("envs/stale-env");
+        std::fs::create_dir_all(&stale_env).unwrap();
+        std::fs::write(stale_env.join(".pyspace-env"), "key=x\n").unwrap();
+        set_mtime(&stale_env.join(".pyspace-env"), old);
+        let fresh_env = root.path().join("envs/fresh-env");
+        std::fs::create_dir_all(&fresh_env).unwrap();
+        std::fs::write(fresh_env.join(".pyspace-env"), "key=y\n").unwrap();
+
+        // Content-addressed wheel with an active hardlink in a venv.
+        let hash = "a".repeat(64);
+        let stale_wheel_dir = root.path().join("wheels").join(&hash);
+        std::fs::create_dir_all(stale_wheel_dir.join("unpacked/pkg")).unwrap();
+        let cached_file = stale_wheel_dir.join("pkg-1.0-py3-none-any.whl");
+        std::fs::write(&cached_file, b"wheel-bytes").unwrap();
+        std::fs::write(stale_wheel_dir.join("unpacked/pkg/mod.py"), b"X = 1\n").unwrap();
+        set_mtime(&stale_wheel_dir.join("unpacked/pkg/mod.py"), old);
+        set_mtime(&stale_wheel_dir.join("unpacked/pkg"), old);
+        set_mtime(&stale_wheel_dir.join("unpacked"), old);
+        set_mtime(&cached_file, old);
+        set_mtime(&stale_wheel_dir, old);
+        let venv_dir = root.path().join("active-venv");
+        std::fs::create_dir_all(&venv_dir).unwrap();
+        let linked = venv_dir.join("pkg-1.0.whl");
+        std::fs::hard_link(&cached_file, &linked).unwrap();
+
+        let fresh_wheel_dir = root.path().join("wheels").join("b".repeat(64));
+        std::fs::create_dir_all(&fresh_wheel_dir).unwrap();
+        std::fs::write(fresh_wheel_dir.join("fresh-1.0-py3-none-any.whl"), b"x").unwrap();
+
+        // Metadata body + sidecar pair.
+        let meta_dir = root.path().join("metadata");
+        std::fs::create_dir_all(&meta_dir).unwrap();
+        write_metadata_in(&meta_dir, "stale-pkg", "{}").unwrap();
+        let meta = MetadataMeta {
+            etag: Some("\"v1\"".into()),
+            ..Default::default()
+        };
+        write_metadata_meta_in(&meta_dir, "stale-pkg", &meta).unwrap();
+        set_mtime(&metadata_path_in(&meta_dir, "stale-pkg"), old);
+        set_mtime(&metadata_meta_path_in(&meta_dir, "stale-pkg"), old);
+        write_metadata_in(&meta_dir, "fresh-pkg", "{}").unwrap();
+
+        // Build envs and git clones.
+        let stale_build = root.path().join("build/stale-build");
+        std::fs::create_dir_all(&stale_build).unwrap();
+        std::fs::write(stale_build.join(".complete"), "").unwrap();
+        set_mtime(&stale_build.join(".complete"), old);
+        let fresh_build = root.path().join("build/fresh-build");
+        std::fs::create_dir_all(&fresh_build).unwrap();
+        std::fs::write(fresh_build.join(".complete"), "").unwrap();
+
+        let stale_git = root.path().join("git/stale-clone");
+        std::fs::create_dir_all(&stale_git).unwrap();
+        std::fs::write(stale_git.join("file"), "x").unwrap();
+        set_mtime(&stale_git.join("file"), old);
+        set_mtime(&stale_git, old);
+        let fresh_git = root.path().join("git/fresh-clone");
+        std::fs::create_dir_all(&fresh_git).unwrap();
+        std::fs::write(fresh_git.join("file"), "x").unwrap();
+
+        let stats = prune_in(root.path(), age).unwrap();
+        assert!(stats.removed >= 5, "stats: {stats:?}");
+        assert!(stats.freed > 0);
+        assert!(!stale_env.exists());
+        assert!(fresh_env.exists());
+        assert!(!stale_wheel_dir.exists());
+        assert!(fresh_wheel_dir.exists());
+        // The cache copy was pruned, but the hardlinked venv file survives.
+        assert!(linked.is_file());
+        assert_eq!(std::fs::read(&linked).unwrap(), b"wheel-bytes");
+        assert!(!metadata_path_in(&meta_dir, "stale-pkg").exists());
+        assert!(!metadata_meta_path_in(&meta_dir, "stale-pkg").exists());
+        assert!(metadata_path_in(&meta_dir, "fresh-pkg").exists());
+        assert!(!stale_build.exists());
+        assert!(fresh_build.exists());
+        assert!(!stale_git.exists());
+        assert!(fresh_git.exists());
+
+        // Age zero prunes the remaining cache entries but not the cache root.
+        let stats = prune_in(root.path(), Duration::ZERO).unwrap();
+        assert!(stats.removed > 0);
+        assert!(root.path().exists());
+        assert!(!fresh_env.exists());
+        assert!(venv_dir.exists());
     }
 }

@@ -57,6 +57,17 @@ pub(crate) fn cache_cmd(args: &cli::CacheArgs) -> Result<()> {
             println!("  entries: {total}");
             println!("  size: {}", human_bytes(bytes));
         }
+        cli::CacheAction::Dir => {
+            println!("{}", cache::root().display());
+        }
+        cli::CacheAction::Prune => {
+            let stats = cache::prune()?;
+            println!(
+                "Cache pruned ({} entries, {} freed)",
+                stats.removed,
+                human_bytes(stats.freed)
+            );
+        }
     }
     Ok(())
 }

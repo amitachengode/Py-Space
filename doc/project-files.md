@@ -19,6 +19,11 @@ dependencies = [
 [project.optional-dependencies]
 web = ["flask>=3"]
 
+[dependency-groups]
+# PEP 735 dependency groups (dev is the default group for sync/run/tree/export)
+dev = ["pytest>=8", { include-group = "lint" }]
+lint = ["ruff"]
+
 [tool.pyspace]
 python = "3.12"            # interpreter spec for venv creation
 index-url = "https://pypi.org/simple"   # optional index override
@@ -32,10 +37,17 @@ gitignore = [              # extra patterns for the managed block
 ```
 
 - `pyspace add`/`remove` edit this file with `toml_edit`, so comments and
-  formatting are preserved.
-- `optional-dependencies` are parsed and shown by `pyspace show`, but cannot
-  currently be selected for install — group install support is not
-  implemented yet.
+  formatting are preserved. `remove` also removes matching entries from
+  `[dependency-groups]`.
+- PEP 735 `[dependency-groups]` are supported with `include-group`
+  expansion (cycles and unknown groups are errors). `lock` resolves every
+  declared group so `sync`, `run`, `tree`, and `export` can select them
+  with `--group <name>` / `--no-default-groups`; the default group is
+  `dev`, which combines PEP 735 `dev` with legacy
+  `[tool.pyspace] dev-dependencies`.
+- `optional-dependencies` are parsed and shown by `pyspace show`, but
+  cannot currently be selected for install — use `[dependency-groups]` or
+  legacy `dev-dependencies`.
 - `[tool.pyspace] python` is the preferred interpreter spec; it is
   overridden by `PYSPACE_PYTHON` and `--python`.
 - `[tool.pyspace] index-url` overrides the package index for this project
