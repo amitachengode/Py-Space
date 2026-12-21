@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `pyspace publish` reports the friendly "no artifacts found — run
+  `pyspace build` first" error when `dist/` does not exist yet, instead of a
+  raw filesystem error
+- `pyspace add /absolute/path` keeps absolute `file://` URLs instead of
+  rewriting them relative to the project root, matching the documented
+  behavior
+- Explicit `--python` / `[tool.pyspace] python` specs now error with an
+  install hint when no matching interpreter exists instead of silently
+  falling back; `pyspace venv --clear` validates the interpreter before
+  deleting the existing venv
+
 ## [0.3.1] - 2026-12-21
 
 ### Security

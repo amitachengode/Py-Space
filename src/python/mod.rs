@@ -10,6 +10,10 @@ use thiserror::Error;
 pub enum PythonError {
     #[error("no Python interpreters found on this system")]
     NotFound,
+    #[error(
+        "no interpreter matching `{0}` found — check `pyspace python` or install one with `pyspace python install <spec>`"
+    )]
+    NoMatch(String),
     #[error("interpreter at {path} failed to report a version: {source}")]
     VersionQuery {
         path: PathBuf,
@@ -193,10 +197,11 @@ pub fn explain(
         return Err(PythonError::NotFound);
     }
 
-    // Explicit CLI spec wins.
-    if let Some(spec) = spec
-        && let Some(found) = match_spec(&interpreters, spec)
-    {
+    // Explicit CLI/manifest spec wins and must resolve — silently falling
+    // back to a different interpreter would hide a missing/unavailable pin.
+    if let Some(spec) = spec {
+        let found = match_spec(&interpreters, spec)
+            .ok_or_else(|| PythonError::NoMatch(spec.to_string()))?;
         return Ok((found, format!("explicit spec `{spec}`")));
     }
 
@@ -303,6 +308,15 @@ mod tests {
             Err(PythonError::NotFound) => {}
             Err(e) => panic!("unexpected error: {e}"),
         }
+    }
+
+    #[test]
+    fn explicit_unmatched_spec_errors() {
+        if discover().is_empty() {
+            return;
+        }
+        let err = select_with(Path::new("/nonexistent"), Some("99.99")).unwrap_err();
+        assert!(matches!(err, PythonError::NoMatch(ref s) if s == "99.99"));
     }
 
     #[test]

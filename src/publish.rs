@@ -110,7 +110,14 @@ pub fn credentials() -> Result<Credentials, PublishError> {
 /// List publishable artifacts in `dir` (`.whl`, `.tar.gz`, `.zip`),
 /// sorted by filename for deterministic upload order.
 pub fn collect_artifacts(dir: &Path) -> Result<Vec<PathBuf>, PublishError> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PublishError::NoArtifacts(dir.to_path_buf()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut files: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_file())
@@ -403,6 +410,16 @@ mod tests {
         assert!(matches!(
             collect_artifacts(dir.path()),
             Err(PublishError::NoArtifacts(_))
+        ));
+    }
+
+    #[test]
+    fn collect_artifacts_missing_dir_errors_as_no_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("dist");
+        assert!(matches!(
+            collect_artifacts(&missing),
+            Err(PublishError::NoArtifacts(path)) if path == missing
         ));
     }
 

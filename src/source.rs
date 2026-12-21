@@ -127,7 +127,8 @@ pub fn path_requirement(
     } else {
         PathBuf::from(arg)
     };
-    let p = if expanded.is_absolute() {
+    let is_absolute = expanded.is_absolute();
+    let p = if is_absolute {
         expanded
     } else {
         cwd.join(expanded)
@@ -139,13 +140,19 @@ pub fn path_requirement(
         return Ok(None);
     }
     let meta = local_metadata(&canon)?;
-    let url = match project_root
-        .canonicalize()
-        .ok()
-        .and_then(|r| relative_to(&canon, &r))
-    {
-        Some(rel) => format!("file:{}", rel.display()),
-        None => format!("file://{}", canon.display()),
+    // Absolute paths stay absolute; relative paths are stored relative to
+    // the project root when possible so the manifest stays portable.
+    let url = if is_absolute {
+        format!("file://{}", canon.display())
+    } else {
+        match project_root
+            .canonicalize()
+            .ok()
+            .and_then(|r| relative_to(&canon, &r))
+        {
+            Some(rel) => format!("file:{}", rel.display()),
+            None => format!("file://{}", canon.display()),
+        }
     };
     Ok(Some(format!("{} @ {}", meta.name, url)))
 }
@@ -325,6 +332,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_requirement_keeps_absolute_input_absolute() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("proj");
+        let pkg = base.path().join("pkg");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"proj\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("pyproject.toml"),
+            "[project]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let abs = path_requirement(pkg.to_str().unwrap(), &proj, &proj)
+            .unwrap()
+            .unwrap();
+        assert!(abs.starts_with("pkg @ file://"), "{abs}");
+
+        let rel = path_requirement("../pkg", &proj, &proj).unwrap().unwrap();
+        assert!(rel.starts_with("pkg @ file:"), "{rel}");
+        assert!(!rel.contains("file://"), "{rel}");
+    }
 
     #[test]
     fn git_remote_validation() {

@@ -19,10 +19,12 @@ pub(crate) fn venv_cmd(args: &cli::VenvArgs) -> Result<()> {
             prev.version
         );
     }
+    // Resolve the interpreter before clearing so an invalid --python spec
+    // doesn't destroy a working venv.
+    let interpreter = python::select_with(&root, args.python.as_deref())?;
     if args.clear {
         venv::clear(&root)?;
     }
-    let interpreter = python::select_with(&root, args.python.as_deref())?;
     let v = venv::create(&root, &interpreter)?;
     let should_manage = project::load(&root)
         .map(|p| super::should_manage_gitignore(&root, &p))
