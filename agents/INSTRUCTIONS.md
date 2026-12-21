@@ -9,7 +9,9 @@ Read this file first, every session. It tells you how to work in this repo.
 3. Read `README.md` and `doc/README.md` — the user-facing behavior you must not break.
 4. Run `git status` — confirm a clean starting tree and note any pre-existing changes.
 5. If a feature is pending, pick **one** from `agents/FEATURES.md`; if none are
-   pending, ask the user what to work on. Do not invent work.
+   pending, ask the user what to work on. Do not invent work. The developer
+   may instead state what has already been done or which features to
+   implement — treat that as the task scope.
 6. The old `agents/prompts/`, `agents/instructions/`, and `agents/rules/`
    directories no longer exist. All agent guidance lives in the three
    top-level files: `FEATURES.md`, `INSTRUCTIONS.md`, and `RULE.md`.
@@ -17,7 +19,7 @@ Read this file first, every session. It tells you how to work in this repo.
 ## Hard rules
 
 - Implement features exactly as described in `agents/FEATURES.md` unless the user says otherwise.
-- Do NOT push unless the user explicitly asks. Local commits, feature branches, version bumps, and cleanup of your own merged branches ARE allowed — summarize them in your final summary.
+- Pushing and tagging ARE allowed automatically after work is verified and committed — do not wait for an explicit push request — unless the developer explicitly instructs not to push or tag. Follow the release checklist in `agents/RULE.md` before tagging. Local commits, feature branches, version bumps, and cleanup of your own merged branches ARE allowed — summarize them in your final summary.
 - Do NOT add dependencies without checking they follow `agents/RULE.md` conventions.
 - Do NOT touch files outside the scope declared in the feature without noting it in your final summary.
 - If a feature's spec is impossible or contradicts the codebase, STOP and report — do not silently deviate.

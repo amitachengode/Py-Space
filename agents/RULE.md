@@ -130,7 +130,7 @@ pyspace/                    # workspace root (this repo)
 #### After work
 - Summarize what was built, what was deferred, and any decisions made.
 - If a new convention or gotcha was discovered, update the relevant section in `agents/RULE.md` or add a note to `agents/FEATURES.md` checkboxes.
-- Commit only per the established workflow — never push without an explicit user request.
+- Commit, push, and (once the release checklist is satisfied) create and push annotated release tags automatically unless the developer explicitly instructs not to push or tag.
 
 ### Prompt Lifecycle (historical — now tracked via FEATURES.md)
 - Previously, prompts in `agents/prompts/` described a unit of work.
@@ -152,6 +152,11 @@ pyspace/                    # workspace root (this repo)
 - When releasing, move `CHANGELOG.md [Unreleased]` items under a new `## [x.y.z] - YYYY-MM-DD` heading and bump `Cargo.toml` in the same commit.
 
 ### Versioning, Commits, and Releases
+
+#### Automatic push/tag policy
+- Agents may commit, push, and create/push annotated release tags automatically once verification passes and the pre-tag checklist below is satisfied.
+- Do not wait for an explicit push or tag request unless the developer explicitly says not to push or tag.
+- The developer will state what has already been done or which features have to be implemented; use that as the scope of the task.
 
 #### Commit messages (Conventional Commits)
 - Every commit message follows `<type>(<optional-scope>): <short imperative summary>`.
