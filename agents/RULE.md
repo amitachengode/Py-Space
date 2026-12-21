@@ -24,7 +24,7 @@
 - **Errors**: `thiserror` + `anyhow` (library vs binary boundary)
 - **Logging**: `tracing` + `tracing-subscriber` (`RUST_LOG`)
 - **Progress UI**: `indicatif` / `console`, centralized in `src/ui.rs`
-- **Parallelism**: currently serial; `rayon` or `tokio` tasks are a planned improvement
+- **Parallelism**: `tokio` tasks with bounded concurrency for HTTP fetches; keep ordering deterministic
 
 ### Repo Layout
 ```

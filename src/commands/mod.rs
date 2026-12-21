@@ -160,6 +160,21 @@ pub(crate) fn should_manage_gitignore(
     has_git && cfg.create_if_missing
 }
 
+/// Warn once per command when registry rules could not be loaded (offline
+/// with no fresh cache, or the registry is unreachable). Never fatal.
+fn warn_gitignore_registry(source: &str) {
+    if source.starts_with("remote")
+        || source.starts_with("cache (fresh)")
+        || source.starts_with("cache (304")
+    {
+        return;
+    }
+    eprintln!(
+        "warning: .gitignore package rules unavailable ({source}); continuing without them \
+         (set PYSPACE_NO_GITIGNORE=1 to disable .gitignore management)"
+    );
+}
+
 /// Apply package-attributed gitignore rules for newly added packages (best-effort).
 /// Never fails the caller on registry/network issues.
 /// This only adds missing managed sections; it does not remove orphaned sections.
@@ -179,7 +194,8 @@ pub(crate) async fn apply_package_gitignore_rules(
         return;
     }
 
-    let (rules, _source) = crate::gitignore_registry::resolve_rules(force_refresh).await;
+    let (rules, source) = crate::gitignore_registry::resolve_rules(force_refresh).await;
+    warn_gitignore_registry(&source);
     let mut add: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for pkg in packages {
@@ -227,7 +243,8 @@ async fn reconcile_project_gitignore_inner(
     project_cfg: &manifest::PyProject,
     force_refresh: bool,
 ) -> Result<()> {
-    let (rules, _source) = crate::gitignore_registry::resolve_rules(force_refresh).await;
+    let (rules, source) = crate::gitignore_registry::resolve_rules(force_refresh).await;
+    warn_gitignore_registry(&source);
     let (add, remove) = planned_gitignore_changes(root, project_cfg, &rules);
     let base_extra = gitignore_extras(root, &locked_package_names(root));
     let result = gitignore::ensure_with_sections(root, &base_extra, &add, &remove)?;

@@ -6,7 +6,6 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use sha2::Digest;
 use thiserror::Error;
 
@@ -21,9 +20,22 @@ pub enum PublishError {
     #[error("could not read metadata from `{0}`: {1}")]
     BadMetadata(String, String),
     #[error(
-        "no upload credentials — set PYPI_TOKEN, PYPI_USERNAME+PYPI_PASSWORD, or write ~/.config/pyspace/credentials.toml"
+        "no upload credentials for `{repository}` — set PYPI_TOKEN, PYPI_USERNAME+PYPI_PASSWORD, or add a matching index entry to {credentials}"
     )]
-    NoCredentials,
+    NoCredentials {
+        repository: String,
+        credentials: String,
+    },
+    #[error(
+        "authentication failed for `{repository}` (HTTP {status}) — check the credentials for this repository in {credentials} or PYPI_TOKEN"
+    )]
+    Auth {
+        repository: String,
+        status: u16,
+        credentials: String,
+    },
+    #[error("invalid credentials configuration: {0}")]
+    Credentials(String),
     #[error("upload failed for `{0}`: HTTP {1} — {2}")]
     Upload(String, u16, String),
     #[error("filesystem error: {0}")]
@@ -54,57 +66,23 @@ pub struct Credentials {
     pub secret: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct CredentialsFile {
-    username: Option<String>,
-    password: Option<String>,
-    token: Option<String>,
-}
-
-/// Resolve upload credentials. `PYPI_TOKEN` maps to the `__token__`
-/// username per PyPI convention; a credentials file's `token` field does
-/// the same.
-pub fn credentials() -> Result<Credentials, PublishError> {
-    if let Ok(token) = std::env::var("PYPI_TOKEN")
-        && !token.is_empty()
-    {
-        return Ok(Credentials {
-            username: "__token__".into(),
-            secret: token,
+/// Resolve upload credentials for `repository`. A matching `[[index]]`
+/// entry in `~/.config/pyspace/credentials.toml` wins; otherwise fall back
+/// to `PYPI_TOKEN`, `PYPI_USERNAME`+`PYPI_PASSWORD`, then the legacy global
+/// `token` / `username`+`password` fields. Tokens map to the `__token__`
+/// username per PyPI convention.
+pub fn credentials(repository: &str) -> Result<Credentials, PublishError> {
+    let store = config::load_credentials().map_err(PublishError::Credentials)?;
+    let Some(creds) = store.resolve(repository) else {
+        return Err(PublishError::NoCredentials {
+            repository: repository.to_string(),
+            credentials: config::credentials_path().display().to_string(),
         });
-    }
-    if let (Ok(u), Ok(p)) = (
-        std::env::var("PYPI_USERNAME"),
-        std::env::var("PYPI_PASSWORD"),
-    ) && !u.is_empty()
-        && !p.is_empty()
-    {
-        return Ok(Credentials {
-            username: u,
-            secret: p,
-        });
-    }
-    let path = config::credentials_path();
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let file: CredentialsFile = toml::from_str(&text)
-            .map_err(|e| PublishError::BadMetadata(path.display().to_string(), e.to_string()))?;
-        if let Some(token) = file.token.filter(|t| !t.is_empty()) {
-            return Ok(Credentials {
-                username: "__token__".into(),
-                secret: token,
-            });
-        }
-        if let (Some(u), Some(p)) = (file.username, file.password)
-            && !u.is_empty()
-            && !p.is_empty()
-        {
-            return Ok(Credentials {
-                username: u,
-                secret: p,
-            });
-        }
-    }
-    Err(PublishError::NoCredentials)
+    };
+    Ok(Credentials {
+        username: creds.username,
+        secret: creds.secret,
+    })
 }
 
 /// List publishable artifacts in `dir` (`.whl`, `.tar.gz`, `.zip`),
@@ -336,6 +314,14 @@ pub async fn upload(
     let body = resp.text().await.unwrap_or_default();
     if status.is_success() {
         Ok(body)
+    } else if status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+    {
+        Err(PublishError::Auth {
+            repository: repository.to_string(),
+            status: status.as_u16(),
+            credentials: config::credentials_path().display().to_string(),
+        })
     } else {
         Err(PublishError::Upload(
             artifact.path.display().to_string(),

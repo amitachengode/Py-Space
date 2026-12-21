@@ -82,9 +82,13 @@ for you) and commit the updated `pyspace.lock`.
   `PYSPACE_HTTP_RETRIES`, `PYSPACE_HTTP_RETRY_BASE_MS`, and
   `PYSPACE_HTTP_CONCURRENCY`.
 - **No credentials** — set `PYPI_TOKEN` (preferred), or `PYPI_USERNAME` +
-  `PYPI_PASSWORD`, or put `token`/`username`+`password` in
-  `~/.config/pyspace/credentials.toml`. Run `pyspace publish --dry-run`
-  first: it prints the upload plan without needing credentials.
+  `PYPI_PASSWORD`, or add a matching `[[index]]` entry (or legacy
+  `token`/`username`+`password`) in `~/.config/pyspace/credentials.toml`.
+  Run `pyspace publish --dry-run` first: it prints the upload plan without
+  needing credentials.
+- **HTTP 401/403** — credentials were missing or rejected; check the token
+  scope matches the repository/index URL in `credentials.toml` or
+  `PYPI_TOKEN`.
 - **Uploading to the wrong index** — the default is PyPI. For TestPyPI use
   `--repository https://test.pypi.org/legacy/`.
 - **Rejected artifact** — check the filename/version matches an existing
@@ -104,12 +108,16 @@ Package rules are fetched from the remote registry
 with namespace paths read from its root `manifest.json` (legacy
 `gitignore/` paths are the fallback), and cached in
 `~/.cache/pyspace/registry/gitignore`; none are bundled in the binary. If the cache is empty and the network is unavailable (or
-`PYSPACE_OFFLINE` is set), no package sections are added. Run
-`pyspace gitignore sync` to refresh the cache, then `pyspace gitignore
-apply` or `pyspace sync`. Check `pyspace gitignore status` for the cache
-path, freshness, and `PYSPACE_REGISTRY_URL`/`PYSPACE_REGISTRY_TTL_SECS`
-overrides. `PYSPACE_NO_GITIGNORE=1` or `[tool.pyspace.gitignore]
-enabled = false` disables management entirely.
+`PYSPACE_OFFLINE` is set), no package sections are added, but `add`/`sync`
+only print a short warning and continue — the install is never failed or
+stalled by the registry. Run `pyspace gitignore sync` to refresh the cache,
+then `pyspace gitignore apply` or `pyspace sync`. Check `pyspace gitignore
+status` for the cache path, freshness, and
+`PYSPACE_REGISTRY_URL`/`PYSPACE_REGISTRY_TTL_SECS` overrides.
+`PYSPACE_NO_GITIGNORE=1` (or `[tool.pyspace.gitignore] enabled = false`)
+disables all `.gitignore` management, registry fetches, and warnings
+entirely; `PYSPACE_OFFLINE=1` skips registry network fetches and uses cached
+rules (warning if the cache is stale/missing).
 
 ## Nothing works / weird state
 

@@ -44,6 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyspace cache dir` prints the resolved cache path and `pyspace cache
   prune` removes stale cache entries (default 30 days,
   `PYSPACE_CACHE_PRUNE_AGE_SECS` override) without touching active venvs
+- Per-index credentials via `[[index]]` entries (or `[indexes.<url>]`) in
+  `~/.config/pyspace/credentials.toml`, used for package index requests and
+  `publish` with fallback to `PYPI_TOKEN`, `PYPI_USERNAME`+`PYPI_PASSWORD`,
+  and legacy global `token`/`username`+`password`; clear errors for invalid
+  index URLs and HTTP 401/403 auth failures
 
 ### Changed
 
@@ -57,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   syncs the selected closure before executing
 - Lockfiles now cover every PEP 735 dependency group, and `remove` also
   removes matching entries from `[dependency-groups]`
+- `.gitignore` registry failures during `add`/`sync` now warn concisely and
+  continue without failing or stalling the install; `PYSPACE_OFFLINE=1`
+  avoids registry network requests and `PYSPACE_NO_GITIGNORE=1` disables
+  management and warnings entirely
 
 ## [0.3.2] - 2026-12-21
 

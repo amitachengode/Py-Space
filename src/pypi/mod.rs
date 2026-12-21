@@ -8,6 +8,8 @@ use serde::Deserialize;
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
+use crate::config::{CredentialStore, IndexCredentials};
+
 const DEFAULT_INDEX: &str = "https://pypi.org/simple";
 const PYPI_JSON_API: &str = "https://pypi.org/pypi";
 const USER_AGENT: &str = concat!("pyspace/", env!("CARGO_PKG_VERSION"));
@@ -24,6 +26,20 @@ pub enum PyPiError {
     NotFound(String),
     #[error("index returned HTTP {status} for `{package}`")]
     Http { status: u16, package: String },
+    #[error(
+        "authentication failed for `{url}` (HTTP {status}) — add matching credentials to {credentials} or set PYPI_TOKEN"
+    )]
+    Auth {
+        url: String,
+        status: u16,
+        credentials: String,
+    },
+    #[error(
+        "invalid package index URL `{url}`: {reason} — set PYPI_INDEX_URL or [tool.pyspace] index-url to an http(s) URL"
+    )]
+    InvalidIndex { url: String, reason: String },
+    #[error("invalid credentials configuration: {0}")]
+    Credentials(String),
     #[error("failed to parse index response for `{0}`: {1}")]
     Parse(String, String),
     #[error("request timed out after {0:?} fetching `{1}`")]
@@ -158,6 +174,8 @@ pub struct PyPiClient {
     offline: bool,
     /// Suppress download progress lines (ephemeral environments).
     quiet: bool,
+    /// Per-index and fallback credentials loaded from `credentials.toml`.
+    credentials: CredentialStore,
 }
 
 impl PyPiClient {
@@ -167,9 +185,25 @@ impl PyPiClient {
     /// `PYSPACE_HTTP_RETRY_BASE_MS`, `PYSPACE_HTTP_CONCURRENCY`.
     pub fn new(index_url: Option<String>) -> Result<Self, PyPiError> {
         let index_url = index_url
-            .or_else(|| std::env::var("PYPI_INDEX_URL").ok())
+            .or_else(|| {
+                std::env::var("PYPI_INDEX_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
             .unwrap_or_else(|| DEFAULT_INDEX.to_string());
-        let index_url = index_url.trim_end_matches('/').to_string();
+        let index_url = index_url.trim().trim_end_matches('/').to_string();
+        let parsed_index =
+            reqwest::Url::parse(&index_url).map_err(|e| PyPiError::InvalidIndex {
+                url: index_url.clone(),
+                reason: e.to_string(),
+            })?;
+        if !matches!(parsed_index.scheme(), "http" | "https") || parsed_index.host_str().is_none() {
+            return Err(PyPiError::InvalidIndex {
+                url: index_url.clone(),
+                reason: "expected an http(s) URL with a host".into(),
+            });
+        }
+        let credentials = crate::config::load_credentials().map_err(PyPiError::Credentials)?;
 
         let json_api = if index_url == DEFAULT_INDEX {
             Some(PYPI_JSON_API.to_string())
@@ -201,7 +235,15 @@ impl PyPiClient {
             concurrency: Arc::new(Semaphore::new(concurrency)),
             offline: crate::cache::offline_mode(),
             quiet: false,
+            credentials,
         })
+    }
+
+    /// Replace the credential store (tests).
+    #[cfg(test)]
+    pub fn with_credentials(mut self, credentials: CredentialStore) -> Self {
+        self.credentials = credentials;
+        self
     }
 
     /// Enable disk caching of JSON API responses in `dir`.
@@ -269,6 +311,33 @@ impl PyPiClient {
             .map_err(|_| PyPiError::Closed(url.to_string()))
     }
 
+    /// Credentials to attach for `url`: an index-scoped entry matching the
+    /// URL first, then legacy env/global-file credentials only when the URL
+    /// shares an origin with the configured index (so tokens are never sent
+    /// to third-party file hosts such as files.pythonhosted.org).
+    fn credentials_for(&self, url: &str) -> Option<IndexCredentials> {
+        self.credentials.lookup(url).or_else(|| {
+            crate::config::same_origin(url, &self.index_url)
+                .then(|| self.credentials.fallback())
+                .flatten()
+        })
+    }
+
+    fn apply_auth(&self, req: reqwest::RequestBuilder, url: &str) -> reqwest::RequestBuilder {
+        match self.credentials_for(url) {
+            Some(creds) => req.basic_auth(creds.username, Some(creds.secret)),
+            None => req,
+        }
+    }
+
+    fn auth_error(&self, url: &str, status: u16) -> PyPiError {
+        PyPiError::Auth {
+            url: url.to_string(),
+            status,
+            credentials: crate::config::credentials_path().display().to_string(),
+        }
+    }
+
     /// Fetch text with an ETag / Last-Modified-aware on-disk cache.
     ///
     /// - Fresh cached bodies are returned without network access.
@@ -323,7 +392,7 @@ impl PyPiClient {
                 tokio::time::sleep(backoff_delay(self.retry_base, attempt - 1)).await;
             }
             let permit = self.acquire_permit(url).await?;
-            let mut req = self.http.get(url).timeout(self.timeout);
+            let mut req = self.apply_auth(self.http.get(url).timeout(self.timeout), url);
             if let Some(accept) = accept {
                 req = req.header(ACCEPT, accept);
             }
@@ -375,6 +444,12 @@ impl PyPiClient {
                 drop(permit);
                 return Err(PyPiError::NotFound(url.to_string()));
             }
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                drop(permit);
+                return Err(self.auth_error(url, status.as_u16()));
+            }
             if status.is_success() {
                 let etag = header_string(&resp, ETAG);
                 let lm = header_string(&resp, LAST_MODIFIED);
@@ -425,6 +500,9 @@ impl PyPiClient {
             match self.fetch_json(name, api).await {
                 Ok(meta) => return Ok(meta),
                 Err(PyPiError::NotFound(_)) => {}
+                // Auth/index failures should surface directly rather than
+                // being masked by a second failing request.
+                Err(e @ PyPiError::Auth { .. }) => return Err(e),
                 // Offline with no cached JSON response: fall back to a cached
                 // simple-index response if one exists.
                 Err(PyPiError::Offline(_)) => return self.fetch_simple(name).await,
@@ -536,7 +614,11 @@ impl PyPiClient {
                 tokio::time::sleep(backoff_delay(self.retry_base, attempt - 1)).await;
             }
             let permit = self.acquire_permit(&file.url).await?;
-            let resp = match self.http.get(&file.url).timeout(self.timeout).send().await {
+            let resp = match self
+                .apply_auth(self.http.get(&file.url).timeout(self.timeout), &file.url)
+                .send()
+                .await
+            {
                 Ok(resp) => resp,
                 Err(e) => {
                     drop(permit);
@@ -552,6 +634,12 @@ impl PyPiClient {
             if status == reqwest::StatusCode::NOT_FOUND {
                 drop(permit);
                 return Err(PyPiError::NotFound(file.url.clone()));
+            }
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                drop(permit);
+                return Err(self.auth_error(&file.url, status.as_u16()));
             }
             if !status.is_success() {
                 drop(permit);
@@ -1102,6 +1190,22 @@ mod tests {
         assert!(client.json_api.is_none());
     }
 
+    #[test]
+    fn invalid_index_urls_have_actionable_errors() {
+        for bad in ["not a url", "ftp://example.com/simple", "http://"] {
+            let err = match PyPiClient::new(Some(bad.into())) {
+                Ok(_) => panic!("expected invalid index error for {bad}"),
+                Err(err) => err,
+            };
+            assert!(
+                matches!(err, PyPiError::InvalidIndex { .. }),
+                "{bad}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("PYPI_INDEX_URL"), "{msg}");
+        }
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1394,6 +1498,54 @@ mod tests {
         let peak = max_active.load(Ordering::SeqCst);
         assert!(peak <= 2, "peak concurrency {peak} exceeded bound");
         assert_eq!(peak, 2, "expected concurrent fetches, peak was {peak}");
+    }
+
+    #[tokio::test]
+    async fn sends_index_scoped_credentials_and_reports_auth_failure() {
+        let (base, log, _max, _task) = start_server(|req| {
+            if req.header("authorization") == Some("Basic YWxpY2U6c2VjcmV0") {
+                TestResponse::ok(DEMO_HTML)
+            } else {
+                TestResponse::status(401)
+            }
+        })
+        .await;
+        let store = CredentialStore::from_text(&format!(
+            "[[index]]\nurl = \"{base}/simple\"\nusername = \"alice\"\npassword = \"secret\"\n"
+        ))
+        .unwrap();
+        let client = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_credentials(store)
+            .with_retries(0, Duration::from_millis(1));
+        let meta = client.package_metadata("demo").await.unwrap();
+        assert!(meta.releases.contains_key("1.0"));
+        assert_eq!(
+            log.lock().unwrap()[0].header("authorization"),
+            Some("Basic YWxpY2U6c2VjcmV0")
+        );
+        // Global fallback credentials are not attached to other origins.
+        assert!(
+            client
+                .credentials_for("https://files.pythonhosted.org/x.whl")
+                .is_none()
+        );
+
+        // Without credentials a 401 is clear, actionable, and not retried.
+        let before = log.lock().unwrap().len();
+        let anon = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_credentials(CredentialStore::from_text("").unwrap())
+            .with_retries(3, Duration::from_millis(1));
+        let err = anon.package_metadata("demo").await.unwrap_err();
+        assert!(
+            matches!(err, PyPiError::Auth { status: 401, .. }),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("credentials.toml"), "{msg}");
+        assert!(msg.contains("PYPI_TOKEN"), "{msg}");
+        assert_eq!(log.lock().unwrap().len(), before + 1);
     }
 
     #[tokio::test]

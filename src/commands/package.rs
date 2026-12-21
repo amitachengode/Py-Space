@@ -83,7 +83,7 @@ pub async fn publish_cmd(args: &PublishArgs) -> Result<()> {
         return Ok(());
     }
 
-    let creds = publish::credentials().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let creds = publish::credentials(&repository).map_err(|e| anyhow::anyhow!("{e}"))?;
     let http = reqwest::Client::builder()
         .user_agent(concat!("pyspace/", env!("CARGO_PKG_VERSION")))
         .timeout(std::time::Duration::from_secs(120))

@@ -71,7 +71,9 @@ PYPI_TOKEN=pypi-... pyspace publish
 
 For TestPyPI, pass
 `--repository https://test.pypi.org/legacy/`. Credentials can also come
-from `~/.config/pyspace/credentials.toml`. See
+from per-index `[[index]]` entries in
+`~/.config/pyspace/credentials.toml` (used for both index access and
+publish). See
 [command reference](commands.md#pyspace-publish---repository-url---dry-run)
 for the full flag list and credential precedence.
 

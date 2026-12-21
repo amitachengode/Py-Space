@@ -281,8 +281,11 @@ compiled into the binary.
 
 Environment: `PYSPACE_REGISTRY_URL` overrides the registry base (HTTPS
 only, except localhost for tests), `PYSPACE_REGISTRY_TTL_SECS` overrides
-the 24-hour cache TTL, `PYSPACE_OFFLINE` disables network fetches, and
-`PYSPACE_NO_GITIGNORE` disables management entirely.
+the 24-hour cache TTL, `PYSPACE_OFFLINE` disables network fetches (cached
+rules are used; a warning is printed when stale/missing), and
+`PYSPACE_NO_GITIGNORE` disables management, registry fetches, and warnings
+entirely. During `add`/`sync`, registry failures never fail the command:
+pyspace warns concisely and continues without per-package rules.
 
 ## `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]`
 
@@ -301,12 +304,31 @@ via the legacy upload API. `--repository` defaults to PyPI
 (`https://upload.pypi.org/legacy/`); for TestPyPI use
 `https://test.pypi.org/legacy/`.
 
-Credentials, first match wins:
+Credentials are resolved for the target repository/index, first match wins:
 
-1. `PYPI_TOKEN` (sent as `__token__:<token>`)
-2. `PYPI_USERNAME` + `PYPI_PASSWORD`
-3. `~/.config/pyspace/credentials.toml` with `token = "..."` or
-   `username`/`password` keys
+1. A matching `[[index]]` entry in `~/.config/pyspace/credentials.toml`
+   (longest URL prefix wins; scoped to the index/repository URL)
+2. `PYPI_TOKEN` (sent as `__token__:<token>`)
+3. `PYPI_USERNAME` + `PYPI_PASSWORD`
+4. Legacy global `token = "..."` or `username`/`password` keys in
+   `~/.config/pyspace/credentials.toml`
+
+```toml
+[[index]]
+url = "https://upload.pypi.org/legacy"
+token = "pypi-..."
+
+[[index]]
+url = "https://private.example/simple"
+username = "alice"
+password = "secret"
+```
+
+Package index access (`lock`, `sync`, `add`, `outdated`, `info`, …) uses the
+same scoped credentials for requests under the index URL (and for file
+downloads on the same origin). Global/env credentials are never sent to
+unrelated file hosts. Authentication failures (HTTP 401/403) report the URL
+and point at `credentials.toml` / `PYPI_TOKEN`.
 
 `--dry-run` prints the upload plan (files, types, sha256) without
 credentials or network access. Use an `https://` endpoint for real uploads —

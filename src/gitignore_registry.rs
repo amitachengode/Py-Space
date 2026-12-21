@@ -434,10 +434,13 @@ async fn refresh_remote(dir: &Path, force: bool) -> Result<(RuleSet, String), St
     // The registry root advertises namespace file paths; fall back to the
     // legacy layout when the manifest is absent or unreadable.
     let manifest_url = format!("{base}/{MANIFEST_PATH}");
-    let manifest_text = fetch_text(&client, &manifest_url, None)
-        .await
-        .ok()
-        .flatten();
+    let manifest_text = match fetch_text(&client, &manifest_url, None).await {
+        Ok(text) => text,
+        // A network/timeout failure means the registry is unreachable;
+        // avoid paying the timeout twice on the legacy fallback request.
+        Err(e) if !e.starts_with("HTTP ") => return Err(e),
+        Err(_) => None,
+    };
     let (packages_rel, aliases_rel) = registry_paths(manifest_text.as_deref());
     let packages_url = format!("{base}/{packages_rel}");
     let aliases_url = format!("{base}/{aliases_rel}");

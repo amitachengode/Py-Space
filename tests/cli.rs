@@ -870,3 +870,58 @@ fn cache_dir_and_prune_subcommands() {
     assert!(!stale_env.exists());
     assert!(fresh_env.exists());
 }
+
+#[test]
+fn offline_sync_warns_about_gitignore_registry_but_continues() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let xdg = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"offline-gi\"\nversion = \"0.1.0\"\ndependencies = []\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("pyspace.lock"), "version = 1\n").unwrap();
+    std::fs::write(dir.path().join(".gitignore"), "").unwrap();
+
+    let out = pyspace()
+        .arg("sync")
+        .env("PYSPACE_OFFLINE", "1")
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("XDG_CACHE_HOME", xdg.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("warning: .gitignore package rules unavailable"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("PYSPACE_NO_GITIGNORE=1"), "{stderr}");
+    // Core gitignore management still happened despite registry fallback.
+    let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+    assert!(gitignore.contains("managed by pyspace"), "{gitignore}");
+
+    // PYSPACE_NO_GITIGNORE=1 disables management and warnings entirely.
+    let out = pyspace()
+        .arg("sync")
+        .env("PYSPACE_OFFLINE", "1")
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("XDG_CACHE_HOME", xdg.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("warning:"), "{stderr}");
+}

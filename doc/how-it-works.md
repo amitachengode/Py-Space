@@ -166,9 +166,10 @@ sdist — the same behavior as `pip wheel .`.
 `dist/`, reads each artifact's own metadata (name, version, type, sha256),
 and POSTs them as `multipart/form-data` to the legacy upload API. The
 default endpoint is PyPI; `--repository` can point at TestPyPI or another
-legacy-API compatible index. Credentials come from `PYPI_TOKEN`, then
-`PYPI_USERNAME`+`PYPI_PASSWORD`, then
-`~/.config/pyspace/credentials.toml` — the config file lives outside the
+legacy-API compatible index. Credentials are resolved per index/repository:
+a matching `[[index]]` entry in `~/.config/pyspace/credentials.toml` wins,
+then `PYPI_TOKEN`, then `PYPI_USERNAME`+`PYPI_PASSWORD`, then legacy global
+`token`/`username`+`password` fields. The config file lives outside the
 project and is never committed. `--dry-run` prints the full upload plan
 without reading credentials or making network requests.
 

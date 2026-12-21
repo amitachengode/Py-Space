@@ -36,29 +36,46 @@ pyspace build && PYPI_TOKEN=... pyspace publish
 
 ## Commands
 
+### Project & Dependencies
+
 | Command | Description |
 | --- | --- |
 | `pyspace init` | Scaffold a new Python project |
 | `pyspace add <pkg>` | Add a dependency, lock, and sync |
 | `pyspace remove <pkg>` | Remove a dependency, re-lock, and sync |
-| `pyspace sync [--dry-run] [--locked] [--group <name>]... [--no-default-groups] [--offline]` | Install locked dependencies into `.venv` |
-| `pyspace run [--with <pkg>]... [--group <name>]... [--no-default-groups] [cmd]` | Run a command in `.venv`, `src/main.py` with no args, or a cached ephemeral env with `--with`/PEP 723 scripts |
-| `pyspace tool run <pkg> [args...]` | Run an isolated CLI tool from a cached ephemeral env |
-| `pyspace venv [--python <spec>] [--clear]` | Create the project virtualenv |
 | `pyspace lock [--check] [--offline]` | Resolve dependencies and write `pyspace.lock` |
+| `pyspace sync [--dry-run] [--locked] [--group <name>]... [--no-default-groups] [--offline]` | Install locked dependencies into `.venv` |
 | `pyspace show` | Show the current project's manifest info |
 | `pyspace tree [--dev] [--group <name>]... [--no-default-groups]` | Show the locked dependency tree |
 | `pyspace export [-o <file>] [--dev] [--with-dev] [--group <name>]... [--no-default-groups] [--hashes\|--no-hashes]` | Export locked packages as a requirements.txt pin list |
 | `pyspace outdated` | Show locked packages with newer versions available |
 | `pyspace upgrade [pkg...]` | Upgrade dependencies to the latest compatible versions |
+| `pyspace info <pkg>` | Show package metadata from the package index |
+
+### Environments & Python
+
+| Command | Description |
+| --- | --- |
+| `pyspace run [--with <pkg>]... [--group <name>]... [--no-default-groups] [cmd]` | Run a command in `.venv`, `src/main.py` with no args, or a cached ephemeral env with `--with`/PEP 723 scripts |
+| `pyspace tool run <pkg> [args...]` | Run an isolated CLI tool from a cached ephemeral env |
+| `pyspace venv [--python <spec>] [--clear]` | Create the project virtualenv |
 | `pyspace activate` / `shell` | Print activation script / spawn a shell with `.venv` |
 | `pyspace which` | Show which Python interpreter the project resolves to and why |
-| `pyspace completions <sh>` | Print a shell completion script |
 | `pyspace python [install/use/uninstall <spec>]` | List, install, pin, or remove interpreters |
-| `pyspace info <pkg>` | Show package metadata from the package index |
-| `pyspace cache clean/status/dir/prune` | Manage the global package cache |
+| `pyspace completions <sh>` | Print a shell completion script |
+
+### Packaging & Publishing
+
+| Command | Description |
+| --- | --- |
 | `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]` | Build sdist/wheel into `dist/` via PEP 517 |
 | `pyspace publish [--repository <url>] [--dry-run]` | Upload `dist/` artifacts to a package index |
+
+### Cache & Hygiene
+
+| Command | Description |
+| --- | --- |
+| `pyspace cache clean/status/dir/prune` | Manage the global package cache |
 | `pyspace gitignore sync/status/apply` | Manage registry-backed per-package `.gitignore` rules |
 
 ## Configuration
@@ -71,14 +88,16 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   `export`; `dev` is the default group and includes legacy
   `dev-dependencies`).
 - `~/.config/pyspace/config.toml`: `[gitignore]` per-package patterns.
-- `~/.config/pyspace/credentials.toml`: `token`, or `username` + `password`
-  for `publish`.
+- `~/.config/pyspace/credentials.toml`: index-scoped `[[index]]` entries
+  (`url` plus `token` or `username` + `password`), or legacy global `token`
+  / `username` + `password` fields, used for package indexes and `publish`.
 - Environment: `PYPI_INDEX_URL`, `PYSPACE_PYTHON`, `PYSPACE_CACHE_DIR`,
   `PYSPACE_OFFLINE`, `PYSPACE_NO_GITIGNORE`, `PYSPACE_REGISTRY_URL`,
   `PYSPACE_REGISTRY_TTL_SECS`, `PYSPACE_HTTP_TIMEOUT_SECS`,
   `PYSPACE_HTTP_RETRIES`, `PYSPACE_HTTP_RETRY_BASE_MS`,
   `PYSPACE_HTTP_CONCURRENCY`, `PYSPACE_CACHE_PRUNE_AGE_SECS`; `PYPI_TOKEN`
-  or `PYPI_USERNAME` + `PYPI_PASSWORD` for `publish`; `RUST_LOG` for logs.
+  or `PYPI_USERNAME` + `PYPI_PASSWORD` as credential fallbacks;
+  `RUST_LOG` for logs.
 - Metadata and wheel downloads use bounded concurrency with retries and
   exponential backoff on transient errors. Cached index responses honor
   `ETag` / `Last-Modified`, wheels are stored content-addressed under the
@@ -94,7 +113,10 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   fetched from the remote registry (namespace paths read from its
   `manifest.json`) and cached in `~/.cache/pyspace/registry/gitignore`.
   No package rules are bundled; run `pyspace gitignore sync` when the cache
-  is missing or offline.
+  is missing or offline. Registry failures never fail `add`/`sync`: pyspace
+  warns concisely and continues. `PYSPACE_OFFLINE=1` skips registry network
+  fetches and uses cached rules; `PYSPACE_NO_GITIGNORE=1` disables all
+  `.gitignore` management (and registry warnings) entirely.
 
 ## Development
 

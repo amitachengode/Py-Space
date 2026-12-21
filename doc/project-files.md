@@ -179,14 +179,25 @@ Rules:
 
 ## `~/.config/pyspace/credentials.toml`
 
-Optional upload credentials for `pyspace publish` (never committed — it
-lives in your config dir, not the project):
+Optional credentials for package indexes and `pyspace publish` (never
+committed — it lives in your config dir, not the project). Per-index
+entries match the longest URL prefix:
 
 ```toml
+[[index]]
+url = "https://private.example/simple"
 token = "pypi-..."        # API token → sent as __token__:<token>
-# or:
+
+[[index]]
+url = "https://upload.pypi.org/legacy"
 username = "..."
 password = "..."
 ```
 
-`PYPI_TOKEN` / `PYPI_USERNAME`+`PYPI_PASSWORD` env vars take precedence.
+The table form `[indexes."https://private.example"]` with `token` or
+`username`/`password` is also accepted. Legacy global `token = "..."` or
+`username`/`password` keys still work as a fallback. For a given URL,
+resolution order is: matching `[[index]]` entry, then `PYPI_TOKEN`, then
+`PYPI_USERNAME`+`PYPI_PASSWORD`, then the global file fields. Credentials
+are only sent to URLs matching the configured index/repository (or its
+origin for fallback env/global credentials), never to unrelated file hosts.
