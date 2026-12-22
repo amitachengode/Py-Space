@@ -115,7 +115,10 @@ package (wheel tags are matched against the interpreter — wrong-platform
 wheels are skipped in favor of an sdist when needed), skips packages
 whose `{name}-{version}.dist-info` already exists in site-packages,
 downloads the rest concurrently, hash-verified into the content-addressed
-wheel cache with a progress bar, unpacks each wheel once into the cache,
+wheel cache with per-file progress bars in a shared `MultiProgress`
+display alongside the package progress bar (hidden on non-TTY output;
+per-file bars clear and detach on completion, failure, or retry),
+unpacks each wheel once into the cache,
 and links its files into `.venv/lib/pythonX.Y/site-packages` using a
 reflink (Linux `FICLONE`) when supported, then a hardlink, falling back to
 a copy across filesystems — including `.data/{scheme}` routing and console

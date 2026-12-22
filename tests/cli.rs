@@ -303,6 +303,46 @@ fn init_creates_managed_gitignore_in_git_repo() {
 }
 
 #[test]
+fn init_always_creates_managed_gitignore_on_fresh_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let out = pyspace()
+        .args(["init", "fresh-proj"])
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .env_remove("PYSPACE_NO_GITIGNORE")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let gitignore = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+    assert!(gitignore.contains("managed by pyspace"));
+    assert!(gitignore.contains(".venv/"));
+}
+
+#[test]
+fn init_respects_gitignore_opt_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = tempfile::tempdir().unwrap();
+    let out = pyspace()
+        .args(["init", "opt-out-proj"])
+        .env("XDG_CONFIG_HOME", cfg.path())
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dir.path().join(".gitignore").exists());
+}
+
+#[test]
 fn add_and_remove_dry_runs_do_not_create_venv() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = tempfile::tempdir().unwrap();

@@ -670,14 +670,13 @@ impl PyPiClient {
                 return Err(err);
             }
             let mut resp = resp;
-            let pb = download_bar(label, resp.content_length(), mp);
+            let mut bar = DownloadBar::new(label, resp.content_length(), mp);
             // Download to a unique sibling and atomically rename into place so
             // concurrent downloads never truncate each other's destination.
             let tmp = download_temp_path(dest);
             let mut out = match tokio::fs::File::create(&tmp).await {
                 Ok(out) => out,
                 Err(e) => {
-                    pb.finish_and_clear();
                     drop(permit);
                     return Err(PyPiError::Io(e));
                 }
@@ -701,7 +700,7 @@ impl PyPiClient {
                             break;
                         }
                         downloaded += chunk.len() as u64;
-                        pb.set_position(downloaded);
+                        bar.set_position(downloaded);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -717,12 +716,12 @@ impl PyPiClient {
             drop(out);
             drop(permit);
             if let Some(err) = transient {
-                pb.finish_and_clear();
+                bar.clear();
                 let _ = tokio::fs::remove_file(&tmp).await;
                 last_err = Some(err);
                 continue;
             }
-            pb.finish_and_clear();
+            bar.clear();
             if let (Some(expected), Some(h)) = (&expected_sha256, hasher) {
                 use sha2::Digest;
                 let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -748,7 +747,13 @@ impl PyPiClient {
                 }
             }
             if !self.quiet {
-                println!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
+                let line = format!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
+                match mp {
+                    Some(m) => {
+                        let _ = m.println(line);
+                    }
+                    None => println!("{line}"),
+                }
             }
             return Ok(downloaded);
         }
@@ -824,35 +829,66 @@ fn env_millis(name: &str, default: Duration) -> Duration {
 }
 
 /// Progress bar for a single file download. Hidden when stderr isn't a
-/// terminal (piped output, CI logs).
-fn download_bar(
-    label: &str,
-    total: Option<u64>,
-    mp: Option<&indicatif::MultiProgress>,
-) -> indicatif::ProgressBar {
-    use std::io::IsTerminal;
-    let (pb, template) = match total {
-        Some(n) => (
-            indicatif::ProgressBar::new(n),
-            "{msg:<38}{bar:30.green/black.bright} {bytes}/{total_bytes} {bytes_per_sec} ETA {eta}",
-        ),
-        None => (
-            indicatif::ProgressBar::new_spinner(),
-            "{msg:<38}{spinner:.green} {bytes} ({bytes_per_sec})",
-        ),
-    };
-    pb.set_style(
-        indicatif::ProgressStyle::with_template(template)
-            .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar())
-            .progress_chars("--"),
-    );
-    pb.set_message(label.to_string());
-    if !std::io::stderr().is_terminal() {
-        pb.set_draw_target(indicatif::ProgressDrawTarget::hidden());
+/// terminal (piped output, CI logs) or when attached to a `MultiProgress`.
+///
+/// The bar is attached to the `MultiProgress` before its message is set:
+/// `ProgressBar::set_message` triggers a draw, and drawing a standalone bar
+/// before `MultiProgress::add` leaves a duplicate row behind.
+struct DownloadBar<'a> {
+    pb: Option<indicatif::ProgressBar>,
+    mp: Option<&'a indicatif::MultiProgress>,
+}
+
+impl<'a> DownloadBar<'a> {
+    fn new(label: &str, total: Option<u64>, mp: Option<&'a indicatif::MultiProgress>) -> Self {
+        use std::io::IsTerminal;
+        let target = if mp.is_some() || !std::io::stderr().is_terminal() {
+            indicatif::ProgressDrawTarget::hidden()
+        } else {
+            indicatif::ProgressDrawTarget::stderr()
+        };
+        let pb = indicatif::ProgressBar::with_draw_target(total, target);
+        let pb = match mp {
+            Some(m) => m.add(pb),
+            None => pb,
+        };
+        let template = match total {
+            Some(_) => {
+                "{msg:<38}{bar:30.green/black.bright} {bytes}/{total_bytes} {bytes_per_sec} ETA {eta}"
+            }
+            None => "{msg:<38}{spinner:.green} {bytes} ({bytes_per_sec})",
+        };
+        pb.set_style(
+            indicatif::ProgressStyle::with_template(template)
+                .unwrap_or_else(|_| indicatif::ProgressStyle::default_bar())
+                .progress_chars("--"),
+        );
+        pb.set_message(label.to_string());
+        Self { pb: Some(pb), mp }
     }
-    match mp {
-        Some(m) => m.add(pb),
-        None => pb,
+
+    fn set_position(&self, pos: u64) {
+        if let Some(pb) = &self.pb {
+            pb.set_position(pos);
+        }
+    }
+
+    /// Clear the bar and unlink it from its `MultiProgress` immediately so
+    /// completed, failed, and retried downloads never leave stale rows.
+    fn clear(&mut self) {
+        let Some(pb) = self.pb.take() else {
+            return;
+        };
+        pb.finish_and_clear();
+        if let Some(mp) = self.mp {
+            mp.remove(&pb);
+        }
+    }
+}
+
+impl Drop for DownloadBar<'_> {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -1266,6 +1302,64 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[derive(Debug)]
+    struct CaptureTerm {
+        out: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl indicatif::TermLike for CaptureTerm {
+        fn width(&self) -> u16 {
+            80
+        }
+        fn move_cursor_up(&self, _n: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_down(&self, _n: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_right(&self, _n: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn move_cursor_left(&self, _n: usize) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn write_line(&self, s: &str) -> std::io::Result<()> {
+            let mut out = self.out.lock().unwrap();
+            out.extend_from_slice(s.as_bytes());
+            out.push(b'\n');
+            Ok(())
+        }
+        fn write_str(&self, s: &str) -> std::io::Result<()> {
+            self.out.lock().unwrap().extend_from_slice(s.as_bytes());
+            Ok(())
+        }
+        fn clear_line(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn flush(&self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn download_bar_joins_multiprogress_before_drawing() {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mp = indicatif::MultiProgress::with_draw_target(
+            indicatif::ProgressDrawTarget::term_like(Box::new(CaptureTerm { out: out.clone() })),
+        );
+        let mut bar = DownloadBar::new("demo", Some(10), Some(&mp));
+        bar.set_position(4);
+        let rendered = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        assert!(
+            rendered.contains("demo"),
+            "bar did not render through MultiProgress: {rendered:?}"
+        );
+        bar.clear();
+        mp.println("done line").unwrap();
+        let after = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        assert!(after.contains("done line"), "{after:?}");
+    }
 
     struct TestRequest {
         path: String,

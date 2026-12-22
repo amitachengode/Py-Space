@@ -87,6 +87,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   avoids registry network requests and `PYSPACE_NO_GITIGNORE=1` disables
   management and warnings entirely
 
+### Fixed
+
+- `pyspace init` now always creates the managed `.gitignore` block, even in
+  a fresh directory without `.git` or an existing `.gitignore` (still
+  honoring `PYSPACE_NO_GITIGNORE=1`)
+- Download and sync progress bars no longer leave duplicate or stale rows:
+  per-file download bars join the shared `MultiProgress` before drawing,
+  clear and detach on completion, failure, and retry, and completion lines
+  print above active bars instead of corrupting the display
+
 ## [0.3.2] - 2026-12-21
 
 ### Fixed

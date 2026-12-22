@@ -121,8 +121,10 @@ what `pyspace run` puts on `PATH`.
 
 ## `.gitignore` managed block
 
-`init`, `venv`, and `sync` maintain this block, updating it in place on
-every run:
+`pyspace init` always creates this block, even in a fresh directory that is
+not a git repository yet (unless `PYSPACE_NO_GITIGNORE=1` is set).
+`venv`, `sync`, and `add` then maintain it, updating it in place on every
+run:
 
 ```gitignore
 # >>> managed by pyspace (do not edit manually) >>>

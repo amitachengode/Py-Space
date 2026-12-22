@@ -2,7 +2,7 @@
 
 Feature status is tracked here. For the user-facing change history, see
 [`../CHANGELOG.md`](../CHANGELOG.md); for usage docs see
-[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-21.
+[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-22.
 
 ## Implemented features
 
@@ -29,6 +29,7 @@ Feature status is tracked here. For the user-facing change history, see
 | Phase 3: `lock --check/--offline`, export hashes, PEP 735 groups, `cache dir/prune` | — (extension) | [x] |
 | Phase 4: non-blocking gitignore, per-index credentials, README/CLI polish | — (extension) | [x] |
 | Security & concurrency audit (wheel scripts, cache scoping/prune safety, atomic writes, source conflicts) | — (audit) | [x] |
+| Progress-bar lifecycle fixes and unconditional `init` `.gitignore` scaffolding | — (fix) | [x] |
 
 ## Completion summary
 

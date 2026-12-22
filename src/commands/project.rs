@@ -29,10 +29,11 @@ pub(crate) fn init(args: &cli::InitArgs) -> Result<()> {
         .map(|i| format!("{}.{}", i.version.major, i.version.minor))
         .unwrap_or_else(|_| "3.12".to_string());
     let path = project::init(&cwd, &name, &python_version)?;
-    // Respect config/env; default config enables management.
+    // Respect an explicit opt-out, but always scaffold `.gitignore` on init
+    // (even before the directory is a git repo).
     let should_manage = project::load(&cwd)
-        .map(|p| super::should_manage_gitignore(&cwd, &p))
-        .unwrap_or_else(|_| cwd.join(".git").exists() || cwd.join(".gitignore").exists());
+        .map(|p| super::gitignore_management_enabled(&p))
+        .unwrap_or_else(|_| !crate::gitignore_registry::disabled_by_env());
     if should_manage {
         gitignore::ensure(&cwd, &gitignore_extras(&cwd, &[]))?;
     }

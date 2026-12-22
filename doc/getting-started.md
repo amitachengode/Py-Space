@@ -20,7 +20,7 @@ For development, `cargo run -- <args>` works from the repo root.
 
 ```sh
 mkdir myproject && cd myproject
-pyspace init                  # pyproject.toml + .python-version + src/main.py
+pyspace init                  # pyproject.toml + .python-version + .gitignore + src/main.py
 pyspace python                # see discovered interpreters + selection
 pyspace venv                  # create .venv
 pyspace add requests          # add a dep: edits manifest, locks, syncs
@@ -112,8 +112,9 @@ pyspace venv --clear           # recreate .venv on the pinned version
 | `.gitignore` | Managed `# >>> managed by pyspace ... >>>` block (see below) |
 
 `.venv/`, `__pycache__/`, `*.py[cod]`, `*.egg-info/` and common
-tool caches are covered automatically by the managed block that `init`,
-`venv`, and `sync` maintain — your own `.gitignore` lines are preserved.
+tool caches are covered automatically by the managed block that
+`pyspace init` always scaffolds (even before `git init`) and that `venv`,
+`sync`, and `add` maintain — your own `.gitignore` lines are preserved.
 Per-package rules (e.g. `.env` for `python-dotenv`) are fetched from the
 remote registry and cached under `~/.cache/pyspace/registry/gitignore`;
 nothing is bundled in the binary, so run `pyspace gitignore sync` if the

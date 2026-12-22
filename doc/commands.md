@@ -9,9 +9,10 @@ index for all commands that talk to PyPI.
 
 Scaffold a project: writes `pyproject.toml` (PEP 621),
 `.python-version`, a starter `src/main.py` (not overwritten if present),
-and ensures the managed `.gitignore` block exists. Refuses to
-overwrite an existing `pyproject.toml`. `name` defaults to the current
-directory name.
+and creates/updates the managed `.gitignore` block. The `.gitignore` block
+is created even in a fresh directory that is not a git repository yet
+(unless `PYSPACE_NO_GITIGNORE=1` is set). Refuses to overwrite an existing
+`pyproject.toml`. `name` defaults to the current directory name.
 
 ```sh
 pyspace init my-api
@@ -127,7 +128,10 @@ By default sync installs the transitive closure of `dependencies` plus the
 group (repeatable; `include-group` entries are expanded), and
 `--no-default-groups` omits the default `dev` group. `--offline` (or
 `PYSPACE_OFFLINE=1`) installs only from cached metadata/wheels and fails
-fast with an actionable error if an artifact is missing.
+fast with an actionable error if an artifact is missing. On an interactive
+terminal, `sync` shows an overall package progress bar plus per-file
+download bars in one shared display; they are hidden when stderr is not a
+TTY and cleared as each download completes, fails, or retries.
 
 ## `pyspace run [--with <pkg>]... [--group <name>]... [--no-default-groups] [command] [args...]`
 

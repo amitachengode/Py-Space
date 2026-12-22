@@ -21,7 +21,7 @@ cargo install --path .          # installs the binary into ~/.cargo/bin
 ## Quickstart
 
 ```sh
-pyspace init              # scaffold pyproject.toml, .python-version, src/main.py
+pyspace init              # scaffold pyproject.toml, .python-version, .gitignore, src/main.py
 pyspace add requests      # add a dependency, lock, sync into .venv
 pyspace run python -c "import requests; print(requests.__version__)"
 ```
@@ -106,13 +106,18 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   cached metadata/wheels without touching the network, failing fast only when
   an artifact is missing from the cache. `cache clean`/`prune` refuse unsafe
   cache roots (system, temp, or XDG/cwd ancestors), and wheel installs never
-  overwrite virtualenv shims or activation scripts.
+  overwrite virtualenv shims or activation scripts. On a terminal, `sync`
+  renders package and per-file download progress bars in a shared display;
+  bars are hidden on non-TTY output and cleared as downloads finish, fail, or
+  retry.
 - Ephemeral environments: `pyspace run --with <pkg>` and `pyspace tool run <pkg>`
   resolve into cached environments under `<cache>/envs/<hash>/` without
   editing `pyproject.toml` or `pyspace.lock`. `pyspace run script.py` reads
   PEP 723 `# /// script` metadata (`requires-python`, `dependencies`) and
   runs the script with a cached isolated interpreter.
-- `.gitignore` managed block: base Python artifacts plus per-package rules
+- `.gitignore` managed block: `pyspace init` always scaffolds it (even in a
+  fresh directory without `.git`), and `venv`/`sync`/`add` maintain it. It
+  contains base Python artifacts plus per-package rules
   fetched from the remote registry (namespace paths read from its
   `manifest.json`) and cached in `~/.cache/pyspace/registry/gitignore`.
   No package rules are bundled; run `pyspace gitignore sync` when the cache

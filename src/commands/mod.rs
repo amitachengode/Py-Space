@@ -141,17 +141,20 @@ pub(crate) fn project_manifest_packages(root: &std::path::Path) -> Vec<String> {
     names
 }
 
+/// Whether `.gitignore` management is enabled by env/config regardless of
+/// whether a `.gitignore` file already exists.
+pub(crate) fn gitignore_management_enabled(project_cfg: &manifest::PyProject) -> bool {
+    !crate::gitignore_registry::disabled_by_env() && project_cfg.pyspace.gitignore.config().enabled
+}
+
 pub(crate) fn should_manage_gitignore(
     root: &std::path::Path,
     project_cfg: &manifest::PyProject,
 ) -> bool {
-    if crate::gitignore_registry::disabled_by_env() {
+    if !gitignore_management_enabled(project_cfg) {
         return false;
     }
     let cfg = project_cfg.pyspace.gitignore.config();
-    if !cfg.enabled {
-        return false;
-    }
     let has_git = root.join(".git").exists();
     let has_gitignore = root.join(".gitignore").exists();
     if has_gitignore {
@@ -478,6 +481,9 @@ pub(crate) async fn install_lockfile_into(
     }
     if let Some(pb) = &pkg_pb {
         pb.finish_and_clear();
+        if let Some(m) = &mp {
+            m.remove(pb);
+        }
     }
     Ok(installed)
 }
