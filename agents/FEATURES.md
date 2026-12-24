@@ -2,7 +2,7 @@
 
 Feature status is tracked here. For the user-facing change history, see
 [`../CHANGELOG.md`](../CHANGELOG.md); for usage docs see
-[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-22.
+[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-24.
 
 ## Implemented features
 
@@ -30,11 +30,12 @@ Feature status is tracked here. For the user-facing change history, see
 | Phase 4: non-blocking gitignore, per-index credentials, README/CLI polish | — (extension) | [x] |
 | Security & concurrency audit (wheel scripts, cache scoping/prune safety, atomic writes, source conflicts) | — (audit) | [x] |
 | Progress-bar lifecycle fixes and unconditional `init` `.gitignore` scaffolding | — (fix) | [x] |
+| Standalone Python executable builds (`pyspace build --binary`, PyInstaller/Nuitka, archives/checksums, multi-OS workflow) | — (extension) | [x] |
 
 ## Completion summary
 
 - **Total prompts tracked**: 15 (Prompt 16 — workspaces — intentionally skipped per user request)
-- **Implemented**: 15 prompts + 1 extension (registry-backed `.gitignore` rules)
+- **Implemented**: 15 prompts + extensions (registry-backed `.gitignore` rules, standalone binary builds, and phases 1–4)
 - **Pending**: 0 prompts
 
 > All tracked features are implemented. If you are asked to extend Py-Space,

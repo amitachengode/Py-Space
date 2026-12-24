@@ -35,6 +35,7 @@ pyspace/                    # workspace root (this repo)
 │   ├── main.rs             # CLI entrypoint + dispatch only
 │   ├── cli.rs              # clap command definitions
 │   ├── ui.rs               # progress bars / tty-aware output helpers
+│   ├── binary_builder.rs   # standalone executable builds (PyInstaller/Nuitka), archives, checksums
 │   ├── config.rs           # global config file (~/.config/pyspace/config.toml)
 │   ├── gitignore.rs        # managed .gitignore block + pattern rules
 │   ├── gitignore_registry.rs # remote per-package .gitignore rule registry + disk cache
@@ -57,7 +58,7 @@ pyspace/                    # workspace root (this repo)
 │   ├── INSTRUCTIONS.md     # agent session rules and workflow
 │   └── RULE.md             # this file: conventions and workflow rules
 ├── tests/                  # CLI integration tests (clap + tempdirs)
-└── .github/workflows/      # ci.yml (fmt/clippy/offline tests), release.yml (tag-triggered binaries)
+└── .github/workflows/      # ci.yml (fmt/clippy/offline tests), release.yml (tag-triggered binaries), binary-release.yml (cross-OS standalone binary smoke tests)
 ```
 
 ### Guiding Principles

@@ -7,8 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-24
+
 ### Added
 
+- Standalone Python executable builds via `pyspace build --binary`:
+  PyInstaller (default) and Nuitka backends, `--entry`/`--entry-point`
+  (default `src/main.py`), `--mode onedir|onefile`, `--output`
+  (default `dist/binaries`), `--auto-install`/`--no-auto-install`,
+  `--archive` (`.tar.gz` on Unix, `.zip` on Windows), `--checksum`
+  (`SHA256SUMS`), `--clean`, and `--dry-run`. Artifact names use only
+  standard `[project]` `name`/`version` metadata
+  (`<normalized-name>-<version>`, fallback `<dir>-0.0.0` with a warning)
+  and append `.exe` on Windows. Missing bundlers are installed into the
+  project `.venv` via `uv pip install` or `.venv` pip (bootstrapping pip
+  when uv is unavailable), Nuitka builds check for a reachable C compiler
+  with setup guidance and normalize standalone output directories to the
+  artifact name, and archives/checksums are generated in Rust. Added
+  unit/CLI coverage plus the multi-OS
+  `.github/workflows/binary-release.yml` smoke-test/release workflow
+  publishing per-OS archives and checksum files
 - Bounded-concurrency HTTP fetching for resolver metadata prefetch, wheel
   downloads, and build-dependency installs, with configurable timeout,
   retry count, backoff base, and concurrency

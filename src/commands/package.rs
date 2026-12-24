@@ -4,10 +4,14 @@ use anyhow::Result;
 
 use crate::cli::{BuildArgs, PublishArgs};
 use crate::commands;
-use crate::{build, cache, project as manifest, publish, python as interpreters};
+use crate::{binary_builder, build, cache, project as manifest, publish, python as interpreters};
 
-/// Build sdist/wheel artifacts into `dist/` via PEP 517.
+/// Build sdist/wheel artifacts into `dist/` via PEP 517, or a standalone
+/// executable with `--binary`.
 pub async fn build_cmd(args: &BuildArgs) -> Result<()> {
+    if args.binary {
+        return binary_build_cmd(args);
+    }
     let root = manifest::find_project_root(&std::env::current_dir()?)?;
     let p = manifest::parse(&root)?;
     let want_sdist = args.sdist || !args.wheel;
@@ -41,6 +45,53 @@ pub async fn build_cmd(args: &BuildArgs) -> Result<()> {
             .map(|s| format!("  sha256:{s}"))
             .unwrap_or_default();
         println!("{} {}{}", crate::ui::ok("+"), artifact.display(), sha);
+    }
+    Ok(())
+}
+
+/// Build a standalone executable with PyInstaller or Nuitka.
+fn binary_build_cmd(args: &BuildArgs) -> Result<()> {
+    let root = manifest::find_project_root(&std::env::current_dir()?)?;
+    let p = manifest::parse(&root)?;
+    let options = binary_builder::BinaryBuildOptions {
+        entry: args.entry.clone(),
+        backend: args.backend,
+        mode: args.mode,
+        auto_install: !args.no_auto_install,
+        output: args.output.clone(),
+        archive: args.archive,
+        checksum: args.checksum,
+        clean: args.clean,
+        dry_run: args.dry_run,
+        python: args.python.clone(),
+    };
+    let plan = binary_builder::plan_build(&root, &p, &options)?;
+    if let Some(warning) = &plan.warning {
+        eprintln!("warning: {warning}");
+    }
+    if args.dry_run {
+        for line in binary_builder::render_plan(&plan) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
+    let result = binary_builder::execute_build(&plan)?;
+    println!("{} {}", crate::ui::ok("+"), result.artifact.display());
+    if let Some(archive) = &result.archive {
+        let sha = result
+            .checksum_entries
+            .iter()
+            .find(|(_, name)| {
+                archive
+                    .file_name()
+                    .is_some_and(|f| f.to_string_lossy() == *name)
+            })
+            .map(|(hash, _)| format!("  sha256:{hash}"))
+            .unwrap_or_default();
+        println!("{} {}{}", crate::ui::ok("+"), archive.display(), sha);
+    }
+    if let Some(checksum) = &result.checksum_file {
+        println!("{} {}", crate::ui::ok("+"), checksum.display());
     }
     Ok(())
 }

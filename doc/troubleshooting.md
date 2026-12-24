@@ -70,6 +70,31 @@ for you) and commit the updated `pyspace.lock`.
   `--sdist`/`--wheel` restrict output to one kind. Use `--out-dir` to choose
   a different destination.
 
+## `pyspace build --binary` fails
+
+- **Bundler not installed with `--no-auto-install`** — install the
+  reported package (`pyinstaller` or `nuitka`) into `.venv`, or rerun
+  without `--no-auto-install` so pyspace installs it via `uv pip install`
+  or `.venv/bin/python -m pip install`. Run with `--dry-run` to preview the
+  exact installer and bundler commands.
+- **`no reachable C compiler found for Nuitka`** — install a C compiler
+  (`gcc`/`build-essential` or `clang` on Linux, Xcode Command Line Tools
+  with `xcode-select --install` on macOS, Visual Studio Build Tools/MSVC
+  on Windows), or point `CC` at a compiler executable.
+- **Nuitka fails on Linux with `requires 'patchelf'`** — Nuitka standalone
+  and onefile builds on Linux also need `patchelf` on `PATH` (for example
+  `apt install patchelf` or `dnf install patchelf`). Install it before
+  rerunning the build.
+- **Artifact not found after the bundler exits** — check the streamed
+  bundler output above the error. The entry point must exist (`--entry`
+  defaults to `src/main.py`), and the selected mode/backend must produce
+  its expected output in `--output` (`dist/binaries` by default).
+- **Archive/checksum issues** — archives are generated in Rust as
+  `<name>-<version>.tar.gz` (Unix) or `.zip` (Windows); `--checksum`
+  writes `SHA256SUMS` beside them. Use `--clean` to remove stale output
+  first, and avoid pointing `--output --clean` at the project root or an
+  ancestor (pyspace refuses unsafe clean targets).
+
 ## `pyspace publish` fails
 
 - **Offline cache misses** — `PYSPACE_OFFLINE=1` never hangs on the

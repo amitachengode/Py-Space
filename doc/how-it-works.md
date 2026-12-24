@@ -14,6 +14,7 @@ pyspace is doing. Implementation lives in `src/`:
 | `lock` | TOML lockfile read/write |
 | `install` | Content-addressed wheel cache + link/copy install into site-packages |
 | `build` | PEP 517 backend drives: sdist/source → wheel, project sdist/wheel |
+| `binary_builder` | Standalone executable builds (PyInstaller/Nuitka), bundler install/checks, Rust archives + SHA256SUMS |
 | `publish` | Legacy index upload API client + artifact metadata extraction |
 | `cache` | Global cache at `~/.cache/pyspace` |
 | `commands/ephemeral` | Cached ephemeral environments for `run --with`, PEP 723 scripts, and `tool run` |
@@ -172,6 +173,40 @@ backend hooks against **your** source tree:
 
 The wheel is built directly from the source tree, not via the generated
 sdist — the same behavior as `pip wheel .`.
+
+## Standalone binary builds
+
+`pyspace build --binary` orchestrates a bundler for the current project
+using the managed `.venv` (created with the selected interpreter if it
+does not exist yet). It reads only standard `[project]` metadata: the
+artifact base name is the PEP 503-normalized project name plus version,
+falling back to `<directory-name>-0.0.0` with a warning when `version` is
+missing.
+
+The selected backend (PyInstaller by default, or Nuitka) is looked up as a
+console script in `.venv`. If missing and auto-install is enabled,
+pyspace runs `uv pip install --python <venv-python> <package>` when `uv`
+is available, otherwise `<venv-python> -m pip install <package>`, then
+re-checks for the script. `--no-auto-install` fails before touching the
+venv. Nuitka builds first verify a reachable C compiler (`CC`, then
+`cc`/`gcc`/`clang`, or `cl` on Windows); Linux Nuitka builds also need
+`patchelf` on `PATH`.
+
+Bundlers run as direct child processes with inherited stdio (streaming
+output) and explicit argv paths normalized from the project root:
+PyInstaller receives `--name`, `--onedir`/`--onefile`, `--distpath`,
+`--workpath`, `--specpath`, and `--noconfirm` (work/spec directories live
+under the output directory); Nuitka receives
+`--standalone`/`--onefile`, `--output-dir`, and `--output-filename`.
+Nuitka's standalone `<entry-stem>.dist` directory is normalized to the
+artifact base name after a successful build. `--clean` removes the output
+directory first (refusing unsafe targets before creating a venv or
+installing anything).
+Archiving and SHA-256 checksums are implemented in Rust: `--archive`
+creates `<base>.tar.gz` on Unix or `<base>.zip` on Windows in the output
+directory, and `--checksum` writes `SHA256SUMS` covering the archive (or
+executable). `--dry-run` resolves the same plan and prints the installer
+and bundler commands without creating the venv or executing them.
 
 ## Publishing
 

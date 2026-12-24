@@ -277,6 +277,39 @@ pub struct BuildArgs {
     /// Python interpreter for the build backend
     #[arg(long)]
     pub python: Option<String>,
+    /// Build a standalone executable instead of sdist/wheel
+    #[arg(long)]
+    pub binary: bool,
+    /// Entry point script for --binary (default: src/main.py)
+    #[arg(long, alias = "entry-point", value_name = "PATH")]
+    pub entry: Option<std::path::PathBuf>,
+    /// Bundler backend for --binary
+    #[arg(long, value_enum, default_value_t = crate::binary_builder::Backend::PyInstaller)]
+    pub backend: crate::binary_builder::Backend,
+    /// Install the selected bundler into .venv when missing (default)
+    #[arg(long, overrides_with = "no_auto_install")]
+    pub auto_install: bool,
+    /// Fail if the selected bundler is not already installed in .venv
+    #[arg(long, overrides_with = "auto_install")]
+    pub no_auto_install: bool,
+    /// Build mode for --binary: onedir or onefile
+    #[arg(long, value_enum, default_value_t = crate::binary_builder::Mode::Onedir)]
+    pub mode: crate::binary_builder::Mode,
+    /// Output directory for --binary artifacts (default: dist/binaries)
+    #[arg(long, default_value = "dist/binaries")]
+    pub output: std::path::PathBuf,
+    /// Package the built binary as .tar.gz (Unix) or .zip (Windows)
+    #[arg(long)]
+    pub archive: bool,
+    /// Write SHA256SUMS for the built binary/archive
+    #[arg(long)]
+    pub checksum: bool,
+    /// Remove previous binary build output before building
+    #[arg(long)]
+    pub clean: bool,
+    /// Print the resolved plan and commands without executing them
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug)]

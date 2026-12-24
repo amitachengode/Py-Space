@@ -32,6 +32,7 @@ Direct path/git dependencies and publishing:
 pyspace add ./local-pkg
 pyspace add git+https://github.com/org/repo.git
 pyspace build && PYPI_TOKEN=... pyspace publish
+pyspace build --binary --archive --checksum   # standalone executable in dist/binaries/
 ```
 
 ## Commands
@@ -69,6 +70,7 @@ pyspace build && PYPI_TOKEN=... pyspace publish
 | Command | Description |
 | --- | --- |
 | `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]` | Build sdist/wheel into `dist/` via PEP 517 |
+| `pyspace build --binary [--entry <path>] [--backend <pyinstaller\|nuitka>] [--mode <onedir\|onefile>] [--output <dir>] [--archive] [--checksum] [--clean] [--dry-run]` | Build a standalone executable into `dist/binaries/` (auto-installs the bundler into `.venv` unless `--no-auto-install`) |
 | `pyspace publish [--repository <url>] [--dry-run]` | Upload `dist/` artifacts to a package index |
 
 ### Cache & Hygiene
@@ -87,6 +89,12 @@ pyspace build && PYPI_TOKEN=... pyspace publish
   (`--group <name>` / `--no-default-groups` on `sync`, `run`, `tree`, and
   `export`; `dev` is the default group and includes legacy
   `dev-dependencies`).
+- `pyspace build --binary` needs no extra configuration: artifact names come
+  from `[project] name` and `version` (`<normalized-name>-<version>`, or
+  `<dir-name>-0.0.0` with a warning when `version` is missing). It uses the
+  project `.venv`, installs PyInstaller/Nuitka when missing (preferring
+  `uv pip install`, falling back to `.venv` pip), verifies a C compiler for
+  Nuitka, and can emit `.tar.gz`/`.zip` archives plus `SHA256SUMS`.
 - `~/.config/pyspace/config.toml`: `[gitignore]` per-package patterns.
 - `~/.config/pyspace/credentials.toml`: index-scoped `[[index]]` entries
   (`url` plus `token` or `username` + `password`), or legacy global `token`

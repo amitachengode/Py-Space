@@ -54,6 +54,7 @@ pyspace which                  # which interpreter was picked, and why
 pyspace info requests          # inspect a package on PyPI
 pyspace cache status           # inspect ~/.cache/pyspace
 pyspace build                  # build sdist + wheel into dist/
+pyspace build --binary         # standalone executable in dist/binaries/
 pyspace publish --dry-run      # preview an upload before publishing
 ```
 
@@ -76,6 +77,23 @@ from per-index `[[index]]` entries in
 publish). See
 [command reference](commands.md#pyspace-publish---repository-url---dry-run)
 for the full flag list and credential precedence.
+
+For a user-facing executable instead of a wheel, use the standalone
+binary build:
+
+```sh
+pyspace build --binary                              # dist/binaries/<name>-<version>/
+pyspace build --binary --mode onefile --archive --checksum
+pyspace build --binary --entry src/cli.py --dry-run  # preview commands
+```
+
+The artifact name comes from `[project] name`/`version` (no extra config
+table). If PyInstaller or Nuitka is missing from `.venv`, pyspace installs
+it automatically (`--no-auto-install` disables this). The archive is
+`.tar.gz` on Unix and `.zip` on Windows, with `SHA256SUMS` when
+`--checksum` is passed. See
+[command reference](commands.md#pyspace-build---binary) for all flags and
+backend notes.
 
 ## Choosing a Python
 

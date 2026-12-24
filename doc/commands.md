@@ -306,6 +306,61 @@ installs. The wheel is built directly from the source tree (like
 `pip wheel .`), not via the sdist. `--python` overrides the interpreter
 used to run the backend.
 
+### `pyspace build --binary`
+
+Build a standalone executable for the project with PyInstaller or Nuitka
+instead of sdist/wheel:
+
+```sh
+pyspace build --binary
+pyspace build --binary --entry src/cli.py --mode onefile --archive --checksum
+pyspace build --binary --backend nuitka --output release/bin
+pyspace build --binary --dry-run
+```
+
+Options:
+
+- `--entry <path>` / `--entry-point <path>` — entry script, default
+  `src/main.py` (resolved relative to the project root).
+- `--backend <pyinstaller|nuitka>` — bundler, default `pyinstaller`.
+- `--mode <onedir|onefile>` — PyInstaller mode (Nuitka uses standalone /
+  onefile), default `onedir`.
+- `--auto-install` / `--no-auto-install` — auto-install the bundler into
+  `.venv` when missing (default on); `--no-auto-install` fails immediately
+  with an install hint instead.
+- `--output <path>` — output directory, default `dist/binaries` (relative
+  to the project root).
+- `--archive` — emit `<name>-<version>.tar.gz` on Unix or `.zip` on
+  Windows containing the built executable or onedir folder.
+- `--checksum` — write `SHA256SUMS` for the archive (or executable when no
+  archive was requested) in the output directory.
+- `--clean` — remove the output directory before building (refuses unsafe
+  roots such as the project root or its ancestors).
+- `--dry-run` — print the resolved entry point, artifact name, installer
+  command (if the bundler is missing), and bundler command without
+  creating a venv or running anything.
+
+Naming uses standard `[project]` metadata only — no `[tool.pyspace.binary]`
+section is needed. The base name is `<normalized-project>-<version>`
+(PEP 503 normalization, lowercase with `-`); if `version` is missing it
+falls back to `<directory-name>-0.0.0` with a warning. On Windows the
+executable gets an `.exe` suffix.
+
+The project `.venv` is created if absent. If the selected bundler is not
+installed, pyspace installs it into `.venv` with `uv pip install` when
+`uv` is on `PATH`, otherwise with `<venv-python> -m pip install`; a clear
+error is reported if installation fails or the bundler is still missing.
+For `nuitka`, pyspace first checks for a reachable C compiler (`CC`, then
+`cc`/`gcc`/`clang`, or `cl` on Windows) and prints platform setup guidance
+when none is found. Nuitka on Linux also requires `patchelf` on `PATH`
+(Nuitka reports a clear `FATAL` message if it is missing). Bundler output
+is streamed to the terminal, and
+bundler failures are returned as typed errors. Paths passed to PyInstaller
+include `--name`, `--onedir`/`--onefile`, `--distpath`, `--workpath`,
+`--specpath`, and `--noconfirm`; Nuitka receives equivalent
+`--standalone`/`--onefile`, `--output-dir`, and `--output-filename`
+arguments.
+
 ## `pyspace publish [--repository <url>] [--dry-run]`
 
 Upload `dist/` artifacts (`.whl`, `.tar.gz`, `.zip`) to a package index

@@ -965,3 +965,347 @@ fn offline_sync_warns_about_gitignore_registry_but_continues() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("warning:"), "{stderr}");
 }
+
+fn write_binary_project(dir: &std::path::Path, name: &str, version: Option<&str>) {
+    let mut manifest = format!("[project]\nname = \"{name}\"\n");
+    if let Some(version) = version {
+        manifest.push_str(&format!("version = \"{version}\"\n"));
+    }
+    manifest.push_str("dependencies = []\n");
+    std::fs::write(dir.join("pyproject.toml"), manifest).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("src/main.py"),
+        "import argparse\np = argparse.ArgumentParser()\np.add_argument('--version', action='version', version='demo 0.1.0')\np.parse_args()\nprint('hi')\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn build_binary_dry_run_defaults_and_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "Demo_Proj", Some("1.2.3"));
+
+    let out = pyspace()
+        .args(["build", "--binary", "--dry-run"])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("entry:"), "{stdout}");
+    assert!(stdout.contains("src/main.py"), "{stdout}");
+    assert!(stdout.contains("artifact: demo-proj-1.2.3"), "{stdout}");
+    assert!(stdout.contains("installer:"), "{stdout}");
+    assert!(stdout.contains("pip install"), "{stdout}");
+    assert!(stdout.contains("pyinstaller"), "{stdout}");
+    let bundler_line = stdout
+        .lines()
+        .find(|l| l.starts_with("bundler:"))
+        .expect("bundler command line");
+    for flag in [
+        "--name",
+        "--onedir",
+        "--distpath",
+        "--workpath",
+        "--specpath",
+        "--noconfirm",
+    ] {
+        assert!(
+            bundler_line.contains(flag),
+            "missing {flag}: {bundler_line}"
+        );
+    }
+    assert!(bundler_line.contains("demo-proj-1.2.3"), "{bundler_line}");
+    assert!(!dir.path().join(".venv").exists());
+    assert!(!dir.path().join("dist").exists());
+}
+
+#[test]
+fn build_binary_entry_override_and_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "entry-proj", Some("0.5.0"));
+
+    let out = pyspace()
+        .args(["build", "--binary", "--dry-run", "--entry", "custom/cli.py"])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let entry_line = stdout
+        .lines()
+        .find(|l| l.starts_with("entry:"))
+        .expect("entry line");
+    assert!(entry_line.contains("custom/cli.py"), "{entry_line}");
+
+    let out = pyspace()
+        .args([
+            "build",
+            "--binary",
+            "--dry-run",
+            "--entry-point",
+            "other/main.py",
+            "--mode",
+            "onefile",
+        ])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("other/main.py"), "{stdout}");
+    let bundler_line = stdout
+        .lines()
+        .find(|l| l.starts_with("bundler:"))
+        .expect("bundler command line");
+    assert!(bundler_line.contains("--onefile"), "{bundler_line}");
+    assert!(!bundler_line.contains("--onedir"), "{bundler_line}");
+}
+
+#[test]
+fn build_binary_missing_version_falls_back_with_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "NoVersion", None);
+    let fallback = format!(
+        "{}-0.0.0",
+        dir.path().file_name().unwrap().to_string_lossy()
+    );
+
+    let out = pyspace()
+        .args(["build", "--binary", "--dry-run"])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("artifact: {fallback}")),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warning:"), "{stderr}");
+    assert!(stderr.contains("version"), "{stderr}");
+    assert!(stderr.contains("0.0.0"), "{stderr}");
+}
+
+#[test]
+fn build_binary_no_auto_install_fails_actionably() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "noauto-proj", Some("0.1.0"));
+
+    let out = pyspace()
+        .args(["build", "--binary", "--dry-run", "--no-auto-install"])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("pyinstaller"), "{stderr}");
+    assert!(stderr.contains("--no-auto-install"), "{stderr}");
+    assert!(stderr.contains("pip install"), "{stderr}");
+    assert!(!dir.path().join(".venv").exists());
+}
+
+#[test]
+fn build_binary_dry_run_accepts_explicit_auto_install_and_nuitka() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "nuitka-proj", Some("0.1.0"));
+
+    let out = pyspace()
+        .args([
+            "build",
+            "--binary",
+            "--dry-run",
+            "--auto-install",
+            "--backend",
+            "nuitka",
+        ])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    // A compiler is normally available in CI/dev; if none is reachable the
+    // command must still fail with explicit setup guidance.
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("backend: nuitka"), "{stdout}");
+        assert!(stdout.contains("nuitka"), "{stdout}");
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("C compiler"), "{stderr}");
+        assert!(
+            stderr.contains("gcc") || stderr.contains("clang") || stderr.contains("Xcode"),
+            "{stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn build_binary_archive_checksum_and_clean_with_fake_bundler() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "fake-proj", Some("2.0.0"));
+
+    // Fake project venv with a fake PyInstaller console script.
+    let venv = dir.path().join(".venv");
+    let bin = venv.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    std::fs::write(bin.join("python"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(bin.join("python"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bundler = bin.join("pyinstaller");
+    std::fs::write(
+        &bundler,
+        r#"#!/bin/sh
+set -eu
+name=""
+distpath=""
+mode=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --name) name="$2"; shift 2 ;;
+    --distpath) distpath="$2"; shift 2 ;;
+    --onedir) mode="onedir"; shift ;;
+    --onefile) mode="onefile"; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$mode" = "onefile" ]; then
+  mkdir -p "$distpath"
+  printf '#!/bin/sh\necho hi\n' > "$distpath/$name"
+  chmod +x "$distpath/$name"
+else
+  mkdir -p "$distpath/$name"
+  printf '#!/bin/sh\necho hi\n' > "$distpath/$name/$name"
+  chmod +x "$distpath/$name/$name"
+fi
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bundler, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_dir = dir.path().join("dist/binaries");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("stale.txt"), "old").unwrap();
+
+    let out = pyspace()
+        .args(["build", "--binary", "--archive", "--checksum", "--clean"])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out_dir.join("stale.txt").exists());
+    assert!(out_dir.join("fake-proj-2.0.0/fake-proj-2.0.0").is_file());
+    let archive = out_dir.join("fake-proj-2.0.0.tar.gz");
+    assert!(archive.is_file(), "missing archive {}", archive.display());
+    let checksums = std::fs::read_to_string(out_dir.join("SHA256SUMS")).unwrap();
+    assert!(
+        checksums.contains("  fake-proj-2.0.0.tar.gz\n"),
+        "{checksums}"
+    );
+    assert_eq!(checksums.split_whitespace().next().unwrap().len(), 64);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("fake-proj-2.0.0.tar.gz"), "{stdout}");
+    assert!(stdout.contains("SHA256SUMS"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn build_binary_nuitka_onedir_normalizes_dist_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "nuitka-fake", Some("3.0.0"));
+
+    let venv = dir.path().join(".venv");
+    let bin = venv.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(venv.join("pyvenv.cfg"), "home = /usr/bin\n").unwrap();
+    std::fs::write(bin.join("python"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(bin.join("python"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let bundler = bin.join("nuitka");
+    std::fs::write(
+        &bundler,
+        r#"#!/bin/sh
+set -eu
+out=""
+name=""
+for arg in "$@"; do
+  case "$arg" in
+    --output-dir=*) out="${arg#--output-dir=}" ;;
+    --output-filename=*) name="${arg#--output-filename=}" ;;
+  esac
+done
+mkdir -p "$out/main.dist"
+printf '#!/bin/sh\necho nuitka-fake\n' > "$out/main.dist/$name"
+chmod +x "$out/main.dist/$name"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bundler, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_cc = dir.path().join("fake-cc");
+    std::fs::write(&fake_cc, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&fake_cc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_dir = dir.path().join("nuitka-out");
+    let out = pyspace()
+        .args([
+            "build",
+            "--binary",
+            "--backend",
+            "nuitka",
+            "--output",
+            "nuitka-out",
+            "--archive",
+            "--checksum",
+        ])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .env("CC", &fake_cc)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out_dir.join("main.dist").exists());
+    assert!(
+        out_dir
+            .join("nuitka-fake-3.0.0/nuitka-fake-3.0.0")
+            .is_file()
+    );
+    assert!(out_dir.join("nuitka-fake-3.0.0.tar.gz").is_file());
+    let checksums = std::fs::read_to_string(out_dir.join("SHA256SUMS")).unwrap();
+    assert!(
+        checksums.contains("  nuitka-fake-3.0.0.tar.gz\n"),
+        "{checksums}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("nuitka-out/nuitka-fake-3.0.0"), "{stdout}");
+}

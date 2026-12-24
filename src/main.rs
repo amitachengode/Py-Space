@@ -1,3 +1,4 @@
+mod binary_builder;
 mod build;
 mod cache;
 mod cli;

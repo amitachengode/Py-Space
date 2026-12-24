@@ -117,15 +117,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           tag="$GITHUB_REF_NAME"
-          if [ -f notes.md ]; then
-            gh release create "$tag" \
-              --title "pyspace $tag" \
-              --notes-file notes.md \
-              artifacts/*
-          else
-            gh release create "$tag" \
-              --title "pyspace $tag" \
-              --generate-notes \
-              artifacts/*
+          created=0
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            if [ -f notes.md ]; then
+              if gh release create "$tag" --title "pyspace $tag" --notes-file notes.md artifacts/*; then
+                created=1
+              fi
+            else
+              if gh release create "$tag" --title "pyspace $tag" --generate-notes artifacts/*; then
+                created=1
+              fi
+            fi
+          fi
+          for _ in $(seq 1 60); do
+            if gh release view "$tag" >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          gh release view "$tag" >/dev/null
+          if [ "$created" -eq 0 ]; then
+            if [ -f notes.md ]; then
+              gh release edit "$tag" --title "pyspace $tag" --notes-file notes.md
+            fi
+            gh release upload "$tag" artifacts/* --clobber
           fi

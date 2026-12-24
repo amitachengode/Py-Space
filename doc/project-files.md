@@ -57,6 +57,9 @@ gitignore = [              # extra patterns for the managed block
   relative paths resolve against the project root.
 - `[tool.pyspace] gitignore` adds extra patterns to the managed
   `.gitignore` block (see below).
+- Standalone binary builds (`pyspace build --binary`) require no
+  `[tool.pyspace.binary]` section; they use only standard `[project]`
+  `name` and `version` metadata (plus the project `.venv`).
 
 ## `[build-system]`
 
