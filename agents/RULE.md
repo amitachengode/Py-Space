@@ -36,6 +36,7 @@ pyspace/                    # workspace root (this repo)
 │   ├── cli.rs              # clap command definitions
 │   ├── ui.rs               # progress bars / tty-aware output helpers
 │   ├── binary_builder.rs   # standalone executable builds (PyInstaller/Nuitka), archives, checksums
+│   ├── self_update.rs      # GitHub Releases self-update: targets, managed-install guard, checksums, OS swaps
 │   ├── config.rs           # global config file (~/.config/pyspace/config.toml)
 │   ├── gitignore.rs        # managed .gitignore block + pattern rules
 │   ├── gitignore_registry.rs # remote per-package .gitignore rule registry + disk cache
@@ -102,6 +103,7 @@ pyspace/                    # workspace root (this repo)
 - When adding a new `src/` submodule, run `git check-ignore -v src/<mod>/` before committing.
 - `source` is a single file (`src/source.rs`), while `publish` is also a single file (`src/publish.rs`) — repo layout docs historically described both as directories. Follow the tree above.
 - Installed packages are skipped via `{name}-{version}.dist-info`; source (path/git) packages intentionally rebuild on every `sync`.
+- Self-update state lives under `<cache>/self-update/` (`releases.json`, ETag/last-checked metadata, and temporary staging). Release discovery uses `PYSPACE_UPDATE_API_URL` for tests, optional `GITHUB_TOKEN`/`GH_TOKEN`, and a short TTL (`PYSPACE_UPDATE_TTL_SECS` override). Never replace binaries in managed Homebrew/Cargo/Scoop/winget/system paths without `--force`, and always verify SHA-256 before extracting or swapping; macOS swaps clear `com.apple.quarantine` best-effort and warn if Gatekeeper blocks execution, read-only binary parents fail before network/download with a path/permission hint, and Windows `.old` cleanup runs only on normal startup, never during self-update.
 - Per-package `.gitignore` rules are not bundled in the binary: `gitignore_registry` reads the registry's root `manifest.json` (`namespaces.gitignore.packages` / `.aliases`), falling back to the legacy `gitignore/packages.toml` + `gitignore/aliases.json` paths, from `https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`, and caches them under `$XDG_CACHE_HOME/pyspace/registry/gitignore`. Manifest paths must stay relative (no absolute paths, `..`, schemes) and unsupported schema versions fall back to legacy paths. Without network/cache, package rules are skipped (`pyspace gitignore sync` refreshes). Keep registry fetches HTTPS-only (localhost exception for tests) and validate/sanitize remote patterns before writing.
 
 ### Dependencies

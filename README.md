@@ -11,8 +11,10 @@ A fast Python project and environment manager written in Rust — inspired by
 
 Prebuilt binaries are attached to each
 [tagged release](https://github.com/amitachengode/Py-Space/releases):
-Linux (`x86_64`, `aarch64`), macOS (Apple Silicon / `aarch64`), and
-Windows (`x86_64`). To build from source (stable Rust, edition 2024):
+Linux (`x86_64`, `aarch64`), macOS (Apple Silicon and Intel), and
+Windows (`x86_64`). Standalone binaries can self-update with
+`pyspace self update` (or `pyspace update`). To build from source (stable
+Rust, edition 2024):
 
 ```sh
 cargo install --path .          # installs the binary into ~/.cargo/bin
@@ -74,12 +76,13 @@ pyspace build --binary --archive --checksum   # standalone executable in dist/bi
 | `pyspace build --binary [--entry <path>] [--backend <pyinstaller\|nuitka>] [--mode <onedir\|onefile>] [--output <dir>] [--auto-install\|--no-auto-install] [--archive] [--checksum] [--clean] [--dry-run]` | Build a standalone executable into `dist/binaries/` (auto-installs the bundler into `.venv` unless `--no-auto-install`) |
 | `pyspace publish [--repository <url>] [--dry-run]` | Upload `dist/` artifacts to a package index |
 
-### Cache & Hygiene
+### Cache, Hygiene & Updates
 
 | Command | Description |
 | --- | --- |
 | `pyspace cache clean/status/dir/prune` | Manage the global package cache |
 | `pyspace gitignore sync/status/apply` | Manage registry-backed per-package `.gitignore` rules |
+| `pyspace self update [--check] [--channel <stable\|rc>] [--target <triple>] [--force] [--offline] [--dry-run]` | Check for, verify, and atomically apply a pyspace release update (`pyspace update` is an alias) |
 
 ## Configuration
 
@@ -100,11 +103,26 @@ pyspace build --binary --archive --checksum   # standalone executable in dist/bi
 - `~/.config/pyspace/credentials.toml`: index-scoped `[[index]]` entries
   (`url` plus `token` or `username` + `password`), or legacy global `token`
   / `username` + `password` fields, used for package indexes and `publish`.
+- `pyspace self update` checks GitHub Releases (stable by default, or
+  pre-releases with `--channel rc`), caches ETag/last-checked metadata under
+  the user cache directory, downloads the matching archive and checksum
+  into staging, verifies SHA-256 before replacing the binary, and uses an
+  atomic rename on Unix or a staged swap (with a detached helper if needed)
+  on Windows. On macOS, Homebrew installs (including symlinks into
+  `Cellar`/`opt`) are detected, the quarantine extended attribute is
+  cleared best-effort on the staged binary, and a clear Gatekeeper note is
+  printed if the updated binary cannot be executed; read-only binary
+  directories fail with a permission/path hint before downloading. Managed
+  installs (Homebrew, Cargo, Scoop, winget, and non-writable system paths)
+  are refused unless `--force` is passed, with the recommended upgrade
+  command printed instead.
 - Environment: `PYPI_INDEX_URL`, `PYSPACE_PYTHON`, `PYSPACE_CACHE_DIR`,
   `PYSPACE_OFFLINE`, `PYSPACE_NO_GITIGNORE`, `PYSPACE_REGISTRY_URL`,
   `PYSPACE_REGISTRY_TTL_SECS`, `PYSPACE_HTTP_TIMEOUT_SECS`,
   `PYSPACE_HTTP_RETRIES`, `PYSPACE_HTTP_RETRY_BASE_MS`,
-  `PYSPACE_HTTP_CONCURRENCY`, `PYSPACE_CACHE_PRUNE_AGE_SECS`; `PYPI_TOKEN`
+  `PYSPACE_HTTP_CONCURRENCY`, `PYSPACE_CACHE_PRUNE_AGE_SECS`,
+  `PYSPACE_UPDATE_API_URL`, `PYSPACE_UPDATE_TTL_SECS`; `GITHUB_TOKEN` or
+  `GH_TOKEN` for authenticated GitHub Releases API requests; `PYPI_TOKEN`
   or `PYPI_USERNAME` + `PYPI_PASSWORD` as credential fallbacks;
   `RUST_LOG` for logs.
 - Metadata and wheel downloads use bounded concurrency with retries and

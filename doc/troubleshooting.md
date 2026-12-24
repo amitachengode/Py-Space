@@ -141,6 +141,38 @@ for you) and commit the updated `pyspace.lock`.
   project on the target index; PyPI does not allow re-uploading the same
   version. Build a new version with `pyspace build`.
 
+## `pyspace self update` fails
+
+- **Managed install refused** — the error names the detected package
+  manager (Homebrew under `/opt/homebrew` or `/usr/local/Cellar`/`opt`,
+  Cargo under `~/.cargo/bin`, Scoop, winget, or a system path) and prints
+  its upgrade command, such as `brew upgrade pyspace` or
+  `cargo install --locked --path . --force`. Use that command, or pass
+  `--force` to replace the binary in place.
+- **`binary directory ... is not writable`** — pyspace checks that the
+  parent directory can be written before downloading. Fix the directory
+  permissions or upgrade through the package manager that installed it.
+- **macOS Gatekeeper blocks the updated binary** — the updater clears
+  `com.apple.quarantine` on the staged binary best-effort and prints a
+  warning if the new binary cannot execute. Run `xattr -d
+  com.apple.quarantine <path>` or allow pyspace in System Settings >
+  Privacy & Security, and verify the archive checksum matches the release.
+- **GitHub API / network error** — check connectivity and rate limits.
+  `GITHUB_TOKEN` or `GH_TOKEN` authenticates API requests. Use
+  `pyspace self update --check --offline` to inspect cached release
+  metadata without network access; offline metadata lives under
+  `<cache>/self-update/` and expires after a short TTL.
+- **Missing asset or checksum mismatch** — the release must contain
+  `pyspace-<target>.tar.gz`/`.zip` plus `SHA256SUMS` or
+  `<asset>.sha256`. A mismatch deletes staging downloads and leaves the
+  installed binary untouched. Verify the target with `--dry-run --target
+  <triple>` and the channel with `--channel rc` when testing pre-releases.
+- **Swap failure** — the directory containing the pyspace binary may not be
+  writable. Re-run with the permissions needed or upgrade via the package
+  manager that installed it. On Windows a detached helper may finish the
+  swap after the running process exits; stale `pyspace.exe.old` sidecars are
+  cleaned up on the next normal startup.
+
 ## `.gitignore` keeps re-adding entries
 
 That's intended — entries inside the managed block (markers

@@ -273,6 +273,73 @@ tuning: `PYSPACE_HTTP_TIMEOUT_SECS`, `PYSPACE_HTTP_RETRIES`,
 `PYSPACE_OFFLINE=1` cached artifacts are used offline and missing ones fail
 fast with an actionable error.
 
+## `pyspace self update [--check] [--channel <stable|rc>] [--target <triple>] [--force] [--offline] [--dry-run]`
+
+Check for, verify, and apply a pyspace release from
+[GitHub Releases](https://github.com/amitachengode/Py-Space/releases).
+`pyspace update` is a top-level alias for `pyspace self update`.
+
+- `--check` — print the current and latest versions and exit without
+  downloading the archive or modifying the binary.
+- `--channel <stable|rc>` — select `stable` (default, excludes pre-releases)
+  or `rc` (includes SemVer pre-releases).
+- `--target <triple>` — override host OS/architecture detection for
+  inspection or tests. Supported targets are
+  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+  `x86_64-apple-darwin`, `aarch64-apple-darwin`, and
+  `x86_64-pc-windows-msvc`; release assets are named
+  `pyspace-<target>.tar.gz` on Unix and `pyspace-<target>.zip` on Windows.
+- `--force` — bypass managed-install protection, or re-apply the current
+  version when the latest release matches it.
+- `--offline` — do not touch the network; report cached release metadata if
+  available (applying an update still requires network access to download
+  the archive).
+- `--dry-run` — resolve the target, release metadata, asset URLs, archive
+  checksum, and replacement plan without downloading or modifying binaries.
+
+The command queries the GitHub Releases API (owner/repo constants in
+`src/self_update.rs`), caches the response body plus ETag and last-checked
+timestamp under `<cache>/self-update/` with a short TTL, and compares
+SemVer versions against the running binary's package version. Optional
+`GITHUB_TOKEN` or `GH_TOKEN` credentials authenticate API requests;
+`PYSPACE_UPDATE_API_URL` overrides the API endpoint for tests and
+`PYSPACE_UPDATE_TTL_SECS` overrides the cache TTL.
+
+Before applying an update, `pyspace` downloads the platform archive and
+`SHA256SUMS` (or `<asset>.sha256`) into a temporary staging directory under
+the cache directory and verifies the archive's SHA-256 digest. A mismatch,
+missing asset, or missing checksum deletes the staging artifacts and exits
+non-zero without touching the installed binary.
+
+Managed installs detected from the canonical current executable path —
+Homebrew (`/opt/homebrew/...`, `/usr/local/Cellar/...`,
+`/opt/homebrew/Cellar/...`, and symlinks resolving into `Cellar`/`opt`),
+Cargo (`~/.cargo/bin`), Scoop, winget, and non-writable system paths such
+as `/usr/bin` or `/usr/local/bin` — are refused without `--force`; the
+recommended package-manager upgrade command is printed and the command
+exits non-zero without touching files. Homebrew prints
+`brew upgrade pyspace`, and Cargo prints
+`cargo install --locked --path . --force`. If the directory containing the
+binary is read-only and cannot be replaced, the update fails cleanly with
+the parent path and a permission hint before downloading anything.
+
+On Unix the verified binary is extracted into a temporary file beside the
+target executable, chmodded to `0755`, and atomically swapped into place
+with `rename`. On macOS the staged binary also has its
+`com.apple.quarantine` extended attribute cleared best-effort before the
+swap, and if the updated binary cannot execute afterwards (for example
+because Gatekeeper blocked it) a clear warning with `xattr -d
+com.apple.quarantine` guidance is printed. On Windows the new binary is
+staged as `pyspace.exe.new` beside the target; the running binary is
+renamed to `pyspace.exe.old` when permitted, or a short-lived detached
+helper waits for the parent PID and finishes the swap. Stale `*.old`
+sidecar binaries are pruned after normal startup (not during self-update).
+
+Exit code `0` means up to date, check succeeded, dry-run succeeded, or the
+update was applied; network/API errors, missing assets/checksums, checksum
+mismatches, swap failures, offline updates requiring downloads, and blocked
+managed installs exit non-zero.
+
 ## `pyspace gitignore sync | status | apply [--dry-run]`
 
 Manage the package-specific rules written into the managed `.gitignore`

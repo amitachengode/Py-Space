@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
+### Added
+
+- System-aware self-update via `pyspace self update` (and the top-level
+  `pyspace update` alias): GitHub Releases discovery with stable/`rc`
+  channel SemVer filtering, ETag/last-checked metadata caching, optional
+  `GITHUB_TOKEN`/`GH_TOKEN` authentication, and `PYSPACE_UPDATE_API_URL`
+  override; `--check`, `--channel`, `--target`, `--force`, `--offline`, and
+  `--dry-run` flags
+- Platform target detection for Linux x86_64/aarch64, macOS x86_64/aarch64,
+  and Windows x86_64 with `.tar.gz`/`.zip` archive selection, SHA-256
+  verification against `SHA256SUMS` or `<asset>.sha256` before extraction,
+  temporary staging under the user cache directory, and automatic cleanup
+  on checksum mismatch or failure
+- Managed-install protection for Homebrew, Cargo (`~/.cargo/bin`), Scoop,
+  winget, and non-writable system paths that prints the recommended
+  package-manager upgrade command and exits non-zero without touching files
+  unless `--force` is passed
+- OS-aware atomic binary replacement: Unix extracts to a temporary sibling
+  with `0755` permissions and swaps via `rename`; Windows stages
+  `pyspace.exe.new`, renames to `pyspace.exe.old` when permitted, or uses a
+  short-lived detached helper waiting on the parent PID, with stale `*.old`
+  sidecars pruned only after normal startup
+- Release workflow now publishes `SHA256SUMS` and builds the Intel macOS
+  (`x86_64-apple-darwin`) archive
+- First-class macOS self-update support for Apple Silicon and Intel:
+  explicit `aarch64-apple-darwin`/`x86_64-apple-darwin` plus `--target`
+  overrides for `--check`/`--dry-run`; Homebrew detection for
+  `/opt/homebrew`, `/usr/local/Cellar`, and symlinks into `Cellar`/`opt`;
+  Cargo guidance updated to `cargo install --locked --path . --force`;
+  best-effort clearing of `com.apple.quarantine` on the staged binary and a
+  clear Gatekeeper execution warning; read-only parent directories fail
+  cleanly with a permission/path hint before downloading
+- Unit and CLI integration tests (local mock HTTP server, tempdirs) for
+  target mapping (including macOS target overrides), channel filtering,
+  managed-install blocking/`--force` (Cargo and Homebrew/Cellar),
+  read-only parent handling, checksum mismatch and missing checksum
+  handling, `--check`/`--dry-run`, offline cache behavior, ETag
+  revalidation, and binary swap/extraction
+
 ## [0.4.1] - 2026-12-24
 
 ### Security

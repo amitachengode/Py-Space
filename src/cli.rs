@@ -55,6 +55,11 @@ pub enum Commands {
     Publish(PublishArgs),
     /// Manage automatic package-specific .gitignore rules
     Gitignore(GitignoreArgs),
+    /// Check for and apply updates to the pyspace binary
+    #[command(name = "self")]
+    SelfCmd(SelfArgs),
+    /// Check for and apply updates to the pyspace binary (alias for `self update`)
+    Update(UpdateArgs),
 }
 
 #[derive(Args, Debug)]
@@ -345,6 +350,40 @@ pub enum CacheAction {
 pub struct GitignoreArgs {
     #[command(subcommand)]
     pub action: GitignoreAction,
+}
+
+#[derive(Args, Debug)]
+pub struct SelfArgs {
+    #[command(subcommand)]
+    pub action: SelfAction,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SelfAction {
+    /// Check for a newer release, verify its checksum, and update pyspace
+    Update(UpdateArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct UpdateArgs {
+    /// Print current and latest versions without downloading or modifying files
+    #[arg(long)]
+    pub check: bool,
+    /// Release channel to consider
+    #[arg(long, value_enum, default_value_t = crate::self_update::Channel::Stable)]
+    pub channel: crate::self_update::Channel,
+    /// Override the detected platform target triple (for inspection or tests)
+    #[arg(long, value_name = "TRIPLE")]
+    pub target: Option<String>,
+    /// Bypass managed-install warnings or re-apply the current version
+    #[arg(long)]
+    pub force: bool,
+    /// Skip network calls and report cached update status if available
+    #[arg(long)]
+    pub offline: bool,
+    /// Resolve target, release metadata, asset URLs, and replacement plan only
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Subcommand, Debug)]

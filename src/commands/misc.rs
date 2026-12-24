@@ -7,6 +7,18 @@ use crate::cache;
 use crate::cli;
 use crate::pypi;
 
+pub(crate) async fn self_update(args: &cli::UpdateArgs) -> Result<()> {
+    let options = crate::self_update::UpdateOptions {
+        check: args.check,
+        channel: args.channel,
+        target: args.target.clone(),
+        force: args.force,
+        offline: args.offline || cache::offline_mode(),
+        dry_run: args.dry_run,
+    };
+    crate::self_update::run(options).await.map_err(Into::into)
+}
+
 pub(crate) async fn info(args: &cli::InfoArgs) -> Result<()> {
     use pypi::MetadataSource;
     // `info` works outside a project — no manifest needed.

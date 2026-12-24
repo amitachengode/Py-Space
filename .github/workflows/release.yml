@@ -42,6 +42,9 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-15
             ext: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            ext: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             ext: zip
@@ -99,6 +102,24 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          files=()
+          for f in pyspace-*.tar.gz pyspace-*.zip; do
+            if [ -f "$f" ]; then
+              files+=("$f")
+            fi
+          done
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::no release archives found"
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Extract changelog section for this tag
         run: |
