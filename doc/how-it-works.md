@@ -86,14 +86,16 @@ dependency metadata at all — they lock with no transitive deps.
   (`cache::METADATA_TTL`) are served from disk; stale ones revalidate with
   `If-None-Match` / `If-Modified-Since` and reuse the cached body on HTTP 304
 - `build/` — isolated PEP 517 build environments, unpacked sdists,
-  build outputs, keyed by a hash of the build requirements
+  build outputs, keyed by a hash of the build backend, target interpreter
+  path/version, OS/architecture, build requirements, and `backend-path`
 - `envs/` — cached ephemeral environments (`envs/<hash>/.venv`, plus a
   `pyspace.lock` and `.pyspace-env` marker). The hash covers the resolved
   lockfile (or PEP 723 inline metadata) and target interpreter; reusing an
   environment refreshes the marker mtime for cache pruning
 - `git/` — shallow clones of `git+` dependencies, reused across locks
 
-`pyspace cache clean` wipes all of it; `status` reports size; `dir` prints
+`pyspace cache clean` wipes all of it; `status` reports top-level wheel and
+metadata-entry counts plus their sizes; `dir` prints
 the resolved cache path; `prune` removes stale entries older than the age
 window (default 30 days, `PYSPACE_CACHE_PRUNE_AGE_SECS` override) from
 `envs/`, `build/`, `wheels/`, `metadata/`, and `git/`. Both `clean` and
@@ -165,7 +167,8 @@ backend hooks against **your** source tree:
 1. Read `[build-system]` from your `pyproject.toml`; the same legacy default
    applies when it is absent.
 2. Resolve `requires` into an isolated build env in the cache, keyed by a
-   hash of the build requirements (so repeated builds reuse it).
+   hash of the build backend, interpreter, platform, requirements, and
+   `backend-path` (so repeated builds reuse it).
 3. Call `build_sdist()` and/or `build_wheel()` with the project interpreter
    (`--python` overrides the selection).
 4. Validate each output name as a plain `.whl`/`.tar.gz` basename and move
@@ -186,22 +189,42 @@ missing.
 The selected backend (PyInstaller by default, or Nuitka) is looked up as a
 console script in `.venv`. If missing and auto-install is enabled,
 pyspace runs `uv pip install --python <venv-python> <package>` when `uv`
-is available, otherwise `<venv-python> -m pip install <package>`, then
-re-checks for the script. `--no-auto-install` fails before touching the
-venv. Nuitka builds first verify a reachable C compiler (`CC`, then
-`cc`/`gcc`/`clang`, or `cl` on Windows); Linux Nuitka builds also need
-`patchelf` on `PATH`.
+is available, otherwise `<venv-python> -m pip install <package>` (for
+example `.venv/bin/python` on Unix or `.venv\Scripts\python.exe` on
+Windows); then re-checks for the script. A venv created without pip (for
+example by pyspace without `uv`) gets pip bootstrapped with
+`python -m ensurepip --upgrade` before installing. `--no-auto-install`
+fails before touching the venv. Nuitka builds first verify a reachable C
+compiler (`CC`, then `cc`/`gcc`/`clang` on Unix or `cl`/`gcc`/`clang`/`cc`
+on Windows); quoted values and compiler arguments in `CC` are supported,
+and an explicit `CC` that does not resolve to an executable is an error
+rather than a silent fallback. Linux Nuitka builds also need `patchelf` on
+`PATH`.
 
 Bundlers run as direct child processes with inherited stdio (streaming
 output) and explicit argv paths normalized from the project root:
 PyInstaller receives `--name`, `--onedir`/`--onefile`, `--distpath`,
 `--workpath`, `--specpath`, and `--noconfirm` (work/spec directories live
 under the output directory); Nuitka receives
-`--standalone`/`--onefile`, `--output-dir`, and `--output-filename`.
-Nuitka's standalone `<entry-stem>.dist` directory is normalized to the
-artifact base name after a successful build. `--clean` removes the previous
-pyspace binary output first (refusing unsafe targets and directories with
-unrelated files before creating a venv or installing anything).
+`--standalone`/`--onefile`, `--output-dir=<dir>`,
+`--output-filename=<name>`, `--assume-yes-for-downloads`, and
+`--remove-output`. A baseline snapshot of candidate executables is taken
+before invoking the bundler so stale artifacts from an earlier run are not
+accepted as fresh output. Nuitka's standalone `<entry-stem>.dist` (or
+`<base>.dist`) directory is normalized to the artifact base name after a
+successful build; normalization refuses to replace an existing directory
+that does not look like a previous binary output unless `--clean` was
+used. Symlinked output paths and artifacts are rejected, artifact discovery
+does not traverse symlinked directories, and archive/checksum writes
+replace symlinks rather than following them. `--clean` removes the previous
+pyspace binary output first: non-empty directories must carry the pyspace
+`.pyspace-binary-output` marker and contain only recognized pyspace binary
+outputs (including interrupted Nuitka `<entry-stem>.dist`/`.bin` outputs);
+unsafe targets are refused before creating a venv or installing anything.
+Output directories cannot be the project root or its ancestors, traversed
+through a symlink, be home/temp roots or their ancestors, or lie in
+protected system trees (unless inside the project or temp directory).
+
 Archiving and SHA-256 checksums are implemented in Rust: `--archive`
 creates `<base>.tar.gz` on Unix or `<base>.zip` on Windows in the output
 directory, and `--checksum` writes `SHA256SUMS` covering the archive (or

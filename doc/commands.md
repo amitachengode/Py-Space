@@ -54,12 +54,13 @@ highest-versioned CPython (then highest-versioned interpreter).
 
 ## `pyspace venv [--python <spec>] [--clear]`
 
-Create `.venv` using `python -m venv --without-pip` (no pip inside —
-pyspace installs wheels itself). Fails if `.venv` already exists unless
-`--clear` is passed, which deletes and recreates it. Afterwards the
-managed `.gitignore` block is ensured.
+Create `.venv` using `python -m venv --without-pip` (no pip inside for
+normal pyspace installs — pyspace installs wheels itself; standalone binary
+builds may bootstrap pip via `ensurepip` when needed to install a bundler).
+Fails if `.venv` already exists unless `--clear` is passed, which deletes
+and recreates it. Afterwards the managed `.gitignore` block is ensured.
 
-## `pyspace add <requirement> [--dev] [--dry-run]`
+## `pyspace add <requirement> [--dev] [--dry-run] [--no-gitignore]`
 
 Add a PEP 508 requirement string (e.g. `requests>=2.31`,
 `httpx; python_version >= "3.10"`) to `pyproject.toml` — preserving your
@@ -69,6 +70,8 @@ validates the requirement and reports what would happen without touching
 anything (including `.venv` or `.gitignore`); if locking or syncing fails
 the manifest edit is rolled back. Note that `--dry-run` is not strictly
 read-only: it may clone a `git+` dependency to read its metadata.
+`--no-gitignore` skips automatic package `.gitignore` rule updates for the
+invocation.
 
 Local directories and git repositories can be added directly:
 
@@ -87,14 +90,16 @@ their own `dependencies` are resolved transitively. Git dependencies track
 the remote's default branch — the lockfile records no commit, so they are
 not fully reproducible across machines.
 
-## `pyspace remove <name> [--dry-run]`
+## `pyspace remove <name> [--dry-run] [--keep-gitignore]`
 
-Remove matching entries from `dependencies`/`dev-dependencies` (matched by
-normalized name), then re-lock and sync. When something is removed, `.venv`
-is created automatically if missing; removing a package that isn't in the
-manifest is a no-op that leaves `.venv` untouched. Packages no longer in
-the lockfile are uninstalled from `.venv`. `--dry-run` shows what would be
-removed without writing anything.
+Remove matching entries from `dependencies`, legacy `dev-dependencies`, and
+PEP 735 `[dependency-groups]` (matched by normalized name), then re-lock
+and sync. When something is removed, `.venv` is created automatically if
+missing; removing a package that isn't in the manifest is a no-op that
+leaves `.venv` untouched. Packages no longer in the lockfile are uninstalled
+from `.venv`. `--dry-run` shows what would be removed without writing
+anything. `--keep-gitignore` leaves managed `.gitignore` sections for the
+removed package in place.
 
 ## `pyspace lock [--upgrade] [--check] [--offline]`
 
@@ -135,7 +140,8 @@ TTY and cleared as each download completes, fails, or retries.
 
 ## `pyspace run [--with <pkg>]... [--group <name>]... [--no-default-groups] [command] [args...]`
 
-Run any command with `.venv/bin` first on `PATH` and `VIRTUAL_ENV` set —
+Run any command with `.venv/bin` (or `.venv\Scripts` on Windows) first on
+`PATH` and `VIRTUAL_ENV` set —
 `.venv` is created automatically if missing. Console scripts installed by
 packages work directly, and the child exit code is propagated. With no
 command, runs `src/main.py` with the project interpreter.
@@ -161,6 +167,9 @@ command, runs `src/main.py` with the project interpreter.
 ```sh
 pyspace run --with rich python -c "from rich import print; print('[bold]hi[/bold]')"
 pyspace run script.py arg1 arg2
+pyspace run                  # runs src/main.py
+pyspace run python script.py
+pyspace run pytest -x
 ```
 
 ## `pyspace tool run <pkg> [args...]`
@@ -172,15 +181,6 @@ The tool name is matched against the package name, or the single console
 script the package installs when the names differ. Works outside a project
 and never modifies the current project's manifest or lockfile; stdout/stderr
 and the exit code belong to the tool.
-
-With no command, runs the project entry point `src/main.py` with the
-project interpreter:
-
-```sh
-pyspace run                  # runs src/main.py
-pyspace run python script.py
-pyspace run pytest -x
-```
 
 ## `pyspace tree [--dev] [--group <name>]... [--no-default-groups]`
 
@@ -217,12 +217,14 @@ their transitive dependencies) are upgraded while the rest stay pinned.
 
 ## `pyspace activate`
 
-Print the shell commands that put the project `.venv` on `PATH` —
-evaluate with e.g. `eval "$(pyspace activate)"`.
+Create `.venv` if missing and print the shell commands that put it on
+`PATH` — evaluate with e.g. `eval "$(pyspace activate)"`. Output uses
+POSIX shell syntax or fish syntax when `$SHELL` contains `fish`.
 
 ## `pyspace shell`
 
-Spawn an interactive shell (`$SHELL`) with the project `.venv` activated.
+Create `.venv` if missing and spawn an interactive shell (`$SHELL`) with
+the project `.venv` activated.
 
 ## `pyspace which`
 
@@ -236,16 +238,18 @@ Print a shell completion script to stdout, e.g.
 
 ## `pyspace info <package>`
 
-Show metadata from PyPI: version count, newest releases with file counts
-and `requires-python` ranges, and `Requires-Dist` for the latest version.
-`--index-url <url>` overrides the index (the `PYPI_INDEX_URL` env var is
-also honored by all index access).
+Show metadata from PyPI: version count, up to 10 newest releases with file
+and wheel counts, up to 5 latest-version files with `requires-python`
+values, and `Requires-Dist` for the latest version. `--index-url <url>`
+overrides the index (the `PYPI_INDEX_URL` env var is also honored by all
+index access).
 
 ## `pyspace cache clean | status | dir | prune`
 
 Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
 
-- `status` — wheel and metadata-entry counts plus size (build envs and git
+- `status` — top-level wheel and metadata JSON entry counts plus their
+  top-level sizes (content inside wheel subdirectories, build envs, and git
   clones are not counted)
 - `clean` — delete the whole cache (wheels, metadata, build envs, git clones)
 - `dir` — print the resolved cache directory path
@@ -329,15 +333,19 @@ Options:
   `.venv` when missing (default on); `--no-auto-install` fails immediately
   with an install hint instead.
 - `--output <path>` — output directory, default `dist/binaries` (relative
-  to the project root).
+  to the project root). It must not traverse a symlink under the project,
+  be the project root or its ancestor, be a home/temp root or their
+  ancestor, or lie in a protected system tree (unless inside the project
+  or temp directory).
 - `--archive` — emit `<name>-<version>.tar.gz` on Unix or `.zip` on
   Windows containing the built executable or onedir folder.
 - `--checksum` — write `SHA256SUMS` for the archive (or executable when no
   archive was requested) in the output directory.
-- `--clean` — remove the previous binary output before building. Refuses
-  unsafe targets (the project root or its ancestors, home/temp/system
-  roots, project control/source directories, symlinks, or directories
-  containing unrelated files).
+- `--clean` — remove the previous pyspace binary output before building.
+  Refuses unsafe targets (the project root or its ancestors, home/temp/
+  system roots and protected system trees, project control/source
+  directories, symlinks, and directories without the pyspace output marker
+  or containing unrelated files).
 - `--dry-run` — print the resolved entry point, artifact name, installer
   command (if the bundler is missing), and bundler command without
   creating a venv or running anything.
@@ -350,20 +358,27 @@ is `<normalized-project>-<version>` (PEP 503 normalization, lowercase with
 missing it falls back to `<directory-name>-0.0.0` with a warning. On
 Windows the executable gets an `.exe` suffix.
 
-The project `.venv` is created if absent. If the selected bundler is not
-installed, pyspace installs it into `.venv` with `uv pip install` when
-`uv` is on `PATH`, otherwise with `<venv-python> -m pip install`; a clear
-error is reported if installation fails or the bundler is still missing.
-For `nuitka`, pyspace first checks for a reachable C compiler (`CC`, then
-`cc`/`gcc`/`clang`, or `cl` on Windows) and prints platform setup guidance
-when none is found. Nuitka on Linux also requires `patchelf` on `PATH`
-(Nuitka reports a clear `FATAL` message if it is missing). Bundler output
-is streamed to the terminal, and
-bundler failures are returned as typed errors. Paths passed to PyInstaller
-include `--name`, `--onedir`/`--onefile`, `--distpath`, `--workpath`,
-`--specpath`, and `--noconfirm`; Nuitka receives equivalent
-`--standalone`/`--onefile`, `--output-dir`, and `--output-filename`
-arguments.
+The project `.venv` is created if absent (with pip when `uv` is unavailable,
+or with `--without-pip` plus a `python -m ensurepip --upgrade` bootstrap
+when an existing venv lacks pip). If the selected bundler is not installed,
+pyspace installs it into `.venv` with `uv pip install --python <venv-python>`
+when `uv` is on `PATH`, otherwise with `<venv-python> -m pip install` (for
+example `.venv/bin/python` on Unix or `.venv\Scripts\python.exe` on Windows);
+a clear error is reported if installation fails or the bundler is still
+missing. For `nuitka`, pyspace first checks for a reachable C compiler (`CC`,
+then `cc`/`gcc`/`clang` on Unix or `cl`/`gcc`/`clang`/`cc` on Windows) and
+prints platform setup guidance when none is found; an explicit `CC` that
+does not resolve to an executable compiler is an error. Nuitka on Linux also
+requires `patchelf` on `PATH` (Nuitka reports a clear `FATAL` message if it
+is missing). Bundler output is streamed to the terminal, and bundler
+failures are returned as typed errors. Paths passed to PyInstaller include
+`--name`, `--onedir`/`--onefile`, `--distpath`, `--workpath`, `--specpath`,
+and `--noconfirm`; Nuitka receives `--standalone`/`--onefile`,
+`--output-dir=<dir>`, `--output-filename=<name>`,
+`--assume-yes-for-downloads`, and `--remove-output`. Stale artifacts from a
+previous run are not treated as fresh output, and a Nuitka normalization
+step refuses to recursively replace an existing directory unless it looks
+like a previous binary output (or `--clean` was used).
 
 ## `pyspace publish [--repository <url>] [--dry-run]`
 

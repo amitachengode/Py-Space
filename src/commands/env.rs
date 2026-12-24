@@ -25,7 +25,11 @@ pub(crate) fn venv_cmd(args: &cli::VenvArgs) -> Result<()> {
     }
     // Resolve the interpreter before clearing so an invalid --python spec
     // doesn't destroy a working venv.
-    let interpreter = python::select_with(&root, args.python.as_deref())?;
+    let spec = args
+        .python
+        .clone()
+        .or_else(|| project::load(&root).ok().and_then(|p| p.pyspace.python));
+    let interpreter = python::select_with(&root, spec.as_deref())?;
     if args.clear {
         venv::clear(&root)?;
     }

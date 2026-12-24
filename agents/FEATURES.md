@@ -19,7 +19,7 @@ Feature status is tracked here. For the user-facing change history, see
 | `pyspace run` | Prompt 10 | [x] |
 | sdist build & install support | Prompt 11 | [x] |
 | `.gitignore` management for Python artifacts | Prompt 12 | [x] |
-| tag-triggered release workflow | Prompt 13 | [x] |
+| tag-triggered release workflow (`.github/workflows/release.yml`) | Prompt 13 | [x] |
 | user-configured `.gitignore` patterns | Prompt 14 | [x] |
 | install and switch Python versions | Prompt 15 | [x] |
 | build and publish | Prompt 17 | [x] |
@@ -30,12 +30,12 @@ Feature status is tracked here. For the user-facing change history, see
 | Phase 4: non-blocking gitignore, per-index credentials, README/CLI polish | — (extension) | [x] |
 | Security & concurrency audit (wheel scripts, cache scoping/prune safety, atomic writes, source conflicts) | — (audit) | [x] |
 | Progress-bar lifecycle fixes and unconditional `init` `.gitignore` scaffolding | — (fix) | [x] |
-| Standalone Python executable builds (`pyspace build --binary`, PyInstaller/Nuitka, archives/checksums, multi-OS workflow) | — (extension) | [x] |
+| Standalone Python executable builds (`pyspace build --binary`, PyInstaller/Nuitka, archives/checksums) and audit hardening | — (extension) | [x] |
 
 ## Completion summary
 
 - **Total prompts tracked**: 15 (Prompt 16 — workspaces — intentionally skipped per user request)
-- **Implemented**: 15 prompts + extensions (registry-backed `.gitignore` rules, standalone binary builds, and phases 1–4)
+- **Implemented**: 15 prompts + extensions (registry-backed `.gitignore` rules, standalone binary builds and their audit hardening, and phases 1–4)
 - **Pending**: 0 prompts
 
 > All tracked features are implemented. If you are asked to extend Py-Space,

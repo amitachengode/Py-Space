@@ -387,6 +387,71 @@ fn add_and_remove_dry_runs_do_not_create_venv() {
     assert!(!dir.path().join(".venv").exists());
 }
 
+#[test]
+fn remove_dry_run_reports_dependency_group_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        r#"[project]
+name = "dry-group"
+version = "0.1.0"
+dependencies = []
+
+[dependency-groups]
+dev = ["demo>=1"]
+"#,
+    )
+    .unwrap();
+
+    let out = pyspace()
+        .args(["remove", "demo", "--dry-run"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("would remove 1 entry"), "{stdout}");
+    assert!(stdout.contains("demo>=1"), "{stdout}");
+    assert!(!dir.path().join(".venv").exists());
+}
+
+#[test]
+fn project_python_config_is_honored_by_venv_and_build() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        r#"[project]
+name = "config-python"
+version = "0.1.0"
+dependencies = []
+
+[tool.pyspace]
+python = "99.99"
+"#,
+    )
+    .unwrap();
+
+    for command in ["venv", "build"] {
+        let out = pyspace()
+            .args([command])
+            .env("PYSPACE_NO_GITIGNORE", "1")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{command}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("no interpreter matching `99.99`"),
+            "{command}: {stderr}"
+        );
+    }
+    assert!(!dir.path().join(".venv").exists());
+}
+
 fn write_fixture_tool(root: &std::path::Path) {
     let pkg = root.join("fixture-tool");
     std::fs::create_dir_all(&pkg).unwrap();
@@ -1073,16 +1138,15 @@ fn build_binary_entry_override_and_alias() {
 #[test]
 fn build_binary_missing_version_falls_back_with_warning() {
     let dir = tempfile::tempdir().unwrap();
-    write_binary_project(dir.path(), "NoVersion", None);
-    let fallback = format!(
-        "{}-0.0.0",
-        dir.path().file_name().unwrap().to_string_lossy()
-    );
+    let project_dir = dir.path().join("fallback-dir");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    write_binary_project(&project_dir, "NoVersion", None);
+    let fallback = "fallback-dir-0.0.0";
 
     let out = pyspace()
         .args(["build", "--binary", "--dry-run"])
         .env("PYSPACE_NO_GITIGNORE", "1")
-        .current_dir(dir.path())
+        .current_dir(&project_dir)
         .output()
         .unwrap();
     assert!(
@@ -1203,6 +1267,11 @@ fi
     let out_dir = dir.path().join("dist/binaries");
     std::fs::create_dir_all(out_dir.join("fake-proj-1.9.0")).unwrap();
     std::fs::write(out_dir.join("fake-proj-1.9.0/stale.txt"), "old").unwrap();
+    std::fs::write(
+        out_dir.join(".pyspace-binary-output"),
+        "managed by pyspace build --binary\n",
+    )
+    .unwrap();
 
     let out = pyspace()
         .args(["build", "--binary", "--archive", "--checksum", "--clean"])
@@ -1311,6 +1380,45 @@ chmod +x "$out/main.dist/$name"
 }
 
 #[test]
+fn build_binary_clean_refuses_unrecognized_output_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "clean-check", Some("1.0.0"));
+    let out_dir = dir.path().join("dist/binaries");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::write(out_dir.join("notes.txt"), "user data").unwrap();
+
+    let out = pyspace()
+        .args(["build", "--binary", "--dry-run", "--clean"])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("missing .pyspace-binary-output"),
+        "{stderr}"
+    );
+    assert!(out_dir.join("notes.txt").is_file());
+
+    std::fs::write(
+        out_dir.join(".pyspace-binary-output"),
+        "managed by pyspace build --binary\n",
+    )
+    .unwrap();
+    let out = pyspace()
+        .args(["build", "--binary", "--dry-run", "--clean"])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("unrelated entry `notes.txt`"), "{stderr}");
+    assert!(out_dir.join("notes.txt").is_file());
+}
+
+#[test]
 fn build_binary_only_flags_require_binary_flag() {
     let dir = tempfile::tempdir().unwrap();
     write_binary_project(dir.path(), "flag-proj", Some("1.0.0"));
@@ -1319,7 +1427,12 @@ fn build_binary_only_flags_require_binary_flag() {
         vec!["build", "--dry-run"],
         vec!["build", "--entry", "src/other.py"],
         vec!["build", "--backend", "nuitka"],
+        vec!["build", "--mode", "onefile"],
         vec!["build", "--output", "out"],
+        vec!["build", "--archive"],
+        vec!["build", "--checksum"],
+        vec!["build", "--clean"],
+        vec!["build", "--no-auto-install"],
     ] {
         let out = pyspace()
             .args(&args)

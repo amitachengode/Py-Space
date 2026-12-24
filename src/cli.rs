@@ -49,7 +49,7 @@ pub enum Commands {
     Info(InfoArgs),
     /// Manage the global package cache
     Cache(CacheArgs),
-    /// Build distributable artifacts (sdist/wheel) into dist/
+    /// Build sdist/wheel distributions or standalone binaries (--binary)
     Build(BuildArgs),
     /// Upload dist/ artifacts to a package index
     Publish(PublishArgs),

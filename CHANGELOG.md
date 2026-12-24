@@ -7,20 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Hardened `pyspace build --binary`: sanitize path separators and control
+  characters from manifest metadata before naming artifacts (including
+  leading punctuation in directory fallbacks), validate an existing `.venv`
+  interpreter and executable bundler before running them, reject symlinked
+  output paths and artifacts and avoid traversing symlink directories,
+  preserve non-UTF-8 paths in Nuitka arguments, and refuse symlink-following
+  archive/checksum writes
+- Binary output directories can no longer be the project root or its
+  ancestors, home/temp roots or their ancestors, protected system trees
+  (macOS `/System`, `/Library`, `/Applications`, `/private`, `/Volumes`,
+  and Unix system roots), or traverse symlinks; `--clean` also refuses
+  case-insensitive project control/source directories, symlink targets, and
+  non-empty directories missing the `.pyspace-binary-output` marker or
+  containing unrelated files, and recognizes interrupted Nuitka
+  `<entry-stem>.dist`/`.bin` outputs
+- Nuitka and PyInstaller artifact discovery now requires fresh output from
+  the current run (ignoring stale executables/artifacts), rejects symlinked
+  directories, and Nuitka standalone normalization refuses to recursively
+  replace an unrelated existing directory
+- Nuitka compiler detection handles quoted/spaced `CC` values and explicit
+  Windows paths with executable suffixes, errors when an explicit `CC` does
+  not resolve to an executable instead of silently falling back, and avoids
+  accepting the macOS Command Line Tools shim when the tools are absent
+
 ### Fixed
 
-- Hardened `pyspace build --binary`: sanitize path separators and unsafe
-  characters from manifest metadata before naming artifacts, validate an
-  existing `.venv` interpreter and executable bundler before running them,
-  preserve non-UTF-8 paths in Nuitka arguments, require the expected
-  artifact file type, and refuse symlink-following archive/checksum writes
-- `--clean` now refuses system, home, and temp roots, project control or
-  source directories, symlink targets, and directories containing unrelated
-  files; pyspace marks its binary output directory and recognizes previous
-  pyspace binary outputs
 - Binary-only build flags (including `--dry-run`) now require `--binary`,
   and `--binary` rejects incompatible `--sdist`, `--wheel`, and `--out-dir`
   flags instead of silently ignoring them
+- `[tool.pyspace] python` is now honored by `pyspace venv`, normal
+  `pyspace build`, and `pyspace which` (an explicit `--python` still wins)
+- `pyspace remove --dry-run` now reports matching entries in PEP 735
+  `[dependency-groups]` as well as regular and legacy dev dependencies
 
 ### Removed
 

@@ -9,9 +9,10 @@ A fast Python project and environment manager written in Rust — inspired by
 
 ## Install
 
-Prebuilt binaries for Linux, macOS, and Windows are attached to each
-[tagged release](https://github.com/amitachengode/Py-Space/releases). To build
-from source (stable Rust, edition 2024):
+Prebuilt binaries are attached to each
+[tagged release](https://github.com/amitachengode/Py-Space/releases):
+Linux (`x86_64`, `aarch64`), macOS (Apple Silicon / `aarch64`), and
+Windows (`x86_64`). To build from source (stable Rust, edition 2024):
 
 ```sh
 cargo install --path .          # installs the binary into ~/.cargo/bin
@@ -42,9 +43,9 @@ pyspace build --binary --archive --checksum   # standalone executable in dist/bi
 | Command | Description |
 | --- | --- |
 | `pyspace init` | Scaffold a new Python project |
-| `pyspace add <pkg>` | Add a dependency, lock, and sync |
-| `pyspace remove <pkg>` | Remove a dependency, re-lock, and sync |
-| `pyspace lock [--check] [--offline]` | Resolve dependencies and write `pyspace.lock` |
+| `pyspace add <pkg> [--dev] [--dry-run] [--no-gitignore]` | Add a dependency, lock, and sync |
+| `pyspace remove <pkg> [--dry-run] [--keep-gitignore]` | Remove a dependency, re-lock, and sync |
+| `pyspace lock [--upgrade] [--check] [--offline]` | Resolve dependencies and write `pyspace.lock` |
 | `pyspace sync [--dry-run] [--locked] [--group <name>]... [--no-default-groups] [--offline]` | Install locked dependencies into `.venv` |
 | `pyspace show` | Show the current project's manifest info |
 | `pyspace tree [--dev] [--group <name>]... [--no-default-groups]` | Show the locked dependency tree |
@@ -69,8 +70,8 @@ pyspace build --binary --archive --checksum   # standalone executable in dist/bi
 
 | Command | Description |
 | --- | --- |
-| `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]` | Build sdist/wheel into `dist/` via PEP 517 |
-| `pyspace build --binary [--entry <path>] [--backend <pyinstaller\|nuitka>] [--mode <onedir\|onefile>] [--output <dir>] [--archive] [--checksum] [--clean] [--dry-run]` | Build a standalone executable into `dist/binaries/` (auto-installs the bundler into `.venv` unless `--no-auto-install`) |
+| `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]` | Build sdist/wheel into `dist/` via PEP 517 (auto-installs build requirements into an isolated cached env) |
+| `pyspace build --binary [--entry <path>] [--backend <pyinstaller\|nuitka>] [--mode <onedir\|onefile>] [--output <dir>] [--auto-install\|--no-auto-install] [--archive] [--checksum] [--clean] [--dry-run]` | Build a standalone executable into `dist/binaries/` (auto-installs the bundler into `.venv` unless `--no-auto-install`) |
 | `pyspace publish [--repository <url>] [--dry-run]` | Upload `dist/` artifacts to a package index |
 
 ### Cache & Hygiene
@@ -147,6 +148,11 @@ cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --offline --locked
 ```
+
+CI runs these checks and tests, and the tag-triggered release workflow
+cross-builds the `pyspace` CLI binary for each supported target. The
+`pyspace build --binary` feature itself is not smoke-tested across every
+OS in CI; run it locally on the target platform when validating a release.
 
 ## License
 

@@ -101,7 +101,8 @@ pub(crate) async fn python_cmd(args: &cli::PythonArgs) -> Result<()> {
                 println!("{}  {}  {}", i.version, i.implementation, i.path.display());
             }
             let cwd = std::env::current_dir()?;
-            match python::select(&cwd) {
+            let spec = project::load(&cwd).ok().and_then(|p| p.pyspace.python);
+            match python::select_with(&cwd, spec.as_deref()) {
                 Ok(sel) => println!("selected: {} ({})", sel.path.display(), sel.version),
                 Err(e) => println!("selected: none ({e})"),
             }

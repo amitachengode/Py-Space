@@ -5,6 +5,7 @@
 //! generation live here in Rust; bundlers are only invoked as child
 //! processes with explicit argv arrays (no shell scripts).
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -94,6 +95,10 @@ pub enum BinaryError {
         "no reachable C compiler found for Nuitka — {guidance} (or set CC to a compiler executable)"
     )]
     CompilerMissing { guidance: &'static str },
+    #[error(
+        "CC is set to `{0}` but does not resolve to an executable C compiler — fix or unset CC"
+    )]
+    InvalidCc(String),
     #[error("failed to run installer `{command}`: {source}")]
     InstallerSpawn {
         command: String,
@@ -119,6 +124,20 @@ pub enum BinaryError {
         "output directory {0} is the project root — choose a subdirectory such as dist/binaries"
     )]
     OutputIsProjectRoot(PathBuf),
+    #[error(
+        "output directory {0} is an ancestor of the project — choose a subdirectory such as dist/binaries"
+    )]
+    OutputIsProjectAncestor(PathBuf),
+    #[error(
+        "output directory {0} is a protected system, home, or temp root — choose a subdirectory"
+    )]
+    UnsafeOutput(PathBuf),
+    #[error("output directory {0} traverses a symbolic link — choose a real directory path")]
+    OutputIsSymlink(PathBuf),
+    #[error(
+        "refusing to replace existing directory {0} while normalizing Nuitka output — remove it or rerun with --clean"
+    )]
+    ExistingOutputDir(PathBuf),
     #[error("failed to run bundler `{command}`: {source}")]
     BundlerSpawn {
         command: String,
@@ -130,6 +149,11 @@ pub enum BinaryError {
     MissingArtifact { backend: Backend, path: PathBuf },
     #[error("refusing to clean unsafe output directory `{0}`")]
     UnsafeClean(PathBuf),
+    #[error(
+        "refusing to clean `{path}`: it is not a recognized pyspace binary output directory (missing {}) — remove it manually or choose a fresh --output",
+        ".pyspace-binary-output"
+    )]
+    CleanMissingMarker { path: PathBuf },
     #[error(
         "refusing to clean `{path}`: it contains unrelated entry `{entry}` and is not a recognized pyspace binary output directory — remove it manually or choose a fresh --output"
     )]
@@ -284,7 +308,7 @@ fn sanitize_directory_slug(raw: &str) -> String {
             last_dash = true;
         }
     }
-    let trimmed = out.trim_end_matches(['-', '.', ' ']);
+    let trimmed = out.trim_matches(['-', '.', '_', ' ']);
     if trimmed.is_empty() {
         "project".to_string()
     } else {
@@ -429,6 +453,70 @@ fn quote_command_arg(arg: &OsStr) -> String {
     }
 }
 
+fn path_is_real_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn path_is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn remove_path_no_follow(path: &Path) -> Result<(), BinaryError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_symlink() {
+        #[cfg(windows)]
+        if std::fs::metadata(path).is_ok_and(|target| target.is_dir()) {
+            std::fs::remove_dir(path)?;
+            return Ok(());
+        }
+        std::fs::remove_file(path)?;
+    } else if metadata.file_type().is_dir() {
+        std::fs::remove_dir_all(path)?;
+    } else {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_clt_shim(path: &Path) -> bool {
+    matches!(
+        path.to_str(),
+        Some(
+            "/usr/bin/cc"
+                | "/usr/bin/clang"
+                | "/usr/bin/gcc"
+                | "/usr/bin/c++"
+                | "/usr/bin/clang++"
+                | "/usr/bin/g++"
+        )
+    )
+}
+
+fn compiler_path_usable(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if is_macos_clt_shim(path) {
+            return [
+                "/Library/Developer/CommandLineTools/usr/bin/clang",
+                "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang",
+            ]
+            .iter()
+            .any(|candidate| Path::new(candidate).is_file());
+        }
+    }
+    let _ = path;
+    true
+}
+
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -466,7 +554,10 @@ fn candidate_program_names(program: &str) -> Vec<String> {
 fn resolve_program_in_path(program: &str, path_var: &OsStr) -> Option<PathBuf> {
     let p = Path::new(program);
     if p.is_absolute() || program.contains(std::path::MAIN_SEPARATOR) || program.contains('/') {
-        return is_executable_file(p).then(|| p.to_path_buf());
+        return candidate_program_names(program)
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|candidate| is_executable_file(candidate));
     }
     let names = candidate_program_names(program);
     for dir in std::env::split_paths(path_var) {
@@ -485,31 +576,59 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
     resolve_program_in_path(program, &path_var)
 }
 
+fn cc_override_executable(cc: &OsStr) -> Option<String> {
+    let text = cc.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return rest
+            .split('"')
+            .next()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        return rest
+            .split('\'')
+            .next()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+    }
+    trimmed.split_whitespace().next().map(str::to_string)
+}
+
 /// Find a reachable C compiler without spawning anything. `cc_override`
 /// (the `CC` environment variable) takes precedence, then platform defaults.
 pub fn find_c_compiler_in_path(path_var: &OsStr, cc_override: Option<&OsStr>) -> Option<PathBuf> {
-    if let Some(cc) = cc_override {
-        let text = cc.to_string_lossy();
-        if let Some(first) = text.split_whitespace().next()
-            && let Some(found) = resolve_program_in_path(first, path_var)
-        {
-            return Some(found);
-        }
+    if let Some(cc) = cc_override
+        && let Some(first) = cc_override_executable(cc)
+    {
+        return resolve_program_in_path(&first, path_var).filter(|path| compiler_path_usable(path));
     }
     let candidates: &[&str] = if cfg!(windows) {
         &["cl", "gcc", "clang", "cc"]
     } else {
         &["cc", "gcc", "clang"]
     };
-    candidates
-        .iter()
-        .find_map(|name| resolve_program_in_path(name, path_var))
+    candidates.iter().find_map(|name| {
+        resolve_program_in_path(name, path_var).filter(|path| compiler_path_usable(path))
+    })
 }
 
 fn verify_c_compiler() -> Result<(), BinaryError> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let cc = std::env::var_os("CC");
-    if find_c_compiler_in_path(&path_var, cc.as_deref()).is_some() {
+    if let Some(cc) = cc.as_deref()
+        && cc_override_executable(cc).is_some()
+    {
+        if find_c_compiler_in_path(&path_var, Some(cc)).is_some() {
+            return Ok(());
+        }
+        return Err(BinaryError::InvalidCc(cc.to_string_lossy().into_owned()));
+    }
+    if find_c_compiler_in_path(&path_var, None).is_some() {
         return Ok(());
     }
     let guidance = if cfg!(target_os = "macos") {
@@ -624,11 +743,47 @@ pub fn plan_build(
         return Err(BinaryError::EmptyOutput);
     }
     let output_dir = absolutize(root, &options.output);
-    if !options.clean && canonical_or_normalized(&output_dir) == canonical_or_normalized(root) {
-        return Err(BinaryError::OutputIsProjectRoot(output_dir));
+    validate_output_path(root, &output_dir)?;
+    let output_c = canonical_or_normalized(&output_dir);
+    let root_c = canonical_or_normalized(root);
+    if path_has_prefix(&root_c, &output_c) {
+        if options.clean {
+            return Err(BinaryError::UnsafeClean(output_c));
+        }
+        if output_c == root_c {
+            return Err(BinaryError::OutputIsProjectRoot(output_dir));
+        }
+        return Err(BinaryError::OutputIsProjectAncestor(output_dir));
+    }
+    if !options.clean {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .map(|path| canonical_or_normalized(&path));
+        let temp = canonical_or_normalized(&std::env::temp_dir());
+        let protected = protected_clean_roots();
+        let inside_project = path_has_prefix(&output_c, &root_c);
+        if output_c.parent().is_none()
+            || home
+                .as_ref()
+                .is_some_and(|home| path_has_prefix(home, &output_c))
+            || path_has_prefix(&temp, &output_c)
+            || (!inside_project
+                && protected
+                    .iter()
+                    .any(|root| path_has_prefix(&output_c, root)))
+        {
+            return Err(BinaryError::UnsafeOutput(output_dir));
+        }
     }
     if options.clean {
-        validate_clean_target(root, &output_dir, &artifact_base, &artifact_prefix)?;
+        validate_clean_target(
+            root,
+            &output_dir,
+            &artifact_base,
+            &artifact_prefix,
+            entry_stem(&entry).as_deref(),
+        )?;
     }
     let work_dir = output_dir.join(".pyspace-work");
     let spec_dir = output_dir.join(".pyspace-spec");
@@ -888,8 +1043,30 @@ fn protected_clean_roots() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         for path in [
-            "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root",
-            "/run", "/sbin", "/srv", "/sys", "/usr", "/var", "/Users",
+            "/Applications",
+            "/Library",
+            "/System",
+            "/Volumes",
+            "/bin",
+            "/boot",
+            "/dev",
+            "/etc",
+            "/lib",
+            "/lib64",
+            "/lost+found",
+            "/media",
+            "/mnt",
+            "/opt",
+            "/private",
+            "/proc",
+            "/root",
+            "/run",
+            "/sbin",
+            "/snap",
+            "/srv",
+            "/sys",
+            "/usr",
+            "/var",
         ] {
             roots.push(PathBuf::from(path));
         }
@@ -907,13 +1084,6 @@ fn protected_clean_roots() -> Vec<PathBuf> {
                 roots.push(PathBuf::from(path));
             }
         }
-        if let Some(home) = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            && let Some(parent) = home.parent()
-        {
-            roots.push(parent.to_path_buf());
-        }
     }
     roots
         .into_iter()
@@ -921,7 +1091,12 @@ fn protected_clean_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-fn clean_entry_allowed(name: &str, artifact_base: &str, artifact_prefix: &str) -> bool {
+fn clean_entry_allowed(
+    name: &str,
+    artifact_base: &str,
+    artifact_prefix: &str,
+    entry_stem: Option<&str>,
+) -> bool {
     if matches!(
         name,
         OUTPUT_MARKER | "SHA256SUMS" | ".pyspace-work" | ".pyspace-spec"
@@ -935,6 +1110,19 @@ fn clean_entry_allowed(name: &str, artifact_base: &str, artifact_prefix: &str) -
     {
         return true;
     }
+    if let Some(stem) = entry_stem {
+        let stem_entries = [
+            stem.to_string(),
+            format!("{stem}.dist"),
+            format!("{stem}.bin"),
+            format!("{stem}.bin.exe"),
+            format!("{stem}.exe"),
+            format!("{stem}.build"),
+        ];
+        if stem_entries.iter().any(|entry| entry == name) {
+            return true;
+        }
+    }
     // Older outputs from another project version are recognized when the
     // version component begins with a digit (PEP 440 versions do); anything
     // else is treated as unrelated user data.
@@ -947,16 +1135,49 @@ fn validate_clean_content(
     dir: &Path,
     artifact_base: &str,
     artifact_prefix: &str,
+    entry_stem: Option<&str>,
 ) -> Result<(), BinaryError> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
+    let entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    if !path_is_real_file(&dir.join(OUTPUT_MARKER)) {
+        return Err(BinaryError::CleanMissingMarker {
+            path: dir.to_path_buf(),
+        });
+    }
+    for entry in entries {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !clean_entry_allowed(&name, artifact_base, artifact_prefix) {
+        if !clean_entry_allowed(&name, artifact_base, artifact_prefix, entry_stem) {
             return Err(BinaryError::CleanNotBuildOutput {
                 path: dir.to_path_buf(),
                 entry: name.into_owned(),
             });
+        }
+    }
+    Ok(())
+}
+
+fn validate_output_path(root: &Path, output_dir: &Path) -> Result<(), BinaryError> {
+    if std::fs::symlink_metadata(output_dir).is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        return Err(BinaryError::OutputIsSymlink(output_dir.to_path_buf()));
+    }
+    if let Ok(relative) = output_dir.strip_prefix(root) {
+        let mut current = root.to_path_buf();
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else {
+                continue;
+            };
+            current.push(name);
+            match std::fs::symlink_metadata(&current) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(BinaryError::OutputIsSymlink(current));
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
     }
     Ok(())
@@ -967,6 +1188,7 @@ fn validate_clean_target(
     dir: &Path,
     artifact_base: &str,
     artifact_prefix: &str,
+    entry_stem: Option<&str>,
 ) -> Result<(), BinaryError> {
     let dir_c = canonical_or_normalized(dir);
     let root_c = canonical_or_normalized(root);
@@ -997,14 +1219,16 @@ fn validate_clean_target(
             })
             .collect();
         let control_dir = components.iter().any(|name| {
+            let name = name.to_string_lossy();
             [".git", ".hg", ".svn", ".venv", ".pyspace"]
                 .iter()
-                .any(|protected| *name == *protected)
+                .any(|protected| name.eq_ignore_ascii_case(protected))
         });
         let source_dir = components.first().is_some_and(|name| {
+            let name = name.to_string_lossy();
             ["src", "tests", "test", "doc", "docs", ".github", ".gitlab"]
                 .iter()
-                .any(|protected| **name == **protected)
+                .any(|protected| name.eq_ignore_ascii_case(protected))
         });
         if control_dir || source_dir {
             return Err(BinaryError::UnsafeClean(dir_c));
@@ -1027,7 +1251,7 @@ fn validate_clean_target(
             if metadata.file_type().is_symlink() || !metadata.is_dir() {
                 return Err(BinaryError::UnsafeClean(dir_c));
             }
-            validate_clean_content(&dir_c, artifact_base, artifact_prefix)?;
+            validate_clean_content(&dir_c, artifact_base, artifact_prefix, entry_stem)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -1041,16 +1265,9 @@ fn clean_output_dir(plan: &BinaryPlan) -> Result<(), BinaryError> {
         &plan.output_dir,
         &plan.artifact_base,
         &plan.artifact_prefix,
+        entry_stem(&plan.entry).as_deref(),
     )?;
-    let dir = &plan.output_dir;
-    if dir.exists() {
-        if dir.is_dir() {
-            std::fs::remove_dir_all(dir)?;
-        } else {
-            std::fs::remove_file(dir)?;
-        }
-    }
-    Ok(())
+    remove_path_no_follow(&plan.output_dir)
 }
 
 fn run_streaming(cmd: &CommandSpec) -> Result<std::process::ExitStatus, std::io::Error> {
@@ -1118,6 +1335,7 @@ pub fn execute_build(plan: &BinaryPlan) -> Result<BinaryBuildResult, BinaryError
         &plan.output_dir.join(OUTPUT_MARKER),
         b"managed by pyspace build --binary\n",
     )?;
+    let baseline = ArtifactBaseline::capture(plan);
 
     let command_text = plan.bundler_command.display();
     let status =
@@ -1138,9 +1356,10 @@ pub fn execute_build(plan: &BinaryPlan) -> Result<BinaryBuildResult, BinaryError
             &plan.entry,
             &plan.artifact_base,
             &plan.executable_name,
+            &baseline,
         )?;
     }
-    let artifact = locate_artifact(plan)?;
+    let artifact = locate_artifact(plan, &baseline)?;
 
     let archive = if plan.archive_path.is_some() {
         Some(create_archive(
@@ -1180,59 +1399,183 @@ fn entry_stem(entry: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+/// Snapshot candidate executables before invoking the bundler so a stale
+/// artifact from an earlier run cannot be mistaken for fresh output.
+#[derive(Debug, Default)]
+struct ArtifactBaseline {
+    files: HashMap<PathBuf, FileStamp>,
+}
+
+fn expected_executable_paths(
+    dir: &Path,
+    artifact_base: &str,
+    executable_name: &str,
+) -> Vec<PathBuf> {
+    let mut paths = vec![dir.join(executable_name)];
+    if artifact_base != executable_name {
+        paths.push(dir.join(artifact_base));
+    }
+    paths
+}
+
+fn possible_artifact_executables(plan: &BinaryPlan) -> Vec<PathBuf> {
+    let out = &plan.output_dir;
+    let mut paths = Vec::new();
+    match plan.backend {
+        Backend::PyInstaller => match plan.mode {
+            Mode::Onedir => paths.extend(expected_executable_paths(
+                &out.join(&plan.artifact_base),
+                &plan.artifact_base,
+                &plan.executable_name,
+            )),
+            Mode::Onefile => paths.push(out.join(&plan.executable_name)),
+        },
+        Backend::Nuitka => match plan.mode {
+            Mode::Onedir => {
+                for dir in nuitka_dist_candidates(out, &plan.entry, &plan.artifact_base) {
+                    paths.extend(expected_executable_paths(
+                        &dir,
+                        &plan.artifact_base,
+                        &plan.executable_name,
+                    ));
+                }
+            }
+            Mode::Onefile => {
+                paths.push(out.join(&plan.executable_name));
+                paths.push(out.join(format!("{}.bin", plan.artifact_base)));
+                paths.push(out.join(format!("{}.bin.exe", plan.artifact_base)));
+                paths.push(out.join(&plan.artifact_base));
+                if let Some(stem) = entry_stem(&plan.entry) {
+                    paths.push(out.join(format!("{stem}.bin")));
+                    paths.push(out.join(format!("{stem}.bin.exe")));
+                }
+            }
+        },
+    }
+    paths
+}
+
+impl ArtifactBaseline {
+    fn capture(plan: &BinaryPlan) -> Self {
+        let files = possible_artifact_executables(plan)
+            .into_iter()
+            .filter_map(|path| file_stamp(&path).map(|stamp| (path, stamp)))
+            .collect();
+        Self { files }
+    }
+
+    fn is_fresh(&self, path: &Path) -> bool {
+        let Some(current) = file_stamp(path) else {
+            return false;
+        };
+        match self.files.get(path) {
+            Some(previous) => previous != &current,
+            None => true,
+        }
+    }
+}
+
+fn dir_has_expected_executable(dir: &Path, artifact_base: &str, executable_name: &str) -> bool {
+    expected_executable_paths(dir, artifact_base, executable_name)
+        .iter()
+        .any(|path| path_is_real_file(path))
+}
+
+fn dir_has_fresh_executable(
+    dir: &Path,
+    artifact_base: &str,
+    executable_name: &str,
+    baseline: &ArtifactBaseline,
+) -> bool {
+    expected_executable_paths(dir, artifact_base, executable_name)
+        .iter()
+        .any(|path| baseline.is_fresh(path))
+}
+
 /// Nuitka names standalone output directories after the entry module
 /// (`main.dist`), even when `--output-filename` sets a different executable
-/// name. Find that directory so we can normalize it and locate the artifact.
+/// name. Return the possible directories so callers can normalize a fresh
+/// result and locate the artifact.
+fn nuitka_dist_candidates(output_dir: &Path, entry: &Path, artifact_base: &str) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(stem) = entry_stem(entry) {
+        candidates.push(output_dir.join(format!("{stem}.dist")));
+    }
+    candidates.push(output_dir.join(format!("{artifact_base}.dist")));
+    let mut discovered: Vec<(PathBuf, std::time::SystemTime)> = std::fs::read_dir(output_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = entry.file_name();
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_dir() || !name.to_string_lossy().ends_with(".dist") {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((path, modified))
+        })
+        .collect();
+    discovered.sort_by_key(|a| std::cmp::Reverse(a.1));
+    for (path, _) in discovered {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    candidates.push(output_dir.join(artifact_base));
+    candidates
+}
+
+#[cfg(test)]
 fn nuitka_dist_dir(
     output_dir: &Path,
     entry: &Path,
     artifact_base: &str,
     executable_name: &str,
 ) -> Option<PathBuf> {
-    let mut direct = Vec::new();
-    if let Some(stem) = entry_stem(entry) {
-        direct.push(output_dir.join(format!("{stem}.dist")));
-    }
-    direct.push(output_dir.join(format!("{artifact_base}.dist")));
-    for path in direct {
-        if path.is_dir() {
-            return Some(path);
-        }
-    }
-    let discovered = std::fs::read_dir(output_dir).ok().and_then(|entries| {
-        let mut found: Vec<(PathBuf, std::time::SystemTime)> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let name = entry.file_name();
-                if !path.is_dir() || !name.to_string_lossy().ends_with(".dist") {
-                    return None;
-                }
-                let has_exe =
-                    path.join(executable_name).is_file() || path.join(artifact_base).is_file();
-                if !has_exe {
-                    return None;
-                }
-                let modified = entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                Some((path, modified))
-            })
-            .collect();
-        found.sort_by_key(|a| std::cmp::Reverse(a.1));
-        found.into_iter().next().map(|(path, _)| path)
-    });
-    if discovered.is_some() {
-        return discovered;
-    }
-    let base_dir = output_dir.join(artifact_base);
-    if base_dir.is_dir()
-        && (base_dir.join(executable_name).is_file() || base_dir.join(artifact_base).is_file())
-    {
-        return Some(base_dir);
-    }
-    None
+    nuitka_dist_candidates(output_dir, entry, artifact_base)
+        .into_iter()
+        .find(|path| {
+            path_is_real_dir(path)
+                && dir_has_expected_executable(path, artifact_base, executable_name)
+        })
+}
+
+fn fresh_nuitka_dist_dir(
+    output_dir: &Path,
+    entry: &Path,
+    artifact_base: &str,
+    executable_name: &str,
+    baseline: &ArtifactBaseline,
+) -> Option<PathBuf> {
+    nuitka_dist_candidates(output_dir, entry, artifact_base)
+        .into_iter()
+        .find(|path| {
+            path_is_real_dir(path)
+                && dir_has_fresh_executable(path, artifact_base, executable_name, baseline)
+        })
 }
 
 fn normalize_nuitka_onedir_output(
@@ -1240,26 +1583,29 @@ fn normalize_nuitka_onedir_output(
     entry: &Path,
     artifact_base: &str,
     executable_name: &str,
+    baseline: &ArtifactBaseline,
 ) -> Result<(), BinaryError> {
-    let Some(found) = nuitka_dist_dir(output_dir, entry, artifact_base, executable_name) else {
+    let Some(found) =
+        fresh_nuitka_dist_dir(output_dir, entry, artifact_base, executable_name, baseline)
+    else {
         return Ok(());
     };
     let target = output_dir.join(artifact_base);
     if found == target {
         return Ok(());
     }
-    if target.exists() {
-        if target.is_dir() {
-            std::fs::remove_dir_all(&target)?;
-        } else {
-            std::fs::remove_file(&target)?;
-        }
+    if let Ok(metadata) = std::fs::symlink_metadata(&target)
+        && metadata.file_type().is_dir()
+        && !dir_has_expected_executable(&target, artifact_base, executable_name)
+    {
+        return Err(BinaryError::ExistingOutputDir(target));
     }
+    remove_path_no_follow(&target)?;
     std::fs::rename(&found, &target)?;
     Ok(())
 }
 
-fn locate_artifact(plan: &BinaryPlan) -> Result<PathBuf, BinaryError> {
+fn locate_artifact(plan: &BinaryPlan, baseline: &ArtifactBaseline) -> Result<PathBuf, BinaryError> {
     let missing = |path: PathBuf| BinaryError::MissingArtifact {
         backend: plan.backend,
         path,
@@ -1268,60 +1614,58 @@ fn locate_artifact(plan: &BinaryPlan) -> Result<PathBuf, BinaryError> {
         Backend::PyInstaller => match plan.mode {
             Mode::Onedir => {
                 let dir = plan.output_dir.join(&plan.artifact_base);
-                if dir.is_dir() {
+                if path_is_real_dir(&dir)
+                    && dir_has_fresh_executable(
+                        &dir,
+                        &plan.artifact_base,
+                        &plan.executable_name,
+                        baseline,
+                    )
+                {
                     return Ok(dir);
                 }
                 Err(missing(dir))
             }
             Mode::Onefile => {
                 let file = plan.output_dir.join(&plan.executable_name);
-                if file.is_file() {
+                if baseline.is_fresh(&file) {
                     return Ok(file);
                 }
                 Err(missing(file))
             }
         },
         Backend::Nuitka => {
-            let mut candidates: Vec<PathBuf> = match plan.mode {
+            let candidates: Vec<PathBuf> = match plan.mode {
                 Mode::Onedir => {
-                    let mut dirs = vec![
-                        plan.output_dir.join(&plan.artifact_base),
-                        plan.output_dir.join(format!("{}.dist", plan.artifact_base)),
-                    ];
-                    if let Some(stem) = entry_stem(&plan.entry) {
-                        dirs.push(plan.output_dir.join(format!("{stem}.dist")));
-                    }
-                    dirs
+                    nuitka_dist_candidates(&plan.output_dir, &plan.entry, &plan.artifact_base)
                 }
                 Mode::Onefile => {
+                    let out = &plan.output_dir;
                     let mut files = vec![
-                        plan.output_dir.join(&plan.executable_name),
-                        plan.output_dir.join(format!("{}.bin", plan.artifact_base)),
-                        plan.output_dir
-                            .join(format!("{}.bin.exe", plan.artifact_base)),
-                        plan.output_dir.join(&plan.artifact_base),
+                        out.join(&plan.executable_name),
+                        out.join(format!("{}.bin", plan.artifact_base)),
+                        out.join(format!("{}.bin.exe", plan.artifact_base)),
+                        out.join(&plan.artifact_base),
                     ];
                     if let Some(stem) = entry_stem(&plan.entry) {
-                        files.push(plan.output_dir.join(format!("{stem}.bin")));
-                        files.push(plan.output_dir.join(format!("{stem}.bin.exe")));
+                        files.push(out.join(format!("{stem}.bin")));
+                        files.push(out.join(format!("{stem}.bin.exe")));
                     }
                     files
                 }
             };
-            if plan.mode == Mode::Onedir
-                && let Some(dir) = nuitka_dist_dir(
-                    &plan.output_dir,
-                    &plan.entry,
-                    &plan.artifact_base,
-                    &plan.executable_name,
-                )
-            {
-                candidates.push(dir);
-            }
             for candidate in &candidates {
                 let matched = match plan.mode {
-                    Mode::Onedir => candidate.is_dir(),
-                    Mode::Onefile => candidate.is_file(),
+                    Mode::Onedir => {
+                        path_is_real_dir(candidate)
+                            && dir_has_fresh_executable(
+                                candidate,
+                                &plan.artifact_base,
+                                &plan.executable_name,
+                                baseline,
+                            )
+                    }
+                    Mode::Onefile => baseline.is_fresh(candidate),
                 };
                 if matched {
                     return Ok(candidate.clone());
@@ -1338,7 +1682,7 @@ fn locate_artifact(plan: &BinaryPlan) -> Result<PathBuf, BinaryError> {
 }
 
 fn checksum_target_for(artifact: &Path, plan: &BinaryPlan) -> Result<PathBuf, BinaryError> {
-    if artifact.is_file() {
+    if path_is_real_file(artifact) {
         return Ok(artifact.to_path_buf());
     }
     let direct = [
@@ -1347,7 +1691,7 @@ fn checksum_target_for(artifact: &Path, plan: &BinaryPlan) -> Result<PathBuf, Bi
         artifact.join(format!("{}.bin", plan.artifact_base)),
     ];
     for candidate in direct {
-        if candidate.is_file() {
+        if path_is_real_file(&candidate) {
             return Ok(candidate);
         }
     }
@@ -1367,9 +1711,7 @@ fn find_file_named(dir: &Path, name: &str) -> Option<PathBuf> {
         let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if (file_type.is_file() || file_type.is_symlink())
-            && path.is_file()
-            && entry.file_name() == OsStr::new(name)
+        if file_type.is_file() && path_is_real_file(&path) && entry.file_name() == OsStr::new(name)
         {
             return Some(path);
         }
@@ -1392,7 +1734,7 @@ fn remove_existing_non_dir(path: &Path) -> Result<(), BinaryError> {
                     path.display()
                 )));
             }
-            std::fs::remove_file(path)?;
+            remove_path_no_follow(path)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
@@ -1884,6 +2226,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn output_rejects_symlinked_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&project_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        write_project(&project_dir, "symlink-out", Some("1.0.0"));
+        let project = crate::project::parse(&project_dir).unwrap();
+
+        std::os::unix::fs::symlink(&outside, project_dir.join("out-link")).unwrap();
+        let mut options = default_options();
+        options.output = PathBuf::from("out-link");
+        assert!(matches!(
+            plan_build(&project_dir, &project, &options).unwrap_err(),
+            BinaryError::OutputIsSymlink(_)
+        ));
+
+        std::os::unix::fs::symlink(&outside, project_dir.join("linked-parent")).unwrap();
+        let mut options = default_options();
+        options.output = PathBuf::from("linked-parent/nested");
+        assert!(matches!(
+            plan_build(&project_dir, &project, &options).unwrap_err(),
+            BinaryError::OutputIsSymlink(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn clean_rejects_symlink_to_ancestor() {
         let dir = tempfile::tempdir().unwrap();
         let project_dir = dir.path().join("proj");
@@ -1896,7 +2266,10 @@ mod tests {
         options.output = PathBuf::from("escape");
         options.clean = true;
         let err = plan_build(&project_dir, &project, &options).unwrap_err();
-        assert!(matches!(err, BinaryError::UnsafeClean(_)));
+        assert!(matches!(
+            err,
+            BinaryError::OutputIsSymlink(_) | BinaryError::UnsafeClean(_)
+        ));
     }
 
     #[test]
@@ -1909,7 +2282,7 @@ mod tests {
         fs::write(project_dir.join(".git/config"), b"gitdir").unwrap();
         let project = crate::project::parse(&project_dir).unwrap();
 
-        for output in ["src", ".git"] {
+        for output in ["src", "SRC", ".git", ".GIT"] {
             let mut options = default_options();
             options.output = PathBuf::from(output);
             options.clean = true;
@@ -1989,7 +2362,7 @@ mod tests {
             options.clean = true;
             assert!(matches!(
                 plan_build(&project_dir, &project, &options).unwrap_err(),
-                BinaryError::UnsafeClean(_)
+                BinaryError::OutputIsSymlink(_) | BinaryError::UnsafeClean(_)
             ));
         }
     }
@@ -2085,35 +2458,101 @@ mod tests {
         let plan = plan_build(&project_dir, &project, &options).unwrap();
         // A stale directory must not satisfy a onefile artifact lookup.
         fs::create_dir_all(plan.output_dir.join(&plan.executable_name)).unwrap();
-        let err = locate_artifact(&plan).unwrap_err();
+        let baseline = ArtifactBaseline::capture(&plan);
+        let err = locate_artifact(&plan, &baseline).unwrap_err();
         assert!(matches!(err, BinaryError::MissingArtifact { .. }));
         fs::remove_dir_all(plan.output_dir.join(&plan.executable_name)).unwrap();
         fs::create_dir_all(&plan.output_dir).unwrap();
         fs::write(plan.output_dir.join(&plan.executable_name), b"ok").unwrap();
         assert_eq!(
-            locate_artifact(&plan).unwrap(),
+            locate_artifact(&plan, &baseline).unwrap(),
             plan.output_dir.join(&plan.executable_name)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_artifacts_and_directories_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        write_project(&project_dir, "symlink-proj", Some("1.0.0"));
+        fake_bundler(&project_dir.join(".venv"), Backend::PyInstaller);
+        let project = crate::project::parse(&project_dir).unwrap();
+        let mut options = default_options();
+        options.mode = Mode::Onefile;
+        let plan = plan_build(&project_dir, &project, &options).unwrap();
+        fs::create_dir_all(&plan.output_dir).unwrap();
+
+        let outside_file = dir.path().join("outside-binary");
+        fs::write(&outside_file, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside_file, plan.output_dir.join(&plan.executable_name))
+            .unwrap();
+        let baseline = ArtifactBaseline::capture(&plan);
+        assert!(matches!(
+            locate_artifact(&plan, &baseline).unwrap_err(),
+            BinaryError::MissingArtifact { .. }
+        ));
+
+        let scan = dir.path().join("scan");
+        let outside_dir = dir.path().join("outside-dir");
+        fs::create_dir_all(&scan).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("needle"), b"outside").unwrap();
+        let mut prefix = outside_file.parent().unwrap().join("outside-dir");
+        prefix.push("needle");
+        std::os::unix::fs::symlink(&prefix, scan.join("needle")).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, scan.join("linked-dir")).unwrap();
+        assert!(find_file_named(&scan, "needle").is_none());
+
+        // Normalization must replace a stale symlink without touching its target.
+        let output = dir.path().join("nuitka-out");
+        let victim = dir.path().join("victim-dir");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep"), b"keep").unwrap();
+        let target = output.join("demo-1.0.0");
+        fs::create_dir_all(&output).unwrap();
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+        let baseline = ArtifactBaseline::default();
+        let dist = output.join("main.dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("demo-1.0.0"), b"new").unwrap();
+        normalize_nuitka_onedir_output(
+            &output,
+            Path::new("/tmp/proj/src/main.py"),
+            "demo-1.0.0",
+            "demo-1.0.0",
+            &baseline,
+        )
+        .unwrap();
+        assert_eq!(fs::read(victim.join("keep")).unwrap(), b"keep");
+        assert_eq!(fs::read(target.join("demo-1.0.0")).unwrap(), b"new");
     }
 
     #[test]
     fn nuitka_onedir_output_is_normalized_to_artifact_name() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("out");
-        let dist = output.join("main.dist");
-        fs::create_dir_all(&dist).unwrap();
-        fs::write(dist.join("demo-1.0.0"), b"new-binary").unwrap();
-        // A stale directory with the artifact name must be replaced by the
-        // freshly produced Nuitka `.dist` output.
+        // A stale previous output with the expected executable must be
+        // replaced by the freshly produced Nuitka `.dist` output.
         let stale = output.join("demo-1.0.0");
         fs::create_dir_all(&stale).unwrap();
         fs::write(stale.join("stale.txt"), b"old").unwrap();
+        fs::write(stale.join("demo-1.0.0"), b"old-binary").unwrap();
+        let stale_stamp = file_stamp(&stale.join("demo-1.0.0")).unwrap();
+        let baseline = ArtifactBaseline {
+            files: HashMap::from([(stale.join("demo-1.0.0"), stale_stamp)]),
+        };
+        let dist = output.join("main.dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("demo-1.0.0"), b"new-binary").unwrap();
 
         normalize_nuitka_onedir_output(
             &output,
             Path::new("/tmp/proj/src/main.py"),
             "demo-1.0.0",
             "demo-1.0.0",
+            &baseline,
         )
         .unwrap();
 
@@ -2133,5 +2572,194 @@ mod tests {
             ),
             Some(normalized)
         );
+    }
+
+    #[test]
+    fn normalize_refuses_unrelated_existing_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out");
+        let target = output.join("demo-1.0.0");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("notes.txt"), b"important").unwrap();
+        let dist = output.join("main.dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("demo-1.0.0"), b"new").unwrap();
+
+        let err = normalize_nuitka_onedir_output(
+            &output,
+            Path::new("/tmp/proj/src/main.py"),
+            "demo-1.0.0",
+            "demo-1.0.0",
+            &ArtifactBaseline::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, BinaryError::ExistingOutputDir(_)), "{err}");
+        assert_eq!(fs::read(target.join("notes.txt")).unwrap(), b"important");
+        assert!(dist.is_dir());
+    }
+
+    #[test]
+    fn stale_artifacts_are_not_accepted_as_fresh_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("demo-1.0.0");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("demo-1.0.0"), b"stale").unwrap();
+        let baseline = ArtifactBaseline {
+            files: HashMap::from([(
+                output.join("demo-1.0.0"),
+                file_stamp(&output.join("demo-1.0.0")).unwrap(),
+            )]),
+        };
+        assert!(!baseline.is_fresh(&output.join("demo-1.0.0")));
+        fs::write(output.join("fresh"), b"new").unwrap();
+        assert!(baseline.is_fresh(&output.join("fresh")));
+
+        // A stale `.dist` directory is not normalized as fresh output.
+        let out_dir = dir.path().join("out");
+        let dist = out_dir.join("main.dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("demo-1.0.0"), b"stale").unwrap();
+        let baseline = ArtifactBaseline {
+            files: HashMap::from([(
+                dist.join("demo-1.0.0"),
+                file_stamp(&dist.join("demo-1.0.0")).unwrap(),
+            )]),
+        };
+        normalize_nuitka_onedir_output(
+            &out_dir,
+            Path::new("/tmp/proj/src/main.py"),
+            "demo-1.0.0",
+            "demo-1.0.0",
+            &baseline,
+        )
+        .unwrap();
+        assert!(dist.is_dir());
+        assert!(!out_dir.join("demo-1.0.0").exists());
+    }
+
+    #[test]
+    fn clean_requires_marker_and_rejects_unrelated_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        write_project(&project_dir, "clean-proj", Some("2.0.0"));
+        let project = crate::project::parse(&project_dir).unwrap();
+        let out = project_dir.join("dist/binaries");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("clean-proj-2.0.0.tar.gz"), b"old").unwrap();
+        let options = default_options();
+        let plan = plan_build(&project_dir, &project, &options).unwrap();
+        assert!(matches!(
+            clean_output_dir(&plan).unwrap_err(),
+            BinaryError::CleanMissingMarker { .. }
+        ));
+
+        fs::write(out.join(OUTPUT_MARKER), b"marker").unwrap();
+        fs::write(out.join("notes.txt"), b"user").unwrap();
+        assert!(matches!(
+            clean_output_dir(&plan).unwrap_err(),
+            BinaryError::CleanNotBuildOutput { .. }
+        ));
+        assert!(out.join("notes.txt").is_file());
+
+        // Interrupted Nuitka outputs named after the entry module are cleanable.
+        fs::remove_file(out.join("notes.txt")).unwrap();
+        fs::create_dir_all(out.join("main.dist")).unwrap();
+        fs::write(out.join("main.bin"), b"partial").unwrap();
+        let plan = plan_build(&project_dir, &project, &options).unwrap();
+        clean_output_dir(&plan).unwrap();
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn output_rejects_ancestor_and_protected_root_without_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        write_project(&project_dir, "output-proj", Some("1.0.0"));
+        let project = crate::project::parse(&project_dir).unwrap();
+
+        let mut options = default_options();
+        options.output = PathBuf::from("..");
+        assert!(matches!(
+            plan_build(&project_dir, &project, &options).unwrap_err(),
+            BinaryError::OutputIsProjectAncestor(_)
+        ));
+
+        let mut options = default_options();
+        options.output = std::env::temp_dir();
+        assert!(matches!(
+            plan_build(&project_dir, &project, &options).unwrap_err(),
+            BinaryError::OutputIsProjectAncestor(_) | BinaryError::UnsafeOutput(_)
+        ));
+
+        #[cfg(unix)]
+        {
+            for path in ["/usr", "/usr/local/pyspace-output-test"] {
+                let mut options = default_options();
+                options.output = PathBuf::from(path);
+                assert!(
+                    matches!(
+                        plan_build(&project_dir, &project, &options).unwrap_err(),
+                        BinaryError::UnsafeOutput(_)
+                    ),
+                    "{path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nuitka_onefile_prefers_fresh_bin_over_stale_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        write_project(&project_dir, "nuitka-one", Some("1.0.0"));
+        fake_bundler(&project_dir.join(".venv"), Backend::Nuitka);
+        let project = crate::project::parse(&project_dir).unwrap();
+        let mut options = default_options();
+        options.backend = Backend::Nuitka;
+        options.mode = Mode::Onefile;
+        let plan = plan_build(&project_dir, &project, &options).unwrap();
+        fs::create_dir_all(&plan.output_dir).unwrap();
+        fs::write(plan.output_dir.join(&plan.artifact_base), b"stale").unwrap();
+        let baseline = ArtifactBaseline::capture(&plan);
+        fs::write(
+            plan.output_dir.join(format!("{}.bin", plan.artifact_base)),
+            b"fresh",
+        )
+        .unwrap();
+        assert_eq!(
+            locate_artifact(&plan, &baseline).unwrap(),
+            plan.output_dir.join(format!("{}.bin", plan.artifact_base))
+        );
+    }
+
+    #[test]
+    fn fallback_directory_slug_trims_leading_punctuation() {
+        assert_eq!(sanitize_directory_slug("-proj"), "proj");
+        assert_eq!(sanitize_directory_slug(".proj"), "proj");
+        assert_eq!(sanitize_directory_slug("..."), "project");
+    }
+
+    #[test]
+    fn cc_override_supports_quoted_paths_and_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("compiler bin");
+        fs::create_dir_all(&bin).unwrap();
+        let cc = bin.join("my cc");
+        fs::write(&cc, b"#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&cc, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_var = OsString::from("");
+        let quoted = format!("\"{}\" --flag", cc.display());
+        assert_eq!(
+            find_c_compiler_in_path(&path_var, Some(OsStr::new(&quoted))),
+            Some(cc)
+        );
+        assert!(find_c_compiler_in_path(&path_var, Some(OsStr::new("missing-cc"))).is_none());
     }
 }

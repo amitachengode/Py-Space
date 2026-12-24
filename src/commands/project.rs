@@ -169,7 +169,7 @@ pub(crate) async fn remove(args: &cli::RemoveArgs) -> Result<()> {
     if args.dry_run {
         let p = project::load(&cwd)?;
         let target = pypi::normalize_name(&args.package);
-        let hits: Vec<&str> = p
+        let mut hits: Vec<&str> = p
             .project
             .dependencies
             .iter()
@@ -177,6 +177,15 @@ pub(crate) async fn remove(args: &cli::RemoveArgs) -> Result<()> {
             .chain(p.pyspace.dev_dependencies.iter().map(String::as_str))
             .filter(|s| project::requirement_name(s) == target)
             .collect();
+        for entries in p.dependency_groups.values() {
+            for entry in entries {
+                if let project::DependencyGroupEntry::Requirement(req) = entry
+                    && project::requirement_name(req) == target
+                {
+                    hits.push(req.as_str());
+                }
+            }
+        }
         if hits.is_empty() {
             println!("`{}` not found in manifest", args.package);
         } else {

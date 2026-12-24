@@ -48,8 +48,9 @@ gitignore = [              # extra patterns for the managed block
 - `optional-dependencies` are parsed and shown by `pyspace show`, but
   cannot currently be selected for install — use `[dependency-groups]` or
   legacy `dev-dependencies`.
-- `[tool.pyspace] python` is the preferred interpreter spec; it is
-  overridden by `PYSPACE_PYTHON` and `--python`.
+- `[tool.pyspace] python` is the project interpreter spec; `--python` on
+  the command line overrides it, and it takes precedence over
+  `PYSPACE_PYTHON` and `.python-version`.
 - `[tool.pyspace] index-url` overrides the package index for this project
   (precedence: `PYPI_INDEX_URL` env > this key > default PyPI).
 - `[tool.pyspace] cache-dir` overrides the global cache location for this
@@ -118,9 +119,12 @@ overrides it. Safe to edit or delete.
 
 ## `.venv/`
 
-The project virtualenv, created with `python -m venv --without-pip`.
-Contains no pip — pyspace installs wheels directly. `.venv/bin/python` is
-what `pyspace run` puts on `PATH`.
+The project virtualenv, created with `python -m venv --without-pip` for
+normal pyspace use (pyspace installs wheels directly, so pip is not needed).
+Standalone binary builds may bootstrap pip via `python -m ensurepip
+--upgrade` when they need to install a bundler and `uv` is unavailable; a
+venv created while `uv` is absent may also be created with pip. `.venv/bin`
+on Unix or `.venv\Scripts` on Windows is put on `PATH` by `pyspace run`.
 
 ## `.gitignore` managed block
 

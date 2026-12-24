@@ -32,7 +32,10 @@ pub async fn build_cmd(args: &BuildArgs) -> Result<()> {
     let want_sdist = args.sdist || !args.wheel;
     let want_wheel = args.wheel || !args.sdist;
 
-    let interpreter = interpreters::select_with(&root, args.python.as_deref())?;
+    let interpreter = interpreters::select_with(
+        &root,
+        args.python.as_deref().or(p.pyspace.python.as_deref()),
+    )?;
     let client = commands::project_client(&root, &p)?;
     let cache_root = commands::cache_root_for(&root, &p);
     let out_dir = args.out_dir.clone().unwrap_or_else(|| root.join("dist"));

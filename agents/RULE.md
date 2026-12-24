@@ -41,7 +41,7 @@ pyspace/                    # workspace root (this repo)
 │   ├── gitignore_registry.rs # remote per-package .gitignore rule registry + disk cache
 │   ├── publish.rs          # legacy index upload API client + artifact inspection
 │   ├── source.rs           # path/git dependency acquisition + metadata
-│   ├── commands/           # handlers: env.rs, gitignore_cmd.rs, misc.rs, package.rs, project.rs, python.rs
+│   ├── commands/           # handlers: env.rs, ephemeral.rs, gitignore_cmd.rs, misc.rs, package.rs, project.rs, python.rs
 │   ├── project/            # pyproject.toml parsing, discovery, manifest edits
 │   ├── python/             # mod.rs (discovery/selection) + install.rs (managed builds)
 │   ├── venv/               # virtualenv creation/management
@@ -137,7 +137,7 @@ pyspace/                    # workspace root (this repo)
 - Previously, prompts in `agents/prompts/` described a unit of work.
 - Once a prompt was fully implemented, it was marked done rather than deleting it — the history was useful context for future sessions.
 - **Now**: Feature status is tracked via checkboxes in `agents/FEATURES.md`. All 15 prompts (02–15, 17) are implemented; prompt 16 (workspaces) is excluded per user request.
-- The `agents/prompts/` and `agents/rules/` subdirectories have been consolidated into `agents/FEATURES.md`, `agents/INSTRUCTIONS.md`, and `agents/RULE.md`.
+- The former `agents/prompts/` and `agents/rules/` subdirectories have been consolidated into `agents/FEATURES.md`, `agents/INSTRUCTIONS.md`, and `agents/RULE.md`; no subdirectories remain under `agents/`.
 
 ### Documentation Maintenance
 - Update the **root `README.md`**, the relevant **`doc/*.md`** guide, and the **`## [Unreleased]`** section of `CHANGELOG.md` in the same commit as any user-facing code change:
@@ -175,7 +175,7 @@ Before creating any tag, bumping the `Cargo.toml` version, or writing a release 
 1. Run `git log <last-tag>..HEAD --oneline` (or inspect the full diff if no tag exists yet).
 2. Classify the range by highest-impact change: any `BREAKING CHANGE`/`!` → **Major**; else any `feat:` or newly added command/flag/config option → **Minor**; else `fix:`/bug fixes only → **Patch**.
 3. Refuse a patch bump if `feat:` commits or new user-facing capabilities exist since the last tag; flag the mismatch and propose the correct minor (or major) version instead.
-4. Update `CHANGELOG.md` (Keep a Changelog sections: `Added`, `Changed`, `Fixed`, `Removed`) for the exact version and date, and bump `Cargo.toml` in the same commit (see Documentation Maintenance).
+4. Update `CHANGELOG.md` (Keep a Changelog sections: `Added`, `Changed`, `Fixed`, `Removed`) for the exact version and date, and bump `Cargo.toml` in the same commit (see Documentation Maintenance); refresh `Cargo.lock` with Cargo (run `cargo check` without `--locked` after updating `Cargo.toml`, then confirm `--locked` checks pass) rather than editing the lockfile by hand.
 5. Verify `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --offline --locked` pass before creating an annotated tag: `git tag -a vX.Y.Z -m "..."`.
 
 #### Scope separation

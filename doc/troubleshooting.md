@@ -75,25 +75,46 @@ for you) and commit the updated `pyspace.lock`.
 - **Bundler not installed with `--no-auto-install`** — install the
   reported package (`pyinstaller` or `nuitka`) into `.venv`, or rerun
   without `--no-auto-install` so pyspace installs it via `uv pip install`
-  or `.venv/bin/python -m pip install`. Run with `--dry-run` to preview the
-  exact installer and bundler commands.
+  or `<venv-python> -m pip install` (`.venv/bin/python` on Unix,
+  `.venv\Scripts\python.exe` on Windows). When `uv` is unavailable and the
+  venv lacks pip, pyspace bootstraps it with `python -m ensurepip
+  --upgrade`. Run with `--dry-run` to preview the exact installer and
+  bundler commands.
 - **`no reachable C compiler found for Nuitka`** — install a C compiler
   (`gcc`/`build-essential` or `clang` on Linux, Xcode Command Line Tools
   with `xcode-select --install` on macOS, Visual Studio Build Tools/MSVC
-  on Windows), or point `CC` at a compiler executable.
+  on Windows), or point `CC` at a compiler executable. pyspace checks
+  `CC` first (quoted paths and flags are supported), then `cc`/`gcc`/`clang`
+  on Unix or `cl`/`gcc`/`clang`/`cc` on Windows. An explicit `CC` that does
+  not resolve to an executable is reported as an error; fix or unset it.
+- **`CC is set to ... but does not resolve to an executable C compiler`** —
+  the `CC` environment variable points at a missing or non-executable path,
+  or a command that is not on `PATH`. Correct the path (quoting values with
+  spaces) or unset `CC` to let pyspace use a default compiler.
 - **Nuitka fails on Linux with `requires 'patchelf'`** — Nuitka standalone
   and onefile builds on Linux also need `patchelf` on `PATH` (for example
   `apt install patchelf` or `dnf install patchelf`). Install it before
   rerunning the build.
 - **Artifact not found after the bundler exits** — check the streamed
   bundler output above the error. The entry point must exist (`--entry`
-  defaults to `src/main.py`), and the selected mode/backend must produce
-  its expected output in `--output` (`dist/binaries` by default).
+  defaults to `src/main.py`), and the selected mode/backend must produce a
+  fresh expected output in `--output` (`dist/binaries` by default). Stale
+  artifacts left over from an earlier build are ignored.
+- **`refusing to replace existing directory ... while normalizing Nuitka
+  output`** — Nuitka produced a `.dist` directory but `--output` already
+  contains a directory with the artifact name that does not look like a
+  previous binary output. Move or remove that directory, choose a different
+  `--output`, or rerun with `--clean`.
 - **Archive/checksum issues** — archives are generated in Rust as
   `<name>-<version>.tar.gz` (Unix) or `.zip` (Windows); `--checksum`
   writes `SHA256SUMS` beside them. Use `--clean` to remove stale output
-  first, and avoid pointing `--output --clean` at the project root or an
-  ancestor (pyspace refuses unsafe clean targets).
+  first. Output paths cannot traverse symlinks, be the project root or its
+  ancestors, be home/temp roots or their ancestors, or lie in protected
+  system trees (unless inside the project or temp directory). `--clean`
+  refuses the project root or its ancestors, system/home/temp roots and
+  protected system trees, project source/control directories, symlinks,
+  non-empty directories without the `.pyspace-binary-output` marker, and
+  directories containing unrecognized unrelated entries.
 
 ## `pyspace publish` fails
 
