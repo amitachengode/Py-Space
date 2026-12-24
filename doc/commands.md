@@ -334,17 +334,21 @@ Options:
   Windows containing the built executable or onedir folder.
 - `--checksum` — write `SHA256SUMS` for the archive (or executable when no
   archive was requested) in the output directory.
-- `--clean` — remove the output directory before building (refuses unsafe
-  roots such as the project root or its ancestors).
+- `--clean` — remove the previous binary output before building. Refuses
+  unsafe targets (the project root or its ancestors, home/temp/system
+  roots, project control/source directories, symlinks, or directories
+  containing unrelated files).
 - `--dry-run` — print the resolved entry point, artifact name, installer
   command (if the bundler is missing), and bundler command without
   creating a venv or running anything.
 
-Naming uses standard `[project]` metadata only — no `[tool.pyspace.binary]`
-section is needed. The base name is `<normalized-project>-<version>`
-(PEP 503 normalization, lowercase with `-`); if `version` is missing it
-falls back to `<directory-name>-0.0.0` with a warning. On Windows the
-executable gets an `.exe` suffix.
+Binary-only options require `--binary`, and `--binary` cannot be combined
+with `--sdist`, `--wheel`, or `--out-dir`. Naming uses standard `[project]`
+metadata only — no `[tool.pyspace.binary]` section is needed. The base name
+is `<normalized-project>-<version>` (PEP 503 normalization, lowercase with
+`-`; unsafe filename characters are replaced with `-`); if `version` is
+missing it falls back to `<directory-name>-0.0.0` with a warning. On
+Windows the executable gets an `.exe` suffix.
 
 The project `.venv` is created if absent. If the selected bundler is not
 installed, pyspace installs it into `.venv` with `uv pip install` when

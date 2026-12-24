@@ -1201,8 +1201,8 @@ fi
     std::fs::set_permissions(&bundler, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let out_dir = dir.path().join("dist/binaries");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    std::fs::write(out_dir.join("stale.txt"), "old").unwrap();
+    std::fs::create_dir_all(out_dir.join("fake-proj-1.9.0")).unwrap();
+    std::fs::write(out_dir.join("fake-proj-1.9.0/stale.txt"), "old").unwrap();
 
     let out = pyspace()
         .args(["build", "--binary", "--archive", "--checksum", "--clean"])
@@ -1216,7 +1216,7 @@ fi
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(!out_dir.join("stale.txt").exists());
+    assert!(!out_dir.join("fake-proj-1.9.0").exists());
     assert!(out_dir.join("fake-proj-2.0.0/fake-proj-2.0.0").is_file());
     let archive = out_dir.join("fake-proj-2.0.0.tar.gz");
     assert!(archive.is_file(), "missing archive {}", archive.display());
@@ -1308,4 +1308,109 @@ chmod +x "$out/main.dist/$name"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("nuitka-out/nuitka-fake-3.0.0"), "{stdout}");
+}
+
+#[test]
+fn build_binary_only_flags_require_binary_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "flag-proj", Some("1.0.0"));
+
+    for args in [
+        vec!["build", "--dry-run"],
+        vec!["build", "--entry", "src/other.py"],
+        vec!["build", "--backend", "nuitka"],
+        vec!["build", "--output", "out"],
+    ] {
+        let out = pyspace()
+            .args(&args)
+            .env("PYSPACE_NO_GITIGNORE", "1")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("require --binary"), "{args:?}: {stderr}");
+        assert!(!dir.path().join("dist").exists(), "{args:?}");
+    }
+}
+
+#[test]
+fn build_binary_rejects_legacy_build_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "conflict-proj", Some("1.0.0"));
+
+    for extra in [vec!["--sdist"], vec!["--wheel"], vec!["--out-dir", "dist"]] {
+        let mut args = vec!["build", "--binary", "--dry-run"];
+        args.extend(extra.iter().copied());
+        let out = pyspace()
+            .args(&args)
+            .env("PYSPACE_NO_GITIGNORE", "1")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("cannot be combined with --binary"),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn build_binary_clean_refuses_source_tree_and_preserves_files() {
+    let dir = tempfile::tempdir().unwrap();
+    write_binary_project(dir.path(), "clean-source", Some("1.0.0"));
+
+    let out = pyspace()
+        .args([
+            "build",
+            "--binary",
+            "--dry-run",
+            "--output",
+            "src",
+            "--clean",
+        ])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("refusing to clean"), "{stderr}");
+    assert!(dir.path().join("src/main.py").is_file());
+}
+
+#[test]
+fn build_binary_dry_run_sanitizes_manifest_path_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("pyproject.toml"),
+        "[project]\nname = \"../../Evil/Name\"\nversion = \"1.0/../../bad\"\ndependencies = []\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/main.py"), "print('hi')\n").unwrap();
+
+    let out = pyspace()
+        .args(["build", "--binary", "--dry-run"])
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let artifact = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("artifact: "))
+        .expect("artifact line");
+    assert!(artifact.starts_with("evil-name-"), "{artifact}");
+    assert!(
+        !artifact.contains('/') && !artifact.contains('\\'),
+        "{artifact}"
+    );
 }

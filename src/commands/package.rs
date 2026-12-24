@@ -12,6 +12,21 @@ pub async fn build_cmd(args: &BuildArgs) -> Result<()> {
     if args.binary {
         return binary_build_cmd(args);
     }
+    if args.entry.is_some()
+        || args.backend.is_some()
+        || args.mode.is_some()
+        || args.output.is_some()
+        || args.auto_install
+        || args.no_auto_install
+        || args.archive
+        || args.checksum
+        || args.clean
+        || args.dry_run
+    {
+        anyhow::bail!(
+            "binary build options (--entry, --backend, --mode, --output, --archive, --checksum, --clean, --dry-run, --auto-install/--no-auto-install) require --binary"
+        );
+    }
     let root = manifest::find_project_root(&std::env::current_dir()?)?;
     let p = manifest::parse(&root)?;
     let want_sdist = args.sdist || !args.wheel;
@@ -51,14 +66,20 @@ pub async fn build_cmd(args: &BuildArgs) -> Result<()> {
 
 /// Build a standalone executable with PyInstaller or Nuitka.
 fn binary_build_cmd(args: &BuildArgs) -> Result<()> {
+    if args.sdist || args.wheel || args.out_dir.is_some() {
+        anyhow::bail!("--sdist, --wheel, and --out-dir cannot be combined with --binary");
+    }
     let root = manifest::find_project_root(&std::env::current_dir()?)?;
     let p = manifest::parse(&root)?;
     let options = binary_builder::BinaryBuildOptions {
         entry: args.entry.clone(),
-        backend: args.backend,
-        mode: args.mode,
+        backend: args.backend.unwrap_or_default(),
+        mode: args.mode.unwrap_or_default(),
         auto_install: !args.no_auto_install,
-        output: args.output.clone(),
+        output: args
+            .output
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("dist/binaries")),
         archive: args.archive,
         checksum: args.checksum,
         clean: args.clean,

@@ -58,7 +58,7 @@ pyspace/                    # workspace root (this repo)
 │   ├── INSTRUCTIONS.md     # agent session rules and workflow
 │   └── RULE.md             # this file: conventions and workflow rules
 ├── tests/                  # CLI integration tests (clap + tempdirs)
-└── .github/workflows/      # ci.yml (fmt/clippy/offline tests), release.yml (tag-triggered binaries), binary-release.yml (cross-OS standalone binary smoke tests)
+└── .github/workflows/      # ci.yml (fmt/clippy/offline tests), release.yml (tag-triggered binaries)
 ```
 
 ### Guiding Principles

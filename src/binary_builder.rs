@@ -113,6 +113,12 @@ pub enum BinaryError {
     BundlerStillMissing { backend: Backend, path: PathBuf },
     #[error("entry point {0} does not exist — create it or pass --entry <path>")]
     MissingEntry(PathBuf),
+    #[error("output directory must not be empty")]
+    EmptyOutput,
+    #[error(
+        "output directory {0} is the project root — choose a subdirectory such as dist/binaries"
+    )]
+    OutputIsProjectRoot(PathBuf),
     #[error("failed to run bundler `{command}`: {source}")]
     BundlerSpawn {
         command: String,
@@ -124,6 +130,10 @@ pub enum BinaryError {
     MissingArtifact { backend: Backend, path: PathBuf },
     #[error("refusing to clean unsafe output directory `{0}`")]
     UnsafeClean(PathBuf),
+    #[error(
+        "refusing to clean `{path}`: it contains unrelated entry `{entry}` and is not a recognized pyspace binary output directory — remove it manually or choose a fresh --output"
+    )]
+    CleanNotBuildOutput { path: PathBuf, entry: String },
     #[error(
         "project virtualenv is missing its Python interpreter at {0} — run `pyspace venv --clear`"
     )]
@@ -194,6 +204,8 @@ pub struct BinaryPlan {
     pub entry: PathBuf,
     /// Base name `<normalized-project>-<version>` (without platform exe extension).
     pub artifact_base: String,
+    /// Prefix shared by artifacts from this project (used to validate --clean).
+    pub artifact_prefix: String,
     /// Final executable file name (adds `.exe` on Windows).
     pub executable_name: String,
     pub backend: Backend,
@@ -225,31 +237,58 @@ pub struct BinaryBuildResult {
     pub checksum_entries: Vec<(String, String)>,
 }
 
-/// Resolve the output base name from standard `[project]` metadata. If the
-/// version is missing, fall back to `<directory-name>-0.0.0` and return a
-/// warning to print.
-pub fn artifact_base_name(
-    project_name: &str,
-    version: Option<&str>,
-    root: &Path,
-) -> (String, Option<String>) {
-    let version = version.map(str::trim).filter(|v| !v.is_empty());
-    match version {
-        Some(version) => {
-            let norm = crate::pypi::normalize_name(project_name);
-            let norm = if norm.is_empty() {
-                directory_name(root)
-            } else {
-                norm
-            };
-            (format!("{norm}-{version}"), None)
+const OUTPUT_MARKER: &str = ".pyspace-binary-output";
+
+fn sanitize_project_slug(raw: &str) -> Option<String> {
+    let normalized = crate::pypi::normalize_name(raw);
+    let mut out = String::with_capacity(normalized.len());
+    let mut last_dash = false;
+    for ch in normalized.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
         }
-        None => {
-            let base = format!("{}-0.0.0", directory_name(root));
-            let warning =
-                format!("[project] version is missing; using fallback artifact name `{base}`");
-            (base, Some(warning))
+    }
+    let trimmed = out.trim_matches('-');
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn sanitize_version(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-' | '!') {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
         }
+    }
+    let trimmed = out.trim_matches(|ch: char| matches!(ch, '-' | '.' | '_' | ' '));
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn sanitize_directory_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-' | '!') {
+            out.push(ch);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches(['-', '.', ' ']);
+    if trimmed.is_empty() {
+        "project".to_string()
+    } else {
+        trimmed.to_string()
     }
 }
 
@@ -258,6 +297,40 @@ fn directory_name(root: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "project".to_string())
+}
+
+fn artifact_identity(
+    project_name: &str,
+    version: Option<&str>,
+    root: &Path,
+) -> (String, String, Option<String>) {
+    let directory = sanitize_directory_slug(&directory_name(root));
+    let project_slug = sanitize_project_slug(project_name)
+        .or_else(|| sanitize_project_slug(&directory))
+        .unwrap_or_else(|| "project".to_string());
+    match version.and_then(sanitize_version) {
+        Some(version) => (format!("{project_slug}-{version}"), project_slug, None),
+        None => {
+            let base = format!("{directory}-0.0.0");
+            let warning = format!(
+                "[project] version is missing or unusable; using fallback artifact name `{base}`"
+            );
+            (base, directory, Some(warning))
+        }
+    }
+}
+
+/// Resolve the output base name from standard `[project]` metadata. If the
+/// version is missing, fall back to `<directory-name>-0.0.0` and return a
+/// warning to print.
+#[cfg(test)]
+fn artifact_base_name(
+    project_name: &str,
+    version: Option<&str>,
+    root: &Path,
+) -> (String, Option<String>) {
+    let (base, _, warning) = artifact_identity(project_name, version, root);
+    (base, warning)
 }
 
 pub fn executable_file_name(base: &str, windows: bool) -> String {
@@ -515,10 +588,14 @@ fn bundler_command(input: &BundlerCommandArgs<'_>) -> CommandSpec {
                 Mode::Onedir => "--standalone",
                 Mode::Onefile => "--onefile",
             };
+            let mut output_dir_arg = OsString::from("--output-dir=");
+            output_dir_arg.push(input.output_dir.as_os_str());
+            let mut output_filename_arg = OsString::from("--output-filename=");
+            output_filename_arg.push(input.executable_name);
             vec![
                 OsString::from(mode_flag),
-                OsString::from(format!("--output-dir={}", input.output_dir.display())),
-                OsString::from(format!("--output-filename={}", input.executable_name)),
+                output_dir_arg,
+                output_filename_arg,
                 OsString::from("--assume-yes-for-downloads"),
                 OsString::from("--remove-output"),
                 input.entry.as_os_str().to_os_string(),
@@ -536,16 +613,22 @@ pub fn plan_build(
     project: &PyProject,
     options: &BinaryBuildOptions,
 ) -> Result<BinaryPlan, BinaryError> {
-    let (artifact_base, warning) = artifact_base_name(
+    let (artifact_base, artifact_prefix, warning) = artifact_identity(
         &project.project.name,
         project.project.version.as_deref(),
         root,
     );
     let executable_name = executable_file_name(&artifact_base, cfg!(windows));
     let entry = resolve_entry(root, options.entry.as_deref());
+    if options.output.as_os_str().is_empty() {
+        return Err(BinaryError::EmptyOutput);
+    }
     let output_dir = absolutize(root, &options.output);
+    if !options.clean && canonical_or_normalized(&output_dir) == canonical_or_normalized(root) {
+        return Err(BinaryError::OutputIsProjectRoot(output_dir));
+    }
     if options.clean {
-        validate_clean_target(root, &output_dir)?;
+        validate_clean_target(root, &output_dir, &artifact_base, &artifact_prefix)?;
     }
     let work_dir = output_dir.join(".pyspace-work");
     let spec_dir = output_dir.join(".pyspace-spec");
@@ -553,7 +636,7 @@ pub fn plan_build(
     let venv_root = crate::venv::venv_path(root);
     let venv_python = venv_python_path(&venv_root);
     let bundler_path = bundler_executable_path(&venv_root, options.backend);
-    let bundler_present = bundler_path.is_file();
+    let bundler_present = is_executable_file(&bundler_path);
 
     if options.backend == Backend::Nuitka {
         verify_c_compiler()?;
@@ -605,6 +688,7 @@ pub fn plan_build(
         root: root.to_path_buf(),
         entry,
         artifact_base,
+        artifact_prefix,
         executable_name,
         backend: options.backend,
         mode: options.mode,
@@ -696,7 +780,7 @@ fn create_venv_if_missing(plan: &BinaryPlan) -> Result<(), BinaryError> {
             status: status.to_string(),
         });
     }
-    if !plan.venv_python.exists() {
+    if !is_executable_file(&plan.venv_python) {
         return Err(BinaryError::MissingVenvPython(plan.venv_python.clone()));
     }
     Ok(())
@@ -734,35 +818,230 @@ fn ensure_venv_pip(plan: &BinaryPlan) -> Result<(), BinaryError> {
     Ok(())
 }
 
-fn canonical_or_normalized(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| lexical_normalize(path))
+fn simplify_canonical_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
-fn validate_clean_target(root: &Path, dir: &Path) -> Result<(), BinaryError> {
-    let dir = canonical_or_normalized(dir);
-    let root = canonical_or_normalized(root);
+fn canonical_or_normalized(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let lexical = lexical_normalize(&absolute);
+    let mut current = lexical.as_path();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = std::fs::canonicalize(current) {
+            let mut resolved = simplify_canonical_path(canonical);
+            for component in tail.iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        let Some(name) = current.file_name() else {
+            return simplify_canonical_path(lexical);
+        };
+        let Some(parent) = current.parent() else {
+            return simplify_canonical_path(lexical);
+        };
+        tail.push(name.to_os_string());
+        current = parent;
+    }
+}
+
+fn path_has_prefix(path: &Path, prefix: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let path = path.to_string_lossy().to_lowercase();
+        let prefix = prefix
+            .to_string_lossy()
+            .to_lowercase()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        if prefix.is_empty() {
+            return true;
+        }
+        path == prefix
+            || path
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| rest.starts_with('\\') || rest.starts_with('/'))
+    }
+    #[cfg(not(windows))]
+    {
+        path == prefix || path.starts_with(prefix)
+    }
+}
+
+fn protected_clean_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    #[cfg(unix)]
+    {
+        for path in [
+            "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/opt", "/proc", "/root",
+            "/run", "/sbin", "/srv", "/sys", "/usr", "/var", "/Users",
+        ] {
+            roots.push(PathBuf::from(path));
+        }
+    }
+    #[cfg(windows)]
+    {
+        for var in [
+            "SystemRoot",
+            "windir",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+        ] {
+            if let Some(path) = std::env::var_os(var) {
+                roots.push(PathBuf::from(path));
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            && let Some(parent) = home.parent()
+        {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    roots
+        .into_iter()
+        .map(|path| canonical_or_normalized(&path))
+        .collect()
+}
+
+fn clean_entry_allowed(name: &str, artifact_base: &str, artifact_prefix: &str) -> bool {
+    if matches!(
+        name,
+        OUTPUT_MARKER | "SHA256SUMS" | ".pyspace-work" | ".pyspace-spec"
+    ) {
+        return true;
+    }
+    if name == artifact_base
+        || name
+            .strip_prefix(artifact_base)
+            .is_some_and(|rest| rest.starts_with('.'))
+    {
+        return true;
+    }
+    // Older outputs from another project version are recognized when the
+    // version component begins with a digit (PEP 440 versions do); anything
+    // else is treated as unrelated user data.
+    name.strip_prefix(artifact_prefix)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|version| version.chars().next().is_some_and(|c| c.is_ascii_digit()))
+}
+
+fn validate_clean_content(
+    dir: &Path,
+    artifact_base: &str,
+    artifact_prefix: &str,
+) -> Result<(), BinaryError> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !clean_entry_allowed(&name, artifact_base, artifact_prefix) {
+            return Err(BinaryError::CleanNotBuildOutput {
+                path: dir.to_path_buf(),
+                entry: name.into_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_clean_target(
+    root: &Path,
+    dir: &Path,
+    artifact_base: &str,
+    artifact_prefix: &str,
+) -> Result<(), BinaryError> {
+    let dir_c = canonical_or_normalized(dir);
+    let root_c = canonical_or_normalized(root);
     let cwd = std::env::current_dir()
         .ok()
         .map(|p| canonical_or_normalized(&p));
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .map(|p| canonical_or_normalized(&p));
-    let unsafe_target = dir == root
-        || root.starts_with(&dir)
-        || cwd.as_ref().is_some_and(|c| c.starts_with(&dir))
-        || home
-            .as_ref()
-            .is_some_and(|h| &dir == h || h.starts_with(&dir))
-        || dir.parent().is_none()
-        || dir.as_os_str().is_empty();
+    let temp = canonical_or_normalized(&std::env::temp_dir());
+    let unsafe_target = path_has_prefix(&root_c, &dir_c)
+        || cwd.as_ref().is_some_and(|c| path_has_prefix(c, &dir_c))
+        || home.as_ref().is_some_and(|h| path_has_prefix(h, &dir_c))
+        || path_has_prefix(&temp, &dir_c)
+        || dir_c.parent().is_none()
+        || dir_c.as_os_str().is_empty();
     if unsafe_target {
-        return Err(BinaryError::UnsafeClean(dir));
+        return Err(BinaryError::UnsafeClean(dir_c));
+    }
+
+    if let Ok(relative) = dir_c.strip_prefix(&root_c) {
+        let components: Vec<_> = relative
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(name) => Some(name),
+                _ => None,
+            })
+            .collect();
+        let control_dir = components.iter().any(|name| {
+            [".git", ".hg", ".svn", ".venv", ".pyspace"]
+                .iter()
+                .any(|protected| *name == *protected)
+        });
+        let source_dir = components.first().is_some_and(|name| {
+            ["src", "tests", "test", "doc", "docs", ".github", ".gitlab"]
+                .iter()
+                .any(|protected| **name == **protected)
+        });
+        if control_dir || source_dir {
+            return Err(BinaryError::UnsafeClean(dir_c));
+        }
+    }
+
+    let inside_temp = path_has_prefix(&dir_c, &temp) && dir_c != temp;
+    if !path_has_prefix(&dir_c, &root_c) && !inside_temp {
+        let protected = protected_clean_roots();
+        if protected
+            .iter()
+            .any(|protected| path_has_prefix(&dir_c, protected))
+        {
+            return Err(BinaryError::UnsafeClean(dir_c));
+        }
+    }
+
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(BinaryError::UnsafeClean(dir_c));
+            }
+            validate_clean_content(&dir_c, artifact_base, artifact_prefix)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
 
 fn clean_output_dir(plan: &BinaryPlan) -> Result<(), BinaryError> {
-    validate_clean_target(&plan.root, &plan.output_dir)?;
+    validate_clean_target(
+        &plan.root,
+        &plan.output_dir,
+        &plan.artifact_base,
+        &plan.artifact_prefix,
+    )?;
     let dir = &plan.output_dir;
     if dir.exists() {
         if dir.is_dir() {
@@ -791,8 +1070,11 @@ pub fn execute_build(plan: &BinaryPlan) -> Result<BinaryBuildResult, BinaryError
         return Err(BinaryError::MissingEntry(plan.entry.clone()));
     }
     create_venv_if_missing(plan)?;
+    if !is_executable_file(&plan.venv_python) {
+        return Err(BinaryError::MissingVenvPython(plan.venv_python.clone()));
+    }
 
-    if !plan.bundler_present || !plan.bundler_path.is_file() {
+    if !plan.bundler_present || !is_executable_file(&plan.bundler_path) {
         let installer = plan
             .installer
             .clone()
@@ -818,7 +1100,7 @@ pub fn execute_build(plan: &BinaryPlan) -> Result<BinaryBuildResult, BinaryError
                 backend: plan.backend,
             });
         }
-        if !plan.bundler_path.is_file() {
+        if !is_executable_file(&plan.bundler_path) {
             return Err(BinaryError::BundlerStillMissing {
                 backend: plan.backend,
                 path: plan.bundler_path.clone(),
@@ -832,6 +1114,10 @@ pub fn execute_build(plan: &BinaryPlan) -> Result<BinaryBuildResult, BinaryError
     std::fs::create_dir_all(&plan.output_dir)?;
     std::fs::create_dir_all(&plan.work_dir)?;
     std::fs::create_dir_all(&plan.spec_dir)?;
+    write_file_replacing(
+        &plan.output_dir.join(OUTPUT_MARKER),
+        b"managed by pyspace build --binary\n",
+    )?;
 
     let command_text = plan.bundler_command.display();
     let status =
@@ -982,18 +1268,14 @@ fn locate_artifact(plan: &BinaryPlan) -> Result<PathBuf, BinaryError> {
         Backend::PyInstaller => match plan.mode {
             Mode::Onedir => {
                 let dir = plan.output_dir.join(&plan.artifact_base);
-                if dir.exists() {
+                if dir.is_dir() {
                     return Ok(dir);
-                }
-                let file = plan.output_dir.join(&plan.executable_name);
-                if file.exists() {
-                    return Ok(file);
                 }
                 Err(missing(dir))
             }
             Mode::Onefile => {
                 let file = plan.output_dir.join(&plan.executable_name);
-                if file.exists() {
+                if file.is_file() {
                     return Ok(file);
                 }
                 Err(missing(file))
@@ -1037,7 +1319,11 @@ fn locate_artifact(plan: &BinaryPlan) -> Result<PathBuf, BinaryError> {
                 candidates.push(dir);
             }
             for candidate in &candidates {
-                if candidate.exists() {
+                let matched = match plan.mode {
+                    Mode::Onedir => candidate.is_dir(),
+                    Mode::Onefile => candidate.is_file(),
+                };
+                if matched {
                     return Ok(candidate.clone());
                 }
             }
@@ -1078,10 +1364,16 @@ fn find_file_named(dir: &Path, name: &str) -> Option<PathBuf> {
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file() && entry.file_name() == OsStr::new(name) {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if (file_type.is_file() || file_type.is_symlink())
+            && path.is_file()
+            && entry.file_name() == OsStr::new(name)
+        {
             return Some(path);
         }
-        if path.is_dir() {
+        if file_type.is_dir() {
             subdirs.push(path);
         }
     }
@@ -1089,6 +1381,29 @@ fn find_file_named(dir: &Path, name: &str) -> Option<PathBuf> {
     subdirs
         .into_iter()
         .find_map(|sub| find_file_named(&sub, name))
+}
+
+fn remove_existing_non_dir(path: &Path) -> Result<(), BinaryError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_dir() {
+                return Err(BinaryError::Archive(format!(
+                    "refusing to overwrite directory `{}`",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn write_file_replacing(path: &Path, bytes: &[u8]) -> Result<(), BinaryError> {
+    remove_existing_non_dir(path)?;
+    std::fs::write(path, bytes)?;
+    Ok(())
 }
 
 fn create_archive(
@@ -1099,9 +1414,7 @@ fn create_archive(
 ) -> Result<PathBuf, BinaryError> {
     let ext = archive_extension(use_zip);
     let dest = output_dir.join(format!("{base}.{ext}"));
-    if dest.exists() {
-        std::fs::remove_file(&dest)?;
-    }
+    remove_existing_non_dir(&dest)?;
     if use_zip {
         write_zip_archive(artifact, &dest)?;
     } else {
@@ -1114,6 +1427,7 @@ fn write_tar_gz_archive(artifact: &Path, dest: &Path) -> Result<(), BinaryError>
     let file = std::fs::File::create(dest)?;
     let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut builder = tar::Builder::new(encoder);
+    builder.follow_symlinks(false);
     let root_name = artifact.file_name().ok_or_else(|| {
         BinaryError::Archive(format!("artifact {} has no file name", artifact.display()))
     })?;
@@ -1175,14 +1489,25 @@ fn add_zip_dir(
         let name = entry.file_name();
         let next_rel = rel.join(&name);
         let mut archive_name = format!("{root}/{}", next_rel.to_string_lossy().replace('\\', "/"));
-        if path.is_dir() {
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
             archive_name.push('/');
             writer.add_directory(archive_name, options)?;
             add_zip_dir(writer, &path, &next_rel, root, options)?;
-        } else {
+        } else if file_type.is_file() {
             writer.start_file(archive_name, options)?;
             let mut f = std::fs::File::open(&path)?;
             std::io::copy(&mut f, writer)?;
+        } else if file_type.is_symlink() {
+            return Err(BinaryError::Archive(format!(
+                "cannot archive symbolic link `{}` in zip output",
+                path.display()
+            )));
+        } else {
+            return Err(BinaryError::Archive(format!(
+                "cannot archive special file `{}` in zip output",
+                path.display()
+            )));
         }
     }
     Ok(())
@@ -1230,7 +1555,7 @@ fn write_checksum_file(
         body.push_str(&format!("{hash}  {name}\n"));
     }
     let path = output_dir.join("SHA256SUMS");
-    std::fs::write(&path, body)?;
+    write_file_replacing(&path, body.as_bytes())?;
     Ok((path, entries))
 }
 
@@ -1299,6 +1624,59 @@ mod tests {
     }
 
     #[test]
+    fn artifact_names_cannot_escape_output_directory() {
+        let (base, prefix, warning) = artifact_identity(
+            "../../Evil/Name",
+            Some("1.0/../../bad\ninject"),
+            Path::new("/tmp/proj"),
+        );
+        assert_eq!(prefix, "evil-name");
+        assert!(warning.is_none());
+        assert!(!base.contains('/'), "{base}");
+        assert!(!base.contains('\\'), "{base}");
+        assert!(!base.contains('\n'), "{base}");
+        assert!(base.starts_with("evil-name-"), "{base}");
+        assert_eq!(
+            Path::new(&base).components().count(),
+            1,
+            "artifact must be one path component: {base}"
+        );
+
+        let (fallback, fallback_prefix, warning) =
+            artifact_identity("Project", None, Path::new("/tmp/weird dir\n"));
+        assert!(warning.is_some());
+        assert_eq!(fallback_prefix, "weird-dir");
+        assert_eq!(fallback, "weird-dir-0.0.0");
+    }
+
+    #[test]
+    fn output_must_be_nonempty_and_not_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        write_project(dir.path(), "output-proj", Some("1.0.0"));
+        let project = crate::project::parse(dir.path()).unwrap();
+
+        let mut options = default_options();
+        options.output = PathBuf::new();
+        assert!(matches!(
+            plan_build(dir.path(), &project, &options).unwrap_err(),
+            BinaryError::EmptyOutput
+        ));
+
+        let mut options = default_options();
+        options.output = PathBuf::from(".");
+        assert!(matches!(
+            plan_build(dir.path(), &project, &options).unwrap_err(),
+            BinaryError::OutputIsProjectRoot(_)
+        ));
+
+        options.clean = true;
+        assert!(matches!(
+            plan_build(dir.path(), &project, &options).unwrap_err(),
+            BinaryError::UnsafeClean(_)
+        ));
+    }
+
+    #[test]
     fn windows_executable_gets_exe_suffix() {
         assert_eq!(executable_file_name("app-1.0", false), "app-1.0");
         assert_eq!(executable_file_name("app-1.0", true), "app-1.0.exe");
@@ -1352,6 +1730,33 @@ mod tests {
             assert!(installer.contains("pip install"), "{installer}");
             assert!(installer.contains("pyinstaller"), "{installer}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nuitka_path_arguments_preserve_non_utf8_paths() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let output = PathBuf::from(OsString::from_vec(vec![b'o', b'u', b't', 0xff]));
+        let spec = bundler_command(&BundlerCommandArgs {
+            backend: Backend::Nuitka,
+            mode: Mode::Onedir,
+            artifact_base: "demo-1.0.0",
+            executable_name: "demo-1.0.0",
+            entry: Path::new("/tmp/proj/src/main.py"),
+            output_dir: &output,
+            work_dir: Path::new("/tmp/work"),
+            spec_dir: Path::new("/tmp/spec"),
+            bundler_path: Path::new("/tmp/nuitka"),
+        });
+        let output_arg = spec
+            .args
+            .iter()
+            .find(|arg| arg.to_string_lossy().starts_with("--output-dir="))
+            .unwrap();
+        let mut prefix = OsString::from("--output-dir=");
+        prefix.push(&output);
+        assert_eq!(output_arg, &prefix);
     }
 
     #[test]
@@ -1492,6 +1897,203 @@ mod tests {
         options.clean = true;
         let err = plan_build(&project_dir, &project, &options).unwrap_err();
         assert!(matches!(err, BinaryError::UnsafeClean(_)));
+    }
+
+    #[test]
+    fn clean_refuses_unrelated_project_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        write_project(&project_dir, "clean-proj", Some("1.0.0"));
+        fs::create_dir_all(project_dir.join(".git")).unwrap();
+        fs::write(project_dir.join(".git/config"), b"gitdir").unwrap();
+        let project = crate::project::parse(&project_dir).unwrap();
+
+        for output in ["src", ".git"] {
+            let mut options = default_options();
+            options.output = PathBuf::from(output);
+            options.clean = true;
+            let err = plan_build(&project_dir, &project, &options).unwrap_err();
+            assert!(
+                matches!(err, BinaryError::UnsafeClean(_)),
+                "{output}: {err}"
+            );
+        }
+        assert!(project_dir.join("src/main.py").is_file());
+        assert!(project_dir.join(".git/config").is_file());
+
+        // Even an empty conventional source directory is protected.
+        fs::remove_file(project_dir.join("src/main.py")).unwrap();
+        let mut options = default_options();
+        options.output = PathBuf::from("src");
+        options.clean = true;
+        assert!(matches!(
+            plan_build(&project_dir, &project, &options).unwrap_err(),
+            BinaryError::UnsafeClean(_)
+        ));
+    }
+
+    #[test]
+    fn clean_accepts_recognized_previous_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        write_project(&project_dir, "Clean_Proj", Some("2.0.0"));
+        let out = project_dir.join("dist/binaries");
+        fs::create_dir_all(out.join("clean-proj-1.0.0")).unwrap();
+        fs::write(out.join("clean-proj-1.0.0/app"), b"old").unwrap();
+        fs::write(out.join("clean-proj-1.0.0.tar.gz"), b"old").unwrap();
+        fs::write(out.join("SHA256SUMS"), b"old").unwrap();
+        fs::write(out.join(OUTPUT_MARKER), b"marker").unwrap();
+        fs::create_dir_all(out.join(".pyspace-work")).unwrap();
+        let project = crate::project::parse(&project_dir).unwrap();
+
+        let mut options = default_options();
+        options.clean = true;
+        let plan = plan_build(&project_dir, &project, &options).unwrap();
+        assert_eq!(plan.artifact_prefix, "clean-proj");
+        clean_output_dir(&plan).unwrap();
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn clean_refuses_temp_root_and_system_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        write_project(&project_dir, "clean-proj", Some("1.0.0"));
+        let project = crate::project::parse(&project_dir).unwrap();
+
+        let mut options = default_options();
+        options.output = std::env::temp_dir();
+        options.clean = true;
+        assert!(matches!(
+            plan_build(&project_dir, &project, &options).unwrap_err(),
+            BinaryError::UnsafeClean(_)
+        ));
+
+        #[cfg(unix)]
+        {
+            let mut options = default_options();
+            options.output = PathBuf::from("/usr");
+            options.clean = true;
+            assert!(matches!(
+                plan_build(&project_dir, &project, &options).unwrap_err(),
+                BinaryError::UnsafeClean(_)
+            ));
+
+            let link = project_dir.join("escape");
+            std::os::unix::fs::symlink("/usr", &link).unwrap();
+            let mut options = default_options();
+            options.output = PathBuf::from("escape/pyspace-audit-nonexistent");
+            options.clean = true;
+            assert!(matches!(
+                plan_build(&project_dir, &project, &options).unwrap_err(),
+                BinaryError::UnsafeClean(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn execute_rejects_existing_venv_without_python() {
+        let dir = tempfile::tempdir().unwrap();
+        write_project(dir.path(), "broken-venv", Some("1.0.0"));
+        let venv = dir.path().join(".venv");
+        fs::create_dir_all(&venv).unwrap();
+        fs::write(venv.join("pyvenv.cfg"), b"home = /usr/bin\n").unwrap();
+        let project = crate::project::parse(dir.path()).unwrap();
+        let mut options = default_options();
+        options.dry_run = false;
+        let plan = plan_build(dir.path(), &project, &options).unwrap();
+        let err = execute_build(&plan).unwrap_err();
+        assert!(matches!(err, BinaryError::MissingVenvPython(_)), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_archive_preserves_symlinks_without_following_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("app-1.0");
+        fs::create_dir_all(&artifact).unwrap();
+        fs::write(artifact.join("app-1.0"), b"binary").unwrap();
+        let outside = dir.path().join("secret");
+        fs::write(&outside, b"do-not-archive").unwrap();
+        std::os::unix::fs::symlink(&outside, artifact.join("secret-link")).unwrap();
+
+        let tar_path = create_archive(&artifact, dir.path(), "app-1.0", false).unwrap();
+        let file = fs::File::open(&tar_path).unwrap();
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+        let mut found_link = false;
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().into_owned();
+            if path == Path::new("app-1.0/secret-link") {
+                found_link = true;
+                assert!(entry.header().entry_type().is_symlink(), "{path:?}");
+                let mut contents = Vec::new();
+                entry.read_to_end(&mut contents).unwrap();
+                assert!(contents.is_empty(), "symlink target was followed");
+            }
+        }
+        assert!(found_link);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_and_checksum_replace_symlinks_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let artifact = dir.path().join("app-1.0");
+        fs::create_dir_all(&artifact).unwrap();
+        fs::write(artifact.join("app-1.0"), b"binary").unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        let archive_link = dir.path().join("app-1.0.tar.gz");
+        std::os::unix::fs::symlink(&victim, &archive_link).unwrap();
+        let tar_path = create_archive(&artifact, dir.path(), "app-1.0", false).unwrap();
+        assert_eq!(tar_path, archive_link);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(
+            !fs::symlink_metadata(&tar_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let checksum_link = dir.path().join("SHA256SUMS");
+        std::os::unix::fs::symlink(&victim, &checksum_link).unwrap();
+        write_checksum_file(dir.path(), &[tar_path]).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(
+            !fs::symlink_metadata(&checksum_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn locate_artifact_requires_expected_file_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        fs::create_dir_all(&project_dir).unwrap();
+        write_project(&project_dir, "type-proj", Some("1.0.0"));
+        fake_bundler(&project_dir.join(".venv"), Backend::PyInstaller);
+        let project = crate::project::parse(&project_dir).unwrap();
+        let mut options = default_options();
+        options.mode = Mode::Onefile;
+        let plan = plan_build(&project_dir, &project, &options).unwrap();
+        // A stale directory must not satisfy a onefile artifact lookup.
+        fs::create_dir_all(plan.output_dir.join(&plan.executable_name)).unwrap();
+        let err = locate_artifact(&plan).unwrap_err();
+        assert!(matches!(err, BinaryError::MissingArtifact { .. }));
+        fs::remove_dir_all(plan.output_dir.join(&plan.executable_name)).unwrap();
+        fs::create_dir_all(&plan.output_dir).unwrap();
+        fs::write(plan.output_dir.join(&plan.executable_name), b"ok").unwrap();
+        assert_eq!(
+            locate_artifact(&plan).unwrap(),
+            plan.output_dir.join(&plan.executable_name)
+        );
     }
 
     #[test]

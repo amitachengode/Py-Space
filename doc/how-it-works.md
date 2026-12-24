@@ -199,9 +199,9 @@ PyInstaller receives `--name`, `--onedir`/`--onefile`, `--distpath`,
 under the output directory); Nuitka receives
 `--standalone`/`--onefile`, `--output-dir`, and `--output-filename`.
 Nuitka's standalone `<entry-stem>.dist` directory is normalized to the
-artifact base name after a successful build. `--clean` removes the output
-directory first (refusing unsafe targets before creating a venv or
-installing anything).
+artifact base name after a successful build. `--clean` removes the previous
+pyspace binary output first (refusing unsafe targets and directories with
+unrelated files before creating a venv or installing anything).
 Archiving and SHA-256 checksums are implemented in Rust: `--archive`
 creates `<base>.tar.gz` on Unix or `<base>.zip` on Windows in the output
 directory, and `--checksum` writes `SHA256SUMS` covering the archive (or

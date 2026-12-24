@@ -283,21 +283,21 @@ pub struct BuildArgs {
     /// Entry point script for --binary (default: src/main.py)
     #[arg(long, alias = "entry-point", value_name = "PATH")]
     pub entry: Option<std::path::PathBuf>,
-    /// Bundler backend for --binary
-    #[arg(long, value_enum, default_value_t = crate::binary_builder::Backend::PyInstaller)]
-    pub backend: crate::binary_builder::Backend,
+    /// Bundler backend for --binary (default: pyinstaller)
+    #[arg(long, value_enum)]
+    pub backend: Option<crate::binary_builder::Backend>,
     /// Install the selected bundler into .venv when missing (default)
     #[arg(long, overrides_with = "no_auto_install")]
     pub auto_install: bool,
     /// Fail if the selected bundler is not already installed in .venv
     #[arg(long, overrides_with = "auto_install")]
     pub no_auto_install: bool,
-    /// Build mode for --binary: onedir or onefile
-    #[arg(long, value_enum, default_value_t = crate::binary_builder::Mode::Onedir)]
-    pub mode: crate::binary_builder::Mode,
+    /// Build mode for --binary: onedir or onefile (default: onedir)
+    #[arg(long, value_enum)]
+    pub mode: Option<crate::binary_builder::Mode>,
     /// Output directory for --binary artifacts (default: dist/binaries)
-    #[arg(long, default_value = "dist/binaries")]
-    pub output: std::path::PathBuf,
+    #[arg(long)]
+    pub output: Option<std::path::PathBuf>,
     /// Package the built binary as .tar.gz (Unix) or .zip (Windows)
     #[arg(long)]
     pub archive: bool,

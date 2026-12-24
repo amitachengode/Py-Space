@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Hardened `pyspace build --binary`: sanitize path separators and unsafe
+  characters from manifest metadata before naming artifacts, validate an
+  existing `.venv` interpreter and executable bundler before running them,
+  preserve non-UTF-8 paths in Nuitka arguments, require the expected
+  artifact file type, and refuse symlink-following archive/checksum writes
+- `--clean` now refuses system, home, and temp roots, project control or
+  source directories, symlink targets, and directories containing unrelated
+  files; pyspace marks its binary output directory and recognizes previous
+  pyspace binary outputs
+- Binary-only build flags (including `--dry-run`) now require `--binary`,
+  and `--binary` rejects incompatible `--sdist`, `--wheel`, and `--out-dir`
+  flags instead of silently ignoring them
+
+### Removed
+
+- Removed the redundant `.github/workflows/binary-release.yml` workflow;
+  `.github/workflows/release.yml` is the single tag-triggered binary
+  release workflow
+
 ## [0.4.0] - 2026-12-24
 
 ### Added
