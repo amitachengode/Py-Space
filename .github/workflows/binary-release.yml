@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to publish standalone archives to (e.g. v0.4.0)
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -27,6 +32,11 @@ jobs:
 
       - name: Build pyspace
         run: cargo build --release --locked
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -208,7 +218,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
     needs: build-binary
     runs-on: ubuntu-latest
     steps:
@@ -219,9 +229,10 @@ jobs:
       - name: Publish archives and checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
+          tag="${RELEASE_TAG:-$GITHUB_REF_NAME}"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" --title "pyspace $tag" --generate-notes || true
           fi
