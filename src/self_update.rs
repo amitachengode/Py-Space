@@ -17,6 +17,10 @@ pub const REPO_OWNER: &str = "amitachengode";
 pub const REPO_NAME: &str = "Py-Space";
 pub const DEFAULT_UPDATE_TTL: Duration = Duration::from_secs(5 * 60);
 const USER_AGENT: &str = concat!("pyspace/", env!("CARGO_PKG_VERSION"));
+const MAX_API_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: u64 = 1024 * 1024;
 
 /// Release channel considered by `pyspace self update`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -54,6 +58,11 @@ pub enum UpdateError {
     UnsupportedPlatform { os: String, arch: String },
     #[error("invalid target triple `{0}`")]
     InvalidTarget(String),
+    #[error(
+        "--target is only supported with --check or --dry-run; \
+         refusing to install a release asset for a potentially different platform"
+    )]
+    TargetOverrideApply,
     #[error("could not determine the current pyspace executable: {0}")]
     CurrentExe(String),
     #[error(
@@ -101,6 +110,8 @@ pub enum UpdateError {
     DownloadStatus { url: String, status: u16 },
     #[error("download failed for {url}: {source}")]
     Download { url: String, source: reqwest::Error },
+    #[error("response from {url} exceeded the size limit of {limit} bytes")]
+    ResponseTooLarge { url: String, limit: u64 },
     #[error("archive extraction failed: {0}")]
     Extract(String),
     #[error("could not locate `{entry}` in archive `{archive}`")]
@@ -210,6 +221,9 @@ impl ManagedSource {
 /// Entry point used by the CLI handler.
 pub async fn run(opts: UpdateOptions) -> Result<(), UpdateError> {
     let target = resolve_target(opts.target.as_deref())?;
+    if opts.target.is_some() && !opts.check && !opts.dry_run {
+        return Err(UpdateError::TargetOverrideApply);
+    }
     let current_version_text = env!("CARGO_PKG_VERSION").to_string();
     let current_version =
         Version::parse(&current_version_text).map_err(|e| UpdateError::InvalidCurrentVersion {
@@ -322,14 +336,12 @@ pub async fn run(opts: UpdateOptions) -> Result<(), UpdateError> {
 
     let staging = StagingDir::new()?;
     let client = http_client()?;
-    let archive_path = staging.path.join(&archive_name);
-    download_to_file(&client, &archive_asset.browser_download_url, &archive_path).await?;
-
     let checksum_path = staging.path.join("checksum-metadata.txt");
     download_to_file(
         &client,
         &checksum_asset.browser_download_url,
         &checksum_path,
+        MAX_CHECKSUM_BYTES,
     )
     .await?;
 
@@ -337,6 +349,15 @@ pub async fn run(opts: UpdateOptions) -> Result<(), UpdateError> {
         std::fs::read_to_string(&checksum_path).map_err(|e| io_err(&checksum_path, e))?;
     let expected =
         expected_checksum_from_file(&checksum_text, &checksum_asset.name, &archive_name)?;
+
+    let archive_path = staging.path.join(&archive_name);
+    download_to_file(
+        &client,
+        &archive_asset.browser_download_url,
+        &archive_path,
+        MAX_ARCHIVE_BYTES,
+    )
+    .await?;
     let actual = sha256_file(&archive_path)?;
     if !actual.eq_ignore_ascii_case(&expected) {
         let _ = std::fs::remove_file(&archive_path);
@@ -482,7 +503,7 @@ fn ensure_parent_writable(exe: &Path) -> Result<(), UpdateError> {
         path: exe.to_path_buf(),
         parent: PathBuf::new(),
     })?;
-    let writable = std::fs::metadata(parent).is_ok_and(|meta| {
+    let metadata_writable = std::fs::metadata(parent).is_ok_and(|meta| {
         if !meta.is_dir() || meta.permissions().readonly() {
             return false;
         }
@@ -496,13 +517,35 @@ fn ensure_parent_writable(exe: &Path) -> Result<(), UpdateError> {
             true
         }
     });
-    if writable {
-        Ok(())
-    } else {
-        Err(UpdateError::ParentNotWritable {
-            path: exe.to_path_buf(),
-            parent: parent.to_path_buf(),
-        })
+    let not_writable = || UpdateError::ParentNotWritable {
+        path: exe.to_path_buf(),
+        parent: parent.to_path_buf(),
+    };
+    if !metadata_writable {
+        return Err(not_writable());
+    }
+
+    // Mode bits alone miss ACLs, ownership, and read-only filesystems. Probe
+    // with a unique create-new file before spending time on network I/O.
+    let probe = parent.join(format!(".pyspace-write-probe-{}", unique_nonce()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            std::fs::remove_file(&probe).map_err(|source| io_err(&probe, source))
+        }
+        Err(source)
+            if matches!(
+                source.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Err(not_writable())
+        }
+        Err(source) => Err(io_err(&probe, source)),
     }
 }
 
@@ -511,6 +554,10 @@ fn managed_source_for_path(path: &Path) -> Option<ManagedSource> {
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
+    let normalized = normalized
+        .strip_prefix("//?/")
+        .or_else(|| normalized.strip_prefix("//./"))
+        .unwrap_or(normalized.as_str());
     if normalized.contains("/cellar/")
         || normalized.contains("/homebrew/")
         || normalized.contains("/linuxbrew/")
@@ -528,7 +575,7 @@ fn managed_source_for_path(path: &Path) -> Option<ManagedSource> {
         || normalized.contains("/windowsapps/")
     {
         Some(ManagedSource::Winget)
-    } else if is_system_path(&normalized) {
+    } else if is_system_path(normalized) {
         Some(ManagedSource::System)
     } else {
         None
@@ -572,7 +619,8 @@ fn update_ttl() -> Duration {
 fn api_url() -> String {
     std::env::var("PYSPACE_UPDATE_API_URL")
         .ok()
-        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
         .unwrap_or_else(|| {
             format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases?per_page=100")
         })
@@ -608,7 +656,15 @@ fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
         std::fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
     }
     let tmp = unique_sibling(path, "tmp");
-    if let Err(source) = std::fs::write(&tmp, bytes) {
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    if let Err(source) = write_result {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(&tmp, source));
     }
@@ -667,13 +723,19 @@ async fn fetch_releases(offline: bool) -> Result<ReleaseData, UpdateError> {
         });
     }
 
+    let cached_releases = if cache_matches_url {
+        cached_body
+            .as_deref()
+            .and_then(|body| parse_releases(body).ok())
+    } else {
+        None
+    };
     let now = crate::cache::now_unix();
     if cache_matches_url
         && meta
             .last_checked
             .is_some_and(|checked| now.saturating_sub(checked) < update_ttl().as_secs())
-        && let Some(body) = cached_body.as_deref()
-        && let Ok(releases) = parse_releases(body)
+        && let Some(releases) = cached_releases.clone()
     {
         return Ok(ReleaseData {
             releases,
@@ -690,7 +752,10 @@ async fn fetch_releases(offline: bool) -> Result<ReleaseData, UpdateError> {
     if let Some(token) = github_token() {
         request = request.bearer_auth(token);
     }
-    if cache_matches_url && let Some(etag) = meta.etag.as_deref().filter(|e| !e.is_empty()) {
+    if cache_matches_url
+        && cached_releases.is_some()
+        && let Some(etag) = meta.etag.as_deref().filter(|e| !e.is_empty())
+    {
         request = request.header(reqwest::header::IF_NONE_MATCH, etag);
     }
 
@@ -735,7 +800,9 @@ async fn fetch_releases(offline: bool) -> Result<ReleaseData, UpdateError> {
     let status = response.status();
     if !status.is_success() {
         let status_code = status.as_u16();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_response_text_limited(response, &url, MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
         return Err(UpdateError::Api {
             url,
             status: status_code,
@@ -748,13 +815,7 @@ async fn fetch_releases(offline: bool) -> Result<ReleaseData, UpdateError> {
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = response
-        .text()
-        .await
-        .map_err(|source| UpdateError::Network {
-            url: url.clone(),
-            source,
-        })?;
+    let body = read_response_text_limited(response, &url, MAX_API_RESPONSE_BYTES).await?;
     let releases = parse_releases(&body)?;
 
     if let Err(e) = write_cache_atomic(&body_path, body.as_bytes()) {
@@ -775,6 +836,41 @@ async fn fetch_releases(offline: bool) -> Result<ReleaseData, UpdateError> {
         releases,
         from_cache: false,
         offline: false,
+    })
+}
+
+async fn read_response_text_limited(
+    mut response: reqwest::Response,
+    url: &str,
+    limit: u64,
+) -> Result<String, UpdateError> {
+    if let Some(length) = response.content_length()
+        && length > limit
+    {
+        return Err(UpdateError::ResponseTooLarge {
+            url: url.to_string(),
+            limit,
+        });
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|source| UpdateError::Network {
+            url: url.to_string(),
+            source,
+        })?
+    {
+        if body.len() as u64 + chunk.len() as u64 > limit {
+            return Err(UpdateError::ResponseTooLarge {
+                url: url.to_string(),
+                limit,
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|e| {
+        UpdateError::Parse(format!("response body from {url} is not valid UTF-8: {e}"))
     })
 }
 
@@ -936,6 +1032,7 @@ async fn download_to_file(
     client: &reqwest::Client,
     url: &str,
     dest: &Path,
+    max_bytes: u64,
 ) -> Result<(), UpdateError> {
     let mut response = client
         .get(url)
@@ -952,7 +1049,16 @@ async fn download_to_file(
             status: status.as_u16(),
         });
     }
+    if let Some(length) = response.content_length()
+        && length > max_bytes
+    {
+        return Err(UpdateError::ResponseTooLarge {
+            url: url.to_string(),
+            limit: max_bytes,
+        });
+    }
     let mut file = std::fs::File::create(dest).map_err(|e| io_err(dest, e))?;
+    let mut total = 0u64;
     while let Some(chunk) = response
         .chunk()
         .await
@@ -961,6 +1067,15 @@ async fn download_to_file(
             source,
         })?
     {
+        total = total.saturating_add(chunk.len() as u64);
+        if total > max_bytes {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            return Err(UpdateError::ResponseTooLarge {
+                url: url.to_string(),
+                limit: max_bytes,
+            });
+        }
         if let Err(e) = file.write_all(&chunk) {
             let _ = std::fs::remove_file(dest);
             return Err(io_err(dest, e));
@@ -1184,38 +1299,77 @@ fn clear_quarantine_attr(path: &Path) {
 #[cfg(target_os = "macos")]
 fn warn_if_gatekeeper_blocks(exe: &Path) {
     use std::process::{Command, Stdio};
-    let check = Command::new(exe)
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    let mut child = match Command::new(exe)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .output();
-    match check {
-        Ok(output) if output.status.success() => {}
-        Ok(output) => {
-            let details = String::from_utf8_lossy(&output.stderr);
-            let details = details.trim();
-            eprintln!(
-                "warning: macOS Gatekeeper may have blocked the updated pyspace binary at {} \
-                 (exit status {}). Run `xattr -d com.apple.quarantine {}` or allow it in \
-                 System Settings > Privacy & Security.{}",
-                exe.display(),
-                output.status,
-                exe.display(),
-                if details.is_empty() {
-                    String::new()
-                } else {
-                    format!(" Details: {details}")
-                }
-            );
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(source) => {
+            print_gatekeeper_warning(exe, &format!("could not execute it: {source}"));
+            return;
         }
-        Err(source) => eprintln!(
-            "warning: macOS Gatekeeper may have blocked the updated pyspace binary at {}: {source}. \
-             Run `xattr -d com.apple.quarantine {}` or allow it in System Settings > Privacy & Security.",
-            exe.display(),
-            exe.display()
-        ),
+    };
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if start.elapsed() >= TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(source) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                print_gatekeeper_warning(
+                    exe,
+                    &format!("could not wait for its version check: {source}"),
+                );
+                return;
+            }
+        }
+    };
+    if let Some(status) = status
+        && status.success()
+    {
+        return;
     }
+
+    let mut details = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        details = String::from_utf8_lossy(&buf).trim().to_string();
+    }
+    let reason = match status {
+        Some(status) => format!("exit status {status}"),
+        None => format!("did not exit within {}s", TIMEOUT.as_secs()),
+    };
+    let reason = if details.is_empty() {
+        reason
+    } else {
+        format!("{reason}; details: {details}")
+    };
+    print_gatekeeper_warning(exe, &reason);
+}
+
+#[cfg(target_os = "macos")]
+fn print_gatekeeper_warning(exe: &Path, reason: &str) {
+    eprintln!(
+        "warning: the updated pyspace binary at {} could not be executed ({reason}). \
+         macOS Gatekeeper may have blocked it. Run `xattr -d com.apple.quarantine {}` \
+         or allow it in System Settings > Privacy & Security.",
+        exe.display(),
+        exe.display()
+    );
 }
 
 #[cfg(windows)]
@@ -1249,7 +1403,10 @@ fn windows_replace(archive: &Path, target_exe: &Path, target: &str) -> Result<()
             }
         },
         Err(_) => {
-            spawn_windows_swap_helper(target_exe, &staged_new, &old_path)?;
+            if let Err(source) = spawn_windows_swap_helper(target_exe, &staged_new, &old_path) {
+                let _ = std::fs::remove_file(&staged_new);
+                return Err(source);
+            }
             println!(
                 "The running binary could not be renamed yet; a short-lived helper will finish swapping in the update after pyspace exits."
             );
@@ -1545,6 +1702,16 @@ mod tests {
             Some(ManagedSource::Winget)
         );
         assert_eq!(
+            managed_source_for_path(Path::new(r"\\?\C:\Program Files\pyspace\pyspace.exe")),
+            Some(ManagedSource::System)
+        );
+        assert_eq!(
+            managed_source_for_path(Path::new(
+                r"\\?\C:\Users\me\AppData\Local\Microsoft\WinGet\Packages\pyspace.exe"
+            )),
+            Some(ManagedSource::Winget)
+        );
+        assert_eq!(
             managed_source_for_path(Path::new("/home/me/.local/bin/pyspace")),
             None
         );
@@ -1635,6 +1802,29 @@ mod tests {
         assert!(text.contains("not writable"), "{text}");
         assert!(text.contains(&exe.display().to_string()), "{text}");
         assert!(text.contains("permissions"), "{text}");
+        let probe_leftovers: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with(".pyspace-write-probe-"))
+            .collect();
+        assert!(probe_leftovers.is_empty(), "{probe_leftovers:?}");
+    }
+
+    #[test]
+    fn cache_writes_replace_existing_files_without_leaving_temporaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("releases.meta.json");
+        write_cache_atomic(&path, b"first").unwrap();
+        write_cache_atomic(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[cfg(target_os = "macos")]

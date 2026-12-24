@@ -749,6 +749,170 @@ fn read_only_binary_directory_fails_with_permission_hint() {
 }
 
 #[test]
+fn target_override_is_rejected_when_applying_an_update() {
+    let server = mock_server_for(vec![TestRelease::stable("9.0.0", b"wrong-platform-binary")]);
+    let cache = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("pyspace");
+    copy_binary(&exe);
+    let original = std::fs::read(&exe).unwrap();
+
+    for target in ["aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+        let output = update_command(
+            &exe,
+            &server,
+            cache.path(),
+            &["self", "update", "--target", target],
+        )
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+        assert!(!output.status.success(), "{}", output_text(&output));
+        let text = output_text(&output);
+        assert!(text.contains("--target"), "{text}");
+        assert!(text.contains("--check"), "{text}");
+        assert!(text.contains("--dry-run"), "{text}");
+        assert_eq!(std::fs::read(&exe).unwrap(), original);
+    }
+    assert!(
+        server.requests().is_empty(),
+        "rejected target override must not touch the network"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn homebrew_symlink_into_cellar_is_detected() {
+    use std::os::unix::fs::symlink;
+
+    let server = mock_server_for(vec![TestRelease::stable("9.0.0", b"new-binary")]);
+    let cache = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cellar_exe = dir
+        .path()
+        .join("opt/homebrew/Cellar/pyspace/0.5.0/bin/pyspace");
+    copy_binary(&cellar_exe);
+    let link_dir = dir.path().join("opt/homebrew/bin");
+    std::fs::create_dir_all(&link_dir).unwrap();
+    let link = link_dir.join("pyspace");
+    symlink(&cellar_exe, &link).unwrap();
+
+    let blocked = update_command(&link, &server, cache.path(), &["self", "update", "--check"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success(), "{}", output_text(&blocked));
+    let text = output_text(&blocked);
+    assert!(text.contains("Homebrew"), "{text}");
+    assert!(text.contains("brew upgrade pyspace"), "{text}");
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn corrupt_or_missing_cache_body_forces_full_refetch_instead_of_304() {
+    for corrupt in [false, true] {
+        let server = MockServer::start(move |base| {
+            build_site(
+                base,
+                &[TestRelease::stable("9.0.0", b"new-binary")],
+                Some("\"release-v1\""),
+            )
+        });
+        let cache = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let exe = Path::new(env!("CARGO_BIN_EXE_pyspace"));
+
+        let first = update_command(exe, &server, cache.path(), &["self", "update", "--check"])
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(first.status.success(), "{}", output_text(&first));
+
+        let body_path = cache.path().join("self-update/releases.json");
+        if corrupt {
+            std::fs::write(&body_path, b"{not valid json").unwrap();
+        } else {
+            std::fs::remove_file(&body_path).unwrap();
+        }
+
+        let mut cmd = update_command(exe, &server, cache.path(), &["self", "update", "--check"]);
+        cmd.current_dir(dir.path())
+            .env("PYSPACE_UPDATE_TTL_SECS", "0");
+        let second = cmd.output().unwrap();
+        assert!(
+            second.status.success(),
+            "corrupt={corrupt}: {}",
+            output_text(&second)
+        );
+        assert!(output_text(&second).contains("9.0.0"));
+        let requests = server.requests();
+        assert!(requests.len() >= 2, "{requests:?}");
+        assert!(
+            !requests[1].headers.contains_key("if-none-match"),
+            "corrupt={corrupt}: {requests:?}"
+        );
+        assert!(body_path.is_file());
+    }
+}
+
+#[test]
+fn checksum_download_size_limit_is_enforced_before_archive_download() {
+    let server = MockServer::start(|base| {
+        let host = host_target();
+        let archive_name = format!("pyspace-{host}.tar.gz");
+        let mut assets = HashMap::new();
+        assets.insert(
+            "/assets/SHA256SUMS".to_string(),
+            vec![b'x'; 1024 * 1024 + 1],
+        );
+        let release = serde_json::json!([{
+            "tag_name": "v9.0.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": archive_name,
+                    "browser_download_url": format!("{base}/assets/archive"),
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": format!("{base}/assets/SHA256SUMS"),
+                }
+            ]
+        }]);
+        MockSite {
+            releases_body: serde_json::to_string(&release).unwrap(),
+            etag: None,
+            assets,
+        }
+    });
+    let cache = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("pyspace");
+    copy_binary(&exe);
+    let original = std::fs::read(&exe).unwrap();
+
+    let output = update_command(&exe, &server, cache.path(), &["self", "update"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{}", output_text(&output));
+    let text = output_text(&output);
+    assert!(text.contains("size limit"), "{text}");
+    assert_eq!(std::fs::read(&exe).unwrap(), original);
+    let requests = server.requests();
+    assert!(
+        requests.iter().any(|r| r.path.contains("SHA256SUMS")),
+        "{requests:?}"
+    );
+    assert!(
+        requests.iter().all(|r| !r.path.contains("/assets/archive")),
+        "archive must not be downloaded when checksum metadata fails: {requests:?}"
+    );
+    assert!(files_under(&cache.path().join("self-update/staging")).is_empty());
+}
+
+#[test]
 fn checksum_mismatch_rejects_update_and_cleans_staging() {
     let server = mock_server_for(vec![TestRelease {
         bad_checksum: true,

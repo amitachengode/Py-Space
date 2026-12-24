@@ -167,11 +167,20 @@ for you) and commit the updated `pyspace.lock`.
   `<asset>.sha256`. A mismatch deletes staging downloads and leaves the
   installed binary untouched. Verify the target with `--dry-run --target
   <triple>` and the channel with `--channel rc` when testing pre-releases.
+- **`--target is only supported with --check or --dry-run`** — target
+  overrides are for inspecting or planning another platform. Removing
+  `--target` updates the host platform; a mismatched-target archive is never
+  applied to the running binary.
+- **`response ... exceeded the size limit`** — the updater rejects oversized
+  API/error responses, checksum metadata, or archives. Verify the API URL
+  (`PYSPACE_UPDATE_API_URL`) and release asset, then retry.
 - **Swap failure** — the directory containing the pyspace binary may not be
   writable. Re-run with the permissions needed or upgrade via the package
   manager that installed it. On Windows a detached helper may finish the
   swap after the running process exits; stale `pyspace.exe.old` sidecars are
-  cleaned up on the next normal startup.
+  cleaned up on the next normal startup. On macOS the Gatekeeper probe has a
+  short timeout and reports a clear warning with `xattr` guidance instead of
+  hanging if the new binary cannot execute.
 
 ## `.gitignore` keeps re-adding entries
 

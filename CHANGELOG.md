@@ -48,6 +48,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   handling, `--check`/`--dry-run`, offline cache behavior, ETag
   revalidation, and binary swap/extraction
 
+### Security
+
+- Self-update refuses `--target` overrides when actually applying an update
+  (they remain supported for `--check` and `--dry-run`), preventing a
+  mismatched-platform archive from replacing the running binary
+- Bounded update API/error responses, checksum metadata (1 MiB), and release
+  archives (512 MiB); checksum metadata is fetched before the archive and
+  cache writes use create-new temporary files to avoid clobbering a
+  pre-existing symlink/path
+
+### Fixed
+
+- Self-update read-only parent preflight now checks mode bits plus a real
+  create/remove probe, producing a clean permission/path error for ACL,
+  ownership, and read-only filesystem failures before any network I/O
+- ETag revalidation only sends `If-None-Match` when a valid cached release
+  body exists; a missing or corrupt cache body now triggers a full refetch
+  instead of failing on a 304 response, and corrupt cache metadata is
+  ignored cleanly
+- Managed-install detection normalizes Windows extended-length path prefixes
+  (`\\?\`), and Windows swap-helper spawn failure removes the staged `.new`
+  binary; the macOS Gatekeeper execution probe is time-bounded
+
 ## [0.4.1] - 2026-12-24
 
 ### Security

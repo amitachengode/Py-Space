@@ -112,10 +112,11 @@ pyspace build --binary --archive --checksum   # standalone executable in dist/bi
   `Cellar`/`opt`) are detected, the quarantine extended attribute is
   cleared best-effort on the staged binary, and a clear Gatekeeper note is
   printed if the updated binary cannot be executed; read-only binary
-  directories fail with a permission/path hint before downloading. Managed
-  installs (Homebrew, Cargo, Scoop, winget, and non-writable system paths)
-  are refused unless `--force` is passed, with the recommended upgrade
-  command printed instead.
+  directories fail with a permission/path hint before downloading. `--target`
+  overrides are accepted only with `--check`/`--dry-run`; applying an update
+  always uses the host target. Managed installs (Homebrew, Cargo, Scoop,
+  winget, and non-writable system paths) are refused unless `--force` is
+  passed, with the recommended upgrade command printed instead.
 - Environment: `PYPI_INDEX_URL`, `PYSPACE_PYTHON`, `PYSPACE_CACHE_DIR`,
   `PYSPACE_OFFLINE`, `PYSPACE_NO_GITIGNORE`, `PYSPACE_REGISTRY_URL`,
   `PYSPACE_REGISTRY_TTL_SECS`, `PYSPACE_HTTP_TIMEOUT_SECS`,

@@ -284,7 +284,9 @@ Check for, verify, and apply a pyspace release from
 - `--channel <stable|rc>` — select `stable` (default, excludes pre-releases)
   or `rc` (includes SemVer pre-releases).
 - `--target <triple>` — override host OS/architecture detection for
-  inspection or tests. Supported targets are
+  inspection or tests; accepted only with `--check` or `--dry-run` (applying
+  an update with `--target` is rejected so a mismatched platform asset
+  cannot overwrite the running binary). Supported targets are
   `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
   `x86_64-apple-darwin`, `aarch64-apple-darwin`, and
   `x86_64-pc-windows-msvc`; release assets are named
@@ -305,11 +307,15 @@ SemVer versions against the running binary's package version. Optional
 `PYSPACE_UPDATE_API_URL` overrides the API endpoint for tests and
 `PYSPACE_UPDATE_TTL_SECS` overrides the cache TTL.
 
-Before applying an update, `pyspace` downloads the platform archive and
-`SHA256SUMS` (or `<asset>.sha256`) into a temporary staging directory under
-the cache directory and verifies the archive's SHA-256 digest. A mismatch,
-missing asset, or missing checksum deletes the staging artifacts and exits
-non-zero without touching the installed binary.
+Before applying an update, `pyspace` downloads the checksum metadata
+(`SHA256SUMS`, or `<asset>.sha256`) first and then the platform archive into
+a temporary staging directory under the cache directory, and verifies the
+archive's SHA-256 digest before extracting anything. API responses, error
+bodies, checksum metadata, and archives are size-bounded to avoid unbounded
+memory/disk use from a hostile or broken endpoint (archives up to 512 MiB,
+checksum metadata up to 1 MiB). A mismatch, missing asset, or missing
+checksum deletes the staging artifacts and exits non-zero without touching
+the installed binary.
 
 Managed installs detected from the canonical current executable path —
 Homebrew (`/opt/homebrew/...`, `/usr/local/Cellar/...`,
@@ -321,7 +327,9 @@ exits non-zero without touching files. Homebrew prints
 `brew upgrade pyspace`, and Cargo prints
 `cargo install --locked --path . --force`. If the directory containing the
 binary is read-only and cannot be replaced, the update fails cleanly with
-the parent path and a permission hint before downloading anything.
+the parent path and a permission hint before downloading anything; this
+preflight checks both mode bits and an actual create/remove probe to catch
+ownership, ACL, and read-only filesystem restrictions.
 
 On Unix the verified binary is extracted into a temporary file beside the
 target executable, chmodded to `0755`, and atomically swapped into place
