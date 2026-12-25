@@ -18,6 +18,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_RETRIES: u32 = 2;
 const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(200);
 const DEFAULT_CONCURRENCY: usize = 8;
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum PyPiError {
@@ -45,6 +46,8 @@ pub enum PyPiError {
     Parse(String, String),
     #[error("request timed out after {0:?} fetching `{1}`")]
     Timeout(Duration, String),
+    #[error("distribution `{filename}` exceeds the {limit}-byte download limit")]
+    DownloadTooLarge { filename: String, limit: u64 },
     #[error(
         "offline mode (PYSPACE_OFFLINE=1): {0} is not in the cache — run the command once without PYSPACE_OFFLINE=1 to populate it"
     )]
@@ -59,10 +62,7 @@ pub enum PyPiError {
 #[derive(Debug, Clone)]
 pub struct DistFile {
     pub filename: String,
-    // Consumed by the installer (prompt 07).
-    #[allow(dead_code)]
     pub url: String,
-    #[allow(dead_code)]
     pub sha256: Option<String>,
     pub requires_python: Option<String>,
     /// "bdist_wheel" | "sdist"
@@ -526,14 +526,17 @@ impl PyPiClient {
     }
 
     /// `Requires-Dist` for a single release via `{api}/{name}/{version}/json`.
-    /// Only available on pypi.org; returns `None` for other indexes.
+    /// Only available on pypi.org. A non-PyPI simple index exposes no
+    /// dependency metadata at all; per the documented mirror behavior we
+    /// return an explicit empty list (no transitive deps) rather than
+    /// `Ok(None)` ("unknown").
     pub async fn version_requires_dist(
         &self,
         name: &str,
         version: &str,
     ) -> Result<Option<Vec<String>>, PyPiError> {
         let Some(api) = &self.json_api else {
-            return Ok(None);
+            return Ok(Some(Vec::new()));
         };
         let norm = normalize_name(name);
         if norm.is_empty() {
@@ -670,7 +673,15 @@ impl PyPiClient {
                 return Err(err);
             }
             let mut resp = resp;
-            let mut bar = DownloadBar::new(label, resp.content_length(), mp);
+            let expected_len = resp.content_length();
+            if expected_len.is_some_and(|len| len > MAX_DOWNLOAD_BYTES) {
+                drop(permit);
+                return Err(PyPiError::DownloadTooLarge {
+                    filename: file.filename.clone(),
+                    limit: MAX_DOWNLOAD_BYTES,
+                });
+            }
+            let mut bar = DownloadBar::new(label, expected_len, mp);
             // Download to a unique sibling and atomically rename into place so
             // concurrent downloads never truncate each other's destination.
             let tmp = download_temp_path(dest);
@@ -699,7 +710,14 @@ impl PyPiClient {
                             transient = Some(PyPiError::Io(e));
                             break;
                         }
-                        downloaded += chunk.len() as u64;
+                        downloaded = downloaded.saturating_add(chunk.len() as u64);
+                        if downloaded > MAX_DOWNLOAD_BYTES {
+                            transient = Some(PyPiError::DownloadTooLarge {
+                                filename: file.filename.clone(),
+                                limit: MAX_DOWNLOAD_BYTES,
+                            });
+                            break;
+                        }
                         bar.set_position(downloaded);
                     }
                     Ok(None) => break,
@@ -718,10 +736,23 @@ impl PyPiClient {
             if let Some(err) = transient {
                 bar.clear();
                 let _ = tokio::fs::remove_file(&tmp).await;
+                if matches!(err, PyPiError::DownloadTooLarge { .. }) {
+                    return Err(err);
+                }
                 last_err = Some(err);
                 continue;
             }
             bar.clear();
+            if let Some(expected) = expected_len
+                && downloaded != expected
+            {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                last_err = Some(PyPiError::Parse(
+                    file.filename.clone(),
+                    format!("incomplete download: expected {expected} bytes, got {downloaded}"),
+                ));
+                continue;
+            }
             if let (Some(expected), Some(h)) = (&expected_sha256, hasher) {
                 use sha2::Digest;
                 let actual: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -992,23 +1023,38 @@ struct JsonDigests {
 ///   <a href="../../packages/.../foo-1.0-py3-none-any.whl" data-requires-python="&gt;=3.8">foo-1.0-...</a>
 fn parse_anchor_attrs(tag: &str) -> (Option<String>, Option<String>) {
     fn attr(tag: &str, name: &str) -> Option<String> {
-        let needle = format!("{name}=\"");
-        let start = tag.find(&needle)? + needle.len();
-        let rest = &tag[start..];
-        let end = rest.find('"')?;
-        Some(html_unescape(&rest[..end]))
+        let needle = format!("{name}=");
+        let mut from = 0;
+        while let Some(rel) = tag[from..].find(&needle) {
+            let start = from + rel;
+            let before = tag[..start].chars().next_back();
+            if before.is_some_and(|c| !c.is_whitespace()) {
+                from = start + needle.len();
+                continue;
+            }
+            let rest = &tag[start + needle.len()..];
+            let quote = rest.chars().next()?;
+            if quote != '"' && quote != '\'' {
+                return None;
+            }
+            let value = &rest[quote.len_utf8()..];
+            let end = value.find(quote)?;
+            return Some(html_unescape(&value[..end]));
+        }
+        None
     }
     (attr(tag, "href"), attr(tag, "data-requires-python"))
 }
 
-/// Index of the '>' that closes a tag, ignoring '>' inside double-quoted
-/// attribute values.
+/// Index of the '>' that closes a tag, ignoring '>' inside quoted
+/// attribute values (single- or double-quoted).
 fn find_tag_end(s: &str) -> Option<usize> {
-    let mut in_quote = false;
+    let mut quote: Option<char> = None;
     for (i, c) in s.char_indices() {
-        match c {
-            '"' => in_quote = !in_quote,
-            '>' if !in_quote => return Some(i),
+        match (quote, c) {
+            (None, '"') | (None, '\'') => quote = Some(c),
+            (Some(q), c) if c == q => quote = None,
+            (None, '>') => return Some(i),
             _ => {}
         }
     }
@@ -1222,6 +1268,15 @@ mod tests {
         assert_eq!(files[0].requires_python.as_deref(), Some(">=3.8"));
         assert_eq!(files[0].packagetype, "bdist_wheel");
         assert!(files[0].url.starts_with("https://files.pythonhosted.org/"));
+    }
+
+    #[test]
+    fn parses_simple_index_single_quoted_attributes() {
+        let html = r#"<a data-requires-python='&gt;=3.9' href='../../packages/demo-1.0-py3-none-any.whl'>demo</a>"#;
+        let meta = parse_simple_index(html, "demo", "https://pypi.org/simple/demo/").unwrap();
+        let file = meta.releases.values().flatten().next().unwrap();
+        assert_eq!(file.requires_python.as_deref(), Some(">=3.9"));
+        assert!(file.filename.ends_with("demo-1.0-py3-none-any.whl"));
     }
 
     #[test]
@@ -1487,13 +1542,20 @@ mod tests {
                             500 => "Internal Server Error",
                             _ => "Status",
                         };
+                        let declared_len = resp
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.parse::<usize>().ok())
+                            .unwrap_or(resp.body.len());
                         let mut out = format!(
                             "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-                            resp.status,
-                            reason,
-                            resp.body.len()
+                            resp.status, reason, declared_len
                         );
                         for (k, v) in resp.headers {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                continue;
+                            }
                             out.push_str(&format!("{k}: {v}\r\n"));
                         }
                         out.push_str("\r\n");
@@ -1711,6 +1773,36 @@ mod tests {
             .with_timeout(Duration::from_millis(40));
         let err = client.package_metadata("demo").await.unwrap_err();
         assert!(matches!(err, PyPiError::Timeout(..)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn download_rejects_oversized_content_length() {
+        let (base, _log, _max, _task) = start_server(|_req| {
+            TestResponse::ok("x").header(
+                "Content-Length",
+                &(MAX_DOWNLOAD_BYTES.saturating_add(1)).to_string(),
+            )
+        })
+        .await;
+        let client = PyPiClient::new(Some(format!("{base}/simple")))
+            .unwrap()
+            .with_credentials(CredentialStore::default())
+            .with_retries(0, Duration::from_millis(1));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("huge-1.0-py3-none-any.whl");
+        let file = DistFile {
+            filename: "huge-1.0-py3-none-any.whl".into(),
+            url: format!("{base}/files/huge-1.0-py3-none-any.whl"),
+            sha256: None,
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        let err = client
+            .download(&file, &dest, "huge", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PyPiError::DownloadTooLarge { .. }), "{err:?}");
+        assert!(!dest.exists());
     }
 
     #[tokio::test]

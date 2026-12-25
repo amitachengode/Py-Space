@@ -130,8 +130,8 @@ impl GitignoreSetting {
 pub struct PySpaceConfig {
     /// Preferred Python version or interpreter hint (e.g. "3.12").
     pub python: Option<String>,
-    /// Development dependencies, kept separate from `[project.dependencies]`
-    /// until PEP 735 dependency-groups support is added.
+    /// Legacy development dependencies; combined with the PEP 735 `dev`
+    /// dependency group when selecting or locking the default group.
     #[serde(default, rename = "dev-dependencies")]
     pub dev_dependencies: Vec<String>,
     /// `.gitignore` settings (legacy array or `[tool.pyspace.gitignore]` table).
@@ -640,6 +640,7 @@ fn remove_from_dependency_groups(doc: &mut toml_edit::DocumentMut, target: &str)
     };
     let keys: Vec<String> = groups.iter().map(|(k, _)| k.to_string()).collect();
     let mut removed = 0;
+    let mut empty_groups = Vec::new();
     for key in &keys {
         if let Some(arr) = groups
             .get_mut(key)
@@ -659,7 +660,13 @@ fn remove_from_dependency_groups(doc: &mut toml_edit::DocumentMut, target: &str)
                     i += 1;
                 }
             }
+            if arr.is_empty() {
+                empty_groups.push(key.clone());
+            }
         }
+    }
+    for key in empty_groups {
+        groups.remove(&key);
     }
     let empty = groups.is_empty();
     if empty {
@@ -1010,5 +1017,24 @@ all = [{ include-group = "dev" }]
         assert_eq!(remove_dependency(dir.path(), "dev").unwrap(), 0);
         let p = parse(dir.path()).unwrap();
         assert_eq!(p.expand_group("all").unwrap(), ["pytest"]);
+
+        // Removing the only requirement in a group drops the empty group and
+        // then the dependency-groups table itself.
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "rm-empty-group"
+version = "0.1.0"
+
+[dependency-groups]
+lint = ["ruff"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(remove_dependency(dir.path(), "ruff").unwrap(), 1);
+        let text = std::fs::read_to_string(dir.path().join("pyproject.toml")).unwrap();
+        assert!(!text.contains("dependency-groups"), "{text}");
+        assert!(!text.contains("lint"), "{text}");
     }
 }

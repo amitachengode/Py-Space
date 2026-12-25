@@ -25,6 +25,10 @@ pub enum ResolveError {
     NoCandidate(String, String),
     #[error("conflicting requirements for `{0}`: {1}")]
     Conflict(String, String),
+    #[error(
+        "dependency metadata unavailable for `{0}=={1}`; refusing to resolve without transitive dependencies"
+    )]
+    DependencyMetadataUnavailable(String, String),
     #[error("index error: {0}")]
     Index(#[from] PyPiError),
 }
@@ -218,10 +222,12 @@ async fn raw_deps_of<M: MetadataSource + ?Sized>(
     if meta.latest_version() == Some(version) {
         return Ok(meta.requires_dist.clone());
     }
-    Ok(source
+    source
         .version_requires_dist(name, version)
         .await?
-        .unwrap_or_default())
+        .ok_or_else(|| {
+            ResolveError::DependencyMetadataUnavailable(name.to_string(), version.to_string())
+        })
 }
 
 fn parse_deps(raw: &[String]) -> Vec<Requirement> {
@@ -598,6 +604,46 @@ mod tests {
         src.add("a", &[("0.28.0", &[]), ("1.0.dev6", &[])]);
         let res = resolve(&src, &["a>=1.0.dev1".into()], &py()).await.unwrap();
         assert_eq!(res.packages["a"].version, "1.0.dev6");
+    }
+
+    struct MissingDepsSource;
+
+    impl MetadataSource for MissingDepsSource {
+        async fn package_metadata(&self, name: &str) -> Result<PackageMetadata, PyPiError> {
+            if name != "a" {
+                return Err(PyPiError::NotFound(name.to_string()));
+            }
+            let mut releases = BTreeMap::new();
+            for version in ["2.0", "1.0"] {
+                releases.insert(
+                    version.to_string(),
+                    vec![DistFile {
+                        filename: format!("a-{version}-py3-none-any.whl"),
+                        url: String::new(),
+                        sha256: None,
+                        requires_python: None,
+                        packagetype: "bdist_wheel".into(),
+                    }],
+                );
+            }
+            Ok(PackageMetadata {
+                name: "a".into(),
+                releases,
+                requires_dist: Vec::new(),
+                requires_dist_by_version: BTreeMap::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_per_version_dependency_metadata_is_an_error() {
+        let err = resolve(&MissingDepsSource, &["a<2".into()], &py())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ResolveError::DependencyMetadataUnavailable(ref n, ref v) if n == "a" && v == "1.0"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

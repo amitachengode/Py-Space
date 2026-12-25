@@ -149,7 +149,7 @@ fn parse_managed_body(body: &str) -> ParsedManaged {
         }
         if let Some(pkg) = trimmed.strip_prefix("# pyspace:") {
             let name = crate::gitignore_registry::normalize_package_name(pkg.trim());
-            if !name.is_empty() {
+            if crate::gitignore_registry::is_safe_package_name(&name) {
                 current_pkg = Some(name.clone());
                 parsed.pkg_sections.entry(name).or_default();
             } else {
@@ -158,9 +158,8 @@ fn parse_managed_body(body: &str) -> ParsedManaged {
             continue;
         }
         if trimmed.starts_with('#') {
-            // keep other comments loose
+            // Keep other comments loose without breaking the current section.
             parsed.loose.push(trimmed.to_string());
-            current_pkg = None;
             continue;
         }
         let pat = trimmed.to_string();
@@ -202,12 +201,17 @@ fn render_block(
     begin: &str,
     end: &str,
     base: &[String],
+    loose: &[String],
     pkg_sections: &BTreeMap<String, Vec<String>>,
 ) -> String {
     let mut s = String::new();
     s.push_str(begin);
     s.push('\n');
     for entry in base {
+        s.push_str(entry);
+        s.push('\n');
+    }
+    for entry in loose {
         s.push_str(entry);
         s.push('\n');
     }
@@ -260,7 +264,7 @@ pub fn ensure_with_sections(
     let mut base: Vec<String> = ENTRIES.iter().map(|s| (*s).to_string()).collect();
     for extra in base_extra {
         let p = extra.trim().to_string();
-        if !p.is_empty()
+        if crate::gitignore_registry::is_safe_pattern(&p)
             && !base
                 .iter()
                 .any(|e| normalize_pattern_for_cmp(e) == normalize_pattern_for_cmp(&p))
@@ -291,6 +295,10 @@ pub fn ensure_with_sections(
     let mut removed = Vec::new();
     let mut desired_patterns: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    // Base patterns remain present even if their package section is removed.
+    for pat in &base {
+        desired_patterns.insert(normalize_pattern_for_cmp(pat));
+    }
     for pats in add_packages.values() {
         for p in pats {
             let p = p.trim().to_string();
@@ -344,7 +352,7 @@ pub fn ensure_with_sections(
     // Add package sections/patterns.
     for (pkg, patterns) in add_packages {
         let norm = crate::gitignore_registry::normalize_package_name(pkg);
-        if norm.is_empty() {
+        if !crate::gitignore_registry::is_safe_package_name(&norm) {
             continue;
         }
         // Check duplicates before mutable borrow of section.
@@ -402,7 +410,7 @@ pub fn ensure_with_sections(
             out.push_str(&existing[block.end..]);
             out
         } else {
-            let rendered = render_block(&begin, &end, &base, &parsed.pkg_sections);
+            let rendered = render_block(&begin, &end, &base, &parsed.loose, &parsed.pkg_sections);
             let mut out = String::with_capacity(existing.len() + rendered.len());
             out.push_str(&existing[..block.start]);
             out.push_str(&rendered);
@@ -413,7 +421,7 @@ pub fn ensure_with_sections(
         if !has_any {
             existing.clone()
         } else {
-            let rendered = render_block(&begin, &end, &base, &parsed.pkg_sections);
+            let rendered = render_block(&begin, &end, &base, &parsed.loose, &parsed.pkg_sections);
             let mut out = existing.clone();
             if !out.is_empty() && !out.ends_with('\n') {
                 out.push('\n');
@@ -587,6 +595,26 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
         assert!(!text.contains(".env.local"));
         assert!(!text.contains("# pyspace: python-dotenv"));
+    }
+
+    #[test]
+    fn preserves_loose_comments_and_sanitizes_base_extras() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            "# >>> pyspace >>>\n.venv/\n# keep this comment\n# pyspace: demo\ncustom.tmp\n# <<< pyspace <<<\n",
+        )
+        .unwrap();
+        ensure(dir.path(), &["!unsafe-negation".into(), "safe.tmp".into()]).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(".gitignore")).unwrap();
+        assert!(text.contains("# keep this comment"), "{text}");
+        assert!(text.contains("safe.tmp"), "{text}");
+        assert!(!text.contains("!unsafe-negation"), "{text}");
+        let sections = managed_package_sections(dir.path());
+        assert_eq!(
+            sections.get("demo").unwrap(),
+            &vec!["custom.tmp".to_string()]
+        );
     }
 
     #[test]

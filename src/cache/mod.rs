@@ -65,12 +65,17 @@ pub enum CacheError {
 /// Global cache root: `PYSPACE_CACHE_DIR` (used as-is) →
 /// `$XDG_CACHE_HOME/pyspace` → `~/.cache/pyspace`.
 pub fn root() -> PathBuf {
-    if let Some(dir) = std::env::var_os("PYSPACE_CACHE_DIR") {
+    if let Some(dir) = std::env::var_os("PYSPACE_CACHE_DIR").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir);
     }
     std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".cache"))
+        })
         .unwrap_or_else(|| PathBuf::from("."))
         .join("pyspace")
 }
@@ -227,7 +232,11 @@ pub fn metadata_fresh_within(dir: &std::path::Path, name: &str, ttl: Duration) -
     };
     let meta = read_metadata_meta_in(dir, name);
     if let Some(fetched_at) = meta.fetched_at {
-        return now_unix().saturating_sub(fetched_at) < ttl.as_secs();
+        let Some(age) = now_unix().checked_sub(fetched_at) else {
+            // Future timestamps (clock skew or tampered metadata) are stale.
+            return false;
+        };
+        return age < ttl.as_secs();
     }
     let Ok(modified) = file_meta.modified() else {
         return false;
@@ -254,7 +263,6 @@ pub fn write_metadata_in(dir: &std::path::Path, name: &str, json: &str) -> Resul
     write_atomic(&path, json.as_bytes())
 }
 
-/// Write metadata JSON for `name`.
 /// Remove the entire cache directory. Returns bytes freed (approximate).
 pub fn clean() -> Result<u64, CacheError> {
     let root = root();
@@ -578,11 +586,14 @@ fn prune_metadata(dir: &Path, age: Duration, stats: &mut PruneStats) {
             remove_if_stale(&path, age, stats);
             continue;
         }
-        if is_stale(&path, age) {
-            let sidecar = path.with_file_name(format!(
-                "{}.meta.json",
-                path.file_name().and_then(|n| n.to_str()).unwrap_or("")
-            ));
+        let sidecar = path.with_file_name(format!(
+            "{}.meta.json",
+            name.strip_suffix(".json").unwrap_or(&name)
+        ));
+        // A 304 revalidation refreshes the sidecar without touching the body,
+        // so keep the pair while either file is recent.
+        let sidecar_fresh = sidecar.exists() && !is_stale(&sidecar, age);
+        if is_stale(&path, age) && !sidecar_fresh {
             if let Some(freed) = remove_entry(&path) {
                 stats.removed += 1;
                 stats.freed += freed;
@@ -643,6 +654,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(read_metadata_in(dir.path(), "missing").unwrap().is_none());
         assert!(!metadata_fresh_in(dir.path(), "missing"));
+    }
+
+    #[test]
+    fn future_fetched_at_is_not_treated_as_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "future-pkg";
+        write_metadata_in(dir.path(), name, "{}").unwrap();
+        write_metadata_meta_in(
+            dir.path(),
+            name,
+            &MetadataMeta {
+                fetched_at: Some(now_unix() + 3600),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!metadata_fresh_in(dir.path(), name));
     }
 
     #[test]
@@ -751,6 +779,18 @@ mod tests {
         set_mtime(&metadata_path_in(&meta_dir, "stale-pkg"), old);
         set_mtime(&metadata_meta_path_in(&meta_dir, "stale-pkg"), old);
         write_metadata_in(&meta_dir, "fresh-pkg", "{}").unwrap();
+        // Body old but sidecar recently refreshed by a 304 revalidation.
+        write_metadata_in(&meta_dir, "revalidated-pkg", "{}").unwrap();
+        write_metadata_meta_in(
+            &meta_dir,
+            "revalidated-pkg",
+            &MetadataMeta {
+                etag: Some("\"v2\"".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        set_mtime(&metadata_path_in(&meta_dir, "revalidated-pkg"), old);
 
         // Build envs and git clones.
         let stale_build = root.path().join("build/stale-build");
@@ -783,6 +823,8 @@ mod tests {
         assert!(!metadata_path_in(&meta_dir, "stale-pkg").exists());
         assert!(!metadata_meta_path_in(&meta_dir, "stale-pkg").exists());
         assert!(metadata_path_in(&meta_dir, "fresh-pkg").exists());
+        assert!(metadata_path_in(&meta_dir, "revalidated-pkg").exists());
+        assert!(metadata_meta_path_in(&meta_dir, "revalidated-pkg").exists());
         assert!(!stale_build.exists());
         assert!(fresh_build.exists());
         assert!(!stale_git.exists());

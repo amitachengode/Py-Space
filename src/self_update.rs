@@ -20,6 +20,7 @@ const USER_AGENT: &str = concat!("pyspace/", env!("CARGO_PKG_VERSION"));
 const MAX_API_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: u64 = 1024 * 1024;
 
 /// Release channel considered by `pyspace self update`.
@@ -112,6 +113,8 @@ pub enum UpdateError {
     Download { url: String, source: reqwest::Error },
     #[error("response from {url} exceeded the size limit of {limit} bytes")]
     ResponseTooLarge { url: String, limit: u64 },
+    #[error("executable `{entry}` in archive exceeds the size limit of {limit} bytes")]
+    BinaryTooLarge { entry: String, limit: u64 },
     #[error("archive extraction failed: {0}")]
     Extract(String),
     #[error("could not locate `{entry}` in archive `{archive}`")]
@@ -583,6 +586,17 @@ fn managed_source_for_path(path: &Path) -> Option<ManagedSource> {
 }
 
 fn is_system_path(normalized: &str) -> bool {
+    let under_system_env = |name: &str| {
+        std::env::var_os(name).is_some_and(|value| {
+            let prefix = value
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let prefix = prefix.trim_end_matches('/');
+            !prefix.is_empty()
+                && (normalized == prefix || normalized.starts_with(&format!("{prefix}/")))
+        })
+    };
     normalized.starts_with("/usr/")
         || normalized.starts_with("/bin/")
         || normalized.starts_with("/sbin/")
@@ -594,6 +608,9 @@ fn is_system_path(normalized: &str) -> bool {
         || normalized.starts_with("c:/program files/")
         || normalized.starts_with("c:/program files (x86)/")
         || normalized.starts_with("c:/windows/")
+        || under_system_env("ProgramFiles")
+        || under_system_env("ProgramFiles(x86)")
+        || under_system_env("SystemRoot")
 }
 
 fn update_cache_dir() -> PathBuf {
@@ -787,8 +804,10 @@ async fn fetch_releases(offline: bool) -> Result<ReleaseData, UpdateError> {
             last_checked: Some(now),
             url: Some(url.clone()),
         };
-        if let Ok(json) = serde_json::to_string_pretty(&updated_meta) {
-            let _ = write_cache_atomic(&meta_path, json.as_bytes());
+        if let Ok(json) = serde_json::to_string_pretty(&updated_meta)
+            && let Err(e) = write_cache_atomic(&meta_path, json.as_bytes())
+        {
+            eprintln!("warning: could not write update cache metadata: {e}");
         }
         return Ok(ReleaseData {
             releases,
@@ -1059,14 +1078,19 @@ async fn download_to_file(
     }
     let mut file = std::fs::File::create(dest).map_err(|e| io_err(dest, e))?;
     let mut total = 0u64;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|source| UpdateError::Download {
-            url: url.to_string(),
-            source,
-        })?
-    {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(source) => {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                return Err(UpdateError::Download {
+                    url: url.to_string(),
+                    source,
+                });
+            }
+        };
         total = total.saturating_add(chunk.len() as u64);
         if total > max_bytes {
             drop(file);
@@ -1077,11 +1101,13 @@ async fn download_to_file(
             });
         }
         if let Err(e) = file.write_all(&chunk) {
+            drop(file);
             let _ = std::fs::remove_file(dest);
             return Err(io_err(dest, e));
         }
     }
     if let Err(e) = file.sync_all() {
+        drop(file);
         let _ = std::fs::remove_file(dest);
         return Err(io_err(dest, e));
     }
@@ -1096,10 +1122,49 @@ fn archive_entry_name(target: &str) -> &'static str {
     }
 }
 
+fn copy_executable_limited<R: Read>(
+    reader: &mut R,
+    dest: &Path,
+    entry_name: &str,
+    limit: u64,
+) -> Result<(), UpdateError> {
+    let result = (|| -> Result<(), UpdateError> {
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .map_err(|e| io_err(dest, e))?;
+        let mut limited = (&mut *reader).take(limit.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut out)
+            .map_err(|e| UpdateError::Extract(e.to_string()))?;
+        if copied > limit {
+            return Err(UpdateError::BinaryTooLarge {
+                entry: entry_name.to_string(),
+                limit,
+            });
+        }
+        out.sync_all().map_err(|e| io_err(dest, e))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    result
+}
+
 fn extract_executable_from_tar(
     archive: &Path,
     dest: &Path,
     entry_name: &str,
+) -> Result<(), UpdateError> {
+    extract_executable_from_tar_limited(archive, dest, entry_name, MAX_EXECUTABLE_BYTES)
+}
+
+fn extract_executable_from_tar_limited(
+    archive: &Path,
+    dest: &Path,
+    entry_name: &str,
+    limit: u64,
 ) -> Result<(), UpdateError> {
     let file = std::fs::File::open(archive).map_err(|e| io_err(archive, e))?;
     let decoder = flate2::read::GzDecoder::new(file);
@@ -1120,13 +1185,7 @@ fn extract_executable_from_tar(
         if path.file_name().and_then(|n| n.to_str()) != Some(entry_name) {
             continue;
         }
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .map_err(|e| io_err(dest, e))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| UpdateError::Extract(e.to_string()))?;
-        out.sync_all().map_err(|e| io_err(dest, e))?;
+        copy_executable_limited(&mut entry, dest, entry_name, limit)?;
         found = true;
         break;
     }
@@ -1144,6 +1203,15 @@ fn extract_executable_from_zip(
     archive: &Path,
     dest: &Path,
     entry_name: &str,
+) -> Result<(), UpdateError> {
+    extract_executable_from_zip_limited(archive, dest, entry_name, MAX_EXECUTABLE_BYTES)
+}
+
+fn extract_executable_from_zip_limited(
+    archive: &Path,
+    dest: &Path,
+    entry_name: &str,
+    limit: u64,
 ) -> Result<(), UpdateError> {
     let file = std::fs::File::open(archive).map_err(|e| io_err(archive, e))?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| UpdateError::Extract(e.to_string()))?;
@@ -1165,13 +1233,7 @@ fn extract_executable_from_zip(
         if !matches {
             continue;
         }
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dest)
-            .map_err(|e| io_err(dest, e))?;
-        std::io::copy(&mut entry, &mut out).map_err(|e| UpdateError::Extract(e.to_string()))?;
-        out.sync_all().map_err(|e| io_err(dest, e))?;
+        copy_executable_limited(&mut entry, dest, entry_name, limit)?;
         found = true;
         break;
     }
@@ -1205,7 +1267,6 @@ fn apply_update_archive(
 ) -> Result<(), UpdateError> {
     #[cfg(unix)]
     {
-        let _ = target;
         unix_replace(archive, target_exe, target)
     }
     #[cfg(windows)]
@@ -1307,7 +1368,7 @@ fn warn_if_gatekeeper_blocks(exe: &Path) {
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
     {
         Ok(child) => child,
@@ -1432,7 +1493,7 @@ fn spawn_windows_swap_helper(
         Move-Item -LiteralPath $env:PYSPACE_SWAP_TARGET -Destination $env:PYSPACE_SWAP_OLD -Force -ErrorAction SilentlyContinue; \
         Move-Item -LiteralPath $env:PYSPACE_SWAP_NEW -Destination $env:PYSPACE_SWAP_TARGET -Force";
 
-    let status = Command::new("powershell.exe")
+    let _detached_helper = Command::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -1454,7 +1515,6 @@ fn spawn_windows_swap_helper(
             path: target_exe.to_path_buf(),
             reason: format!("could not spawn detached swap helper: {e}"),
         })?;
-    let _ = status;
     Ok(())
 }
 
@@ -1780,6 +1840,50 @@ mod tests {
         let out_zip = dir.path().join("out-zip");
         extract_executable(&zip_path, &out_zip, "x86_64-pc-windows-msvc").unwrap();
         assert_eq!(std::fs::read(&out_zip).unwrap(), b"new-zip-binary");
+    }
+
+    #[test]
+    fn tar_and_zip_extraction_reject_oversized_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path().join("pyspace");
+        std::fs::write(&payload, b"0123456789abcdef").unwrap();
+
+        let tar_path = dir.path().join("pyspace-test.tar.gz");
+        {
+            let file = std::fs::File::create(&tar_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut builder = tar::Builder::new(enc);
+            builder.append_path_with_name(&payload, "pyspace").unwrap();
+            let enc = builder.into_inner().unwrap();
+            enc.finish().unwrap();
+        }
+        let out_tar = dir.path().join("out-tar");
+        let err =
+            extract_executable_from_tar_limited(&tar_path, &out_tar, "pyspace", 8).unwrap_err();
+        assert!(
+            matches!(err, UpdateError::BinaryTooLarge { limit: 8, .. }),
+            "{err}"
+        );
+        assert!(!out_tar.exists());
+
+        let zip_path = dir.path().join("pyspace-test.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("pyspace.exe", options).unwrap();
+            writer.write_all(b"0123456789abcdef").unwrap();
+            writer.finish().unwrap();
+        }
+        let out_zip = dir.path().join("out-zip");
+        let err =
+            extract_executable_from_zip_limited(&zip_path, &out_zip, "pyspace.exe", 8).unwrap_err();
+        assert!(
+            matches!(err, UpdateError::BinaryTooLarge { limit: 8, .. }),
+            "{err}"
+        );
+        assert!(!out_zip.exists());
     }
 
     #[cfg(unix)]

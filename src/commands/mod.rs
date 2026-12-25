@@ -126,15 +126,33 @@ pub(crate) fn project_manifest_packages(root: &std::path::Path) -> Vec<String> {
     let Ok(p) = manifest::load(root) else {
         return Vec::new();
     };
+    let specs = p.all_requirements().unwrap_or_else(|_| {
+        let mut raw: Vec<String> = Vec::new();
+        for req in &p.project.dependencies {
+            if !raw.contains(req) {
+                raw.push(req.clone());
+            }
+        }
+        for req in &p.pyspace.dev_dependencies {
+            if !raw.contains(req) {
+                raw.push(req.clone());
+            }
+        }
+        for entries in p.dependency_groups.values() {
+            for entry in entries {
+                if let manifest::DependencyGroupEntry::Requirement(req) = entry
+                    && !raw.contains(req)
+                {
+                    raw.push(req.clone());
+                }
+            }
+        }
+        raw
+    });
     let mut names = Vec::new();
-    for spec in p
-        .project
-        .dependencies
-        .iter()
-        .chain(p.pyspace.dev_dependencies.iter())
-    {
+    for spec in &specs {
         let name = crate::gitignore_registry::strip_specifier(spec);
-        if !name.is_empty() && !names.iter().any(|n| n == &name) {
+        if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
     }
@@ -170,6 +188,12 @@ fn warn_gitignore_registry(source: &str) {
         || source.starts_with("cache (fresh)")
         || source.starts_with("cache (304")
     {
+        return;
+    }
+    if source.starts_with("stale cache") {
+        eprintln!(
+            "warning: .gitignore package registry refresh failed; using cached rules ({source})"
+        );
         return;
     }
     eprintln!(
@@ -274,7 +298,9 @@ pub(crate) async fn reconcile_project_gitignore(root: &std::path::Path) {
     if !cfg.auto_update {
         return;
     }
-    let _ = reconcile_project_gitignore_inner(root, &project_cfg, false).await;
+    if let Err(e) = reconcile_project_gitignore_inner(root, &project_cfg, false).await {
+        eprintln!("warning: failed to update .gitignore: {e}");
+    }
 }
 
 /// Normalized package names from `pyspace.lock` (empty when absent).
@@ -470,7 +496,7 @@ pub(crate) async fn install_lockfile_into(
         };
         // Uninstall any previous version of this package first so stale
         // dist-info dirs, files, and console scripts don't linger.
-        let _ = install::uninstall(&site_packages, &venv_bin, &pkg.name)?;
+        install::uninstall(&site_packages, &venv_bin, &pkg.name)?;
         install::install_wheel(&wheel, &site_packages, &venv_bin)
             .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
         if let Some(pb) = &pkg_pb {
@@ -507,7 +533,7 @@ pub(crate) fn cache_root_for(
     root: &std::path::Path,
     p: &manifest::PyProject,
 ) -> std::path::PathBuf {
-    if let Some(dir) = std::env::var_os("PYSPACE_CACHE_DIR") {
+    if let Some(dir) = std::env::var_os("PYSPACE_CACHE_DIR").filter(|v| !v.is_empty()) {
         return std::path::PathBuf::from(dir);
     }
     match p.pyspace.cache_dir.as_deref() {
@@ -528,7 +554,68 @@ pub(crate) fn project_client(
 ) -> Result<pypi::PyPiClient> {
     let index = std::env::var("PYPI_INDEX_URL")
         .ok()
-        .or_else(|| p.pyspace.index_url.clone());
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            p.pyspace
+                .index_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        });
     let cache_root = cache_root_for(root, p);
     Ok(pypi::PyPiClient::new(index)?.with_metadata_cache(cache::metadata_dir_in(&cache_root)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_packages_include_pep735_dependency_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "demo"
+version = "0.1.0"
+dependencies = ["requests>=2"]
+
+[tool.pyspace]
+dev-dependencies = ["ruff"]
+
+[dependency-groups]
+test = ["pytest", "my-tool[extra]"]
+lint = [{ include-group = "test" }, "mypy"]
+"#,
+        )
+        .unwrap();
+        let packages = project_manifest_packages(dir.path());
+        for expected in ["requests", "ruff", "pytest", "my-tool", "mypy"] {
+            assert!(packages.contains(&expected.to_string()), "{packages:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_packages_fall_back_to_raw_group_entries_on_expansion_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "demo"
+version = "0.1.0"
+dependencies = ["requests"]
+
+[dependency-groups]
+broken = [{ include-group = "missing" }, "still-here"]
+"#,
+        )
+        .unwrap();
+        let packages = project_manifest_packages(dir.path());
+        assert!(packages.contains(&"requests".to_string()), "{packages:?}");
+        assert!(packages.contains(&"still-here".to_string()), "{packages:?}");
+    }
 }

@@ -108,6 +108,35 @@ fn which_all(name: &str) -> Vec<PathBuf> {
     found
 }
 
+/// Versioned interpreter names currently present on PATH (`python3.X`),
+/// discovered by scanning PATH rather than hardcoding a version ceiling.
+fn which_versioned_python3() -> Vec<PathBuf> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let mut found = Vec::new();
+    for dir in std::env::split_paths(&path_var) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(version) = name.strip_prefix("python3.") else {
+                continue;
+            };
+            let version = version.strip_suffix(".exe").unwrap_or(version);
+            if !version.is_empty() && version.chars().all(|c| c.is_ascii_digit()) {
+                let path = entry.path();
+                if path.is_file() {
+                    found.push(path);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// Discover all Python interpreters on PATH plus known version-manager dirs.
 pub fn discover() -> Vec<Interpreter> {
     let mut candidates: BTreeSet<PathBuf> = BTreeSet::new();
@@ -115,10 +144,8 @@ pub fn discover() -> Vec<Interpreter> {
     for name in ["python3", "python"] {
         candidates.extend(which_all(name));
     }
-    // Common versioned names on PATH: python3.12, python3.11, ...
-    for minor in (8..=14).rev() {
-        candidates.extend(which_all(&format!("python3.{minor}")));
-    }
+    // Versioned names on PATH: python3.12, python3.13, ...
+    candidates.extend(which_versioned_python3());
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     if let Some(home) = home {
@@ -200,7 +227,7 @@ pub fn explain(
     // Explicit CLI/manifest spec wins and must resolve — silently falling
     // back to a different interpreter would hide a missing/unavailable pin.
     if let Some(spec) = spec {
-        let found = match_spec(&interpreters, spec)
+        let found = match_spec_in(&interpreters, spec, Some(project_root))
             .ok_or_else(|| PythonError::NoMatch(spec.to_string()))?;
         return Ok((found, format!("explicit spec `{spec}`")));
     }
@@ -208,15 +235,18 @@ pub fn explain(
     // Explicit env var: path or "major.minor" spec.
     if let Some(spec) = std::env::var_os("PYSPACE_PYTHON") {
         let spec = spec.to_string_lossy();
-        if let Some(found) = match_spec(&interpreters, &spec) {
+        let spec = spec.trim();
+        if !spec.is_empty() {
+            let found = match_spec_in(&interpreters, spec, Some(project_root))
+                .ok_or_else(|| PythonError::NoMatch(spec.to_string()))?;
             return Ok((found, format!("PYSPACE_PYTHON=`{spec}`")));
         }
     }
 
     // .python-version file in project root.
-    if let Some(spec) = read_python_version_file(project_root)
-        && let Some(found) = match_spec(&interpreters, &spec)
-    {
+    if let Some(spec) = read_python_version_file(project_root) {
+        let found = match_spec_in(&interpreters, &spec, Some(project_root))
+            .ok_or_else(|| PythonError::NoMatch(spec.clone()))?;
         return Ok((found, format!(".python-version=`{spec}`")));
     }
 
@@ -239,11 +269,32 @@ fn best_default(mut interpreters: Vec<Interpreter>) -> Option<Interpreter> {
     interpreters.into_iter().next()
 }
 
+#[cfg(test)]
 fn match_spec(interpreters: &[Interpreter], spec: &str) -> Option<Interpreter> {
+    match_spec_in(interpreters, spec, None)
+}
+
+fn match_spec_in(
+    interpreters: &[Interpreter],
+    spec: &str,
+    base: Option<&Path>,
+) -> Option<Interpreter> {
     let spec = spec.trim();
-    // Exact path?
-    let as_path = PathBuf::from(spec);
-    if as_path.is_absolute()
+    // Exact (absolute or relative) path?
+    let mut as_path = PathBuf::from(spec);
+    let looks_relative_path =
+        spec.starts_with('.') || spec.starts_with('~') || spec.contains('/') || spec.contains('\\');
+    if let Some(rest) = spec.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            as_path = PathBuf::from(home).join(rest);
+        }
+    } else if !as_path.is_absolute()
+        && looks_relative_path
+        && let Some(base) = base
+    {
+        as_path = base.join(as_path);
+    }
+    if (as_path.is_absolute() || looks_relative_path)
         && as_path.is_file()
         && let Ok((implementation, version)) = query(&as_path)
     {
@@ -337,6 +388,31 @@ mod tests {
         assert!(match_spec(&fake, "3.11.9.4").is_none());
         assert!(match_spec(&fake, "3.11.x").is_none());
         assert!(match_spec(&fake, "3.11.").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn match_spec_resolves_relative_and_tilde_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-python");
+        std::fs::write(&script, "#!/bin/sh\necho cpython 3 12 7\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let found = match_spec_in(&[], "./fake-python", Some(dir.path())).unwrap();
+        assert_eq!(found.path, dir.path().join("./fake-python"));
+        assert_eq!(found.version.minor, 12);
+        assert!(match_spec_in(&[], "../missing", Some(dir.path())).is_none());
+    }
+
+    #[test]
+    fn invalid_python_version_file_does_not_silently_fall_back() {
+        if discover().is_empty() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".python-version"), "99.99\n").unwrap();
+        let err = select(dir.path()).unwrap_err();
+        assert!(matches!(err, PythonError::NoMatch(ref s) if s == "99.99"));
     }
 
     #[test]

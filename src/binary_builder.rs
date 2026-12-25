@@ -241,6 +241,8 @@ pub struct BinaryPlan {
     pub venv_python: PathBuf,
     pub bundler_path: PathBuf,
     pub bundler_present: bool,
+    /// Whether a missing bundler may be installed automatically.
+    pub auto_install: bool,
     /// Installer command when the bundler is missing.
     pub installer: Option<CommandSpec>,
     pub bundler_command: CommandSpec,
@@ -602,9 +604,10 @@ fn cc_override_executable(cc: &OsStr) -> Option<String> {
 /// Find a reachable C compiler without spawning anything. `cc_override`
 /// (the `CC` environment variable) takes precedence, then platform defaults.
 pub fn find_c_compiler_in_path(path_var: &OsStr, cc_override: Option<&OsStr>) -> Option<PathBuf> {
-    if let Some(cc) = cc_override
-        && let Some(first) = cc_override_executable(cc)
-    {
+    if let Some(cc) = cc_override {
+        // An explicitly set CC never falls back to auto-detection; an empty
+        // or unresolvable override is an error reported by the caller.
+        let first = cc_override_executable(cc)?;
         return resolve_program_in_path(&first, path_var).filter(|path| compiler_path_usable(path));
     }
     let candidates: &[&str] = if cfg!(windows) {
@@ -620,9 +623,7 @@ pub fn find_c_compiler_in_path(path_var: &OsStr, cc_override: Option<&OsStr>) ->
 fn verify_c_compiler() -> Result<(), BinaryError> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let cc = std::env::var_os("CC");
-    if let Some(cc) = cc.as_deref()
-        && cc_override_executable(cc).is_some()
-    {
+    if let Some(cc) = cc.as_deref() {
         if find_c_compiler_in_path(&path_var, Some(cc)).is_some() {
             return Ok(());
         }
@@ -806,8 +807,8 @@ pub fn plan_build(
     if !bundler_present && !options.auto_install {
         let install = installer
             .as_ref()
-            .map(CommandSpec::display)
-            .unwrap_or_else(|| format!("install {}", options.backend.pip_package()));
+            .expect("installer command is present when the bundler is missing")
+            .display();
         return Err(BinaryError::BundlerMissing {
             backend: options.backend,
             venv: venv_root,
@@ -854,6 +855,7 @@ pub fn plan_build(
         venv_python,
         bundler_path,
         bundler_present,
+        auto_install: options.auto_install,
         installer,
         bundler_command,
         archive_path,
@@ -1292,6 +1294,18 @@ pub fn execute_build(plan: &BinaryPlan) -> Result<BinaryBuildResult, BinaryError
     }
 
     if !plan.bundler_present || !is_executable_file(&plan.bundler_path) {
+        if !plan.auto_install {
+            let install = plan
+                .installer
+                .as_ref()
+                .map(CommandSpec::display)
+                .unwrap_or_else(|| format!("install {}", plan.backend.pip_package()));
+            return Err(BinaryError::BundlerMissing {
+                backend: plan.backend,
+                venv: plan.venv_root.clone(),
+                install,
+            });
+        }
         let installer = plan
             .installer
             .clone()
@@ -2157,6 +2171,9 @@ mod tests {
             find_c_compiler_in_path(&path_var, Some(OsStr::new("mycc"))),
             Some(cc)
         );
+        // Explicitly set but blank/quoted-empty CC must not fall back.
+        assert!(find_c_compiler_in_path(&path_var, Some(OsStr::new(""))).is_none());
+        assert!(find_c_compiler_in_path(&path_var, Some(OsStr::new("\"\" --flag"))).is_none());
     }
 
     #[test]

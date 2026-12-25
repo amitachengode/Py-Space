@@ -118,7 +118,6 @@ pub fn strip_specifier(spec: &str) -> String {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[allow(dead_code)]
 pub struct PackagesToml {
     #[serde(default)]
     pub schema_version: u32,
@@ -162,8 +161,12 @@ impl RuleSet {
 
     pub fn lookup(&self, name: &str) -> Option<Vec<String>> {
         let mut key = normalize_package_name(name);
-        if let Some(canon) = self.aliases.get(&key) {
-            key = canon.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        while seen.insert(key.clone()) {
+            match self.aliases.get(&key) {
+                Some(canon) => key = canon.clone(),
+                None => break,
+            }
         }
         self.packages.get(&key).cloned()
     }
@@ -180,11 +183,20 @@ impl RuleSet {
     }
 }
 
+/// Package names are written into `# pyspace: <name>` section headers.
+/// Reject whitespace/control characters and leading `#` so malformed input
+/// cannot inject new lines or fake headers.
+pub fn is_safe_package_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('#')
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 fn normalize_package_map(map: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     for (k, v) in map {
         let key = normalize_package_name(&k);
-        if key.is_empty() {
+        if !is_safe_package_name(&key) {
             continue;
         }
         let patterns = sanitize_patterns(v);
@@ -197,12 +209,29 @@ fn normalize_package_map(map: BTreeMap<String, Vec<String>>) -> BTreeMap<String,
 }
 
 fn normalize_alias_map(map: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
+    let mut direct = BTreeMap::new();
     for (k, v) in map {
         let key = normalize_package_name(&k);
         let val = normalize_package_name(&v);
-        if !key.is_empty() && !val.is_empty() && key != val {
-            out.insert(key, val);
+        if is_safe_package_name(&key) && is_safe_package_name(&val) && key != val {
+            direct.insert(key, val);
+        }
+    }
+    // Collapse alias chains to their final target and drop cycles.
+    let mut out = BTreeMap::new();
+    for key in direct.keys() {
+        let mut current = key.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cycle = false;
+        while let Some(next) = direct.get(&current) {
+            if !seen.insert(current.clone()) {
+                cycle = true;
+                break;
+            }
+            current = next.clone();
+        }
+        if !cycle && current != *key {
+            out.insert(key.clone(), current);
         }
     }
     out
@@ -235,8 +264,9 @@ pub fn is_safe_pattern(pattern: &str) -> bool {
     if !base.chars().any(|c| c != '*' && c != '?' && c != '.') {
         return false;
     }
-    // Reject negation/anchored-dangerous forms in managed rules.
-    if pattern.starts_with('!') {
+    // Reject negation/comment forms in managed rules; a leading `#` would
+    // turn the pattern into a comment or fake section header.
+    if pattern.starts_with('!') || pattern.starts_with('#') {
         return false;
     }
     true
@@ -254,13 +284,14 @@ pub fn sanitize_patterns(patterns: Vec<String>) -> Vec<String> {
 }
 
 pub fn cache_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME") {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir).join("pyspace/registry/gitignore");
     }
-    if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         return PathBuf::from(dir).join("pyspace/cache/registry/gitignore");
     }
     std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
         .map(|h| PathBuf::from(h).join(".cache/pyspace/registry/gitignore"))
         .unwrap_or_else(|| PathBuf::from(".cache/pyspace/registry/gitignore"))
 }
@@ -324,8 +355,23 @@ fn is_fresh(meta: &RegistryMeta, ttl: Duration) -> bool {
     now_unix().saturating_sub(fetched_at) < ttl.as_secs()
 }
 
+/// Cache metadata is scoped to the registry base URL; switching
+/// `PYSPACE_REGISTRY_URL` must not reuse another registry's cache freshness
+/// or ETag.
+fn meta_matches_base(meta: &RegistryMeta, base: &str) -> bool {
+    meta.url
+        .as_deref()
+        .and_then(|url| url.strip_prefix(base))
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 fn parse_rules(packages_toml: &str, aliases_json: &str) -> Option<RuleSet> {
     let packages: PackagesToml = toml::from_str(packages_toml).ok()?;
+    // 0 = unversioned/legacy; reject future schema versions instead of
+    // guessing at their semantics.
+    if packages.schema_version != 0 && packages.schema_version != SUPPORTED_SCHEMA_VERSION {
+        return None;
+    }
     let aliases: BTreeMap<String, String> = if aliases_json.trim().is_empty() {
         BTreeMap::new()
     } else {
@@ -373,13 +419,13 @@ fn validate_registry_base(raw: &str) -> Option<String> {
         return None;
     }
     let url = reqwest::Url::parse(trimmed).ok()?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str().filter(|h| !h.is_empty())?;
     match url.scheme() {
         "https" => Some(trimmed.to_string()),
         "http" => {
-            if !url.username().is_empty() || url.password().is_some() {
-                return None;
-            }
-            let host = url.host_str()?;
             let loopback = host.eq_ignore_ascii_case("localhost")
                 || host
                     .trim_start_matches('[')
@@ -409,6 +455,25 @@ pub fn disabled_by_env() -> bool {
     env_truthy("PYSPACE_NO_GITIGNORE")
 }
 
+const MAX_REGISTRY_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+async fn response_text_limited(mut resp: reqwest::Response) -> Result<String, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_REGISTRY_FILE_BYTES)
+    {
+        return Err("registry response is too large".to_string());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() as u64 + chunk.len() as u64 > MAX_REGISTRY_FILE_BYTES {
+            return Err("registry response is too large".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|e| e.to_string())
+}
+
 async fn fetch_text(
     client: &reqwest::Client,
     url: &str,
@@ -428,14 +493,16 @@ async fn fetch_text(
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let text = response_text_limited(resp).await?;
     Ok(Some(text))
 }
 
 async fn refresh_remote(dir: &Path, force: bool) -> Result<(RuleSet, String), String> {
     let base = registry_base_url();
     let meta = read_meta(dir);
+    let base_matches = meta_matches_base(&meta, &base);
     if !force
+        && base_matches
         && is_fresh(&meta, ttl())
         && let Some(cached) = load_cached(dir)
     {
@@ -464,18 +531,25 @@ async fn refresh_remote(dir: &Path, force: bool) -> Result<(RuleSet, String), St
     let packages_url = format!("{base}/{packages_rel}");
     let aliases_url = format!("{base}/{aliases_rel}");
 
-    let packages_resp = client.get(&packages_url).header(
+    // Only revalidate when the cached body belongs to this exact packages
+    // URL and still parses; otherwise a 304 would leave us with no usable
+    // cache. A corrupt/missing cache therefore triggers a full refetch.
+    let can_revalidate = base_matches
+        && meta.url.as_deref() == Some(packages_url.as_str())
+        && load_cached(dir).is_some();
+    let packages_req = client.get(&packages_url).header(
         "User-Agent",
         concat!("pyspace-cli/", env!("CARGO_PKG_VERSION")),
     );
-    let packages_resp = if let Some(etag) = meta.etag.as_deref().filter(|e| !e.is_empty()) {
-        packages_resp.header("If-None-Match", etag)
+    let packages_req = if can_revalidate {
+        match meta.etag.as_deref().filter(|e| !e.is_empty()) {
+            Some(etag) => packages_req.header("If-None-Match", etag),
+            None => packages_req,
+        }
     } else {
-        packages_resp
-    }
-    .send()
-    .await
-    .map_err(|e| e.to_string())?;
+        packages_req
+    };
+    let packages_resp = packages_req.send().await.map_err(|e| e.to_string())?;
 
     if packages_resp.status() == reqwest::StatusCode::NOT_MODIFIED {
         let mut new_meta = meta.clone();
@@ -502,13 +576,20 @@ async fn refresh_remote(dir: &Path, force: bool) -> Result<(RuleSet, String), St
         .get(reqwest::header::ETAG)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
-    let packages_text = packages_resp.text().await.map_err(|e| e.to_string())?;
+    let packages_text = response_text_limited(packages_resp).await?;
 
     // Aliases are optional; failure falls back to empty/cached aliases.
+    let cached_aliases = || {
+        if base_matches {
+            std::fs::read_to_string(aliases_path(dir)).unwrap_or_else(|_| "{}".into())
+        } else {
+            "{}".to_string()
+        }
+    };
     let aliases_text = match fetch_text(&client, &aliases_url, None).await {
         Ok(Some(text)) => text,
-        Ok(None) => std::fs::read_to_string(aliases_path(dir)).unwrap_or_else(|_| "{}".into()),
-        Err(_) => std::fs::read_to_string(aliases_path(dir)).unwrap_or_else(|_| "{}".into()),
+        Ok(None) => cached_aliases(),
+        Err(_) => cached_aliases(),
     };
 
     // Validate before writing.
@@ -536,12 +617,21 @@ async fn refresh_remote(dir: &Path, force: bool) -> Result<(RuleSet, String), St
 
 /// Resolve rules for gitignore from remote registry/cache.
 /// Never errors for network issues; falls back to stale cache, then empty defaults.
+fn load_cached_for_current_base(dir: &Path) -> Option<RuleSet> {
+    let base = registry_base_url();
+    let meta = read_meta(dir);
+    if !meta_matches_base(&meta, &base) {
+        return None;
+    }
+    load_cached(dir)
+}
+
 pub async fn resolve_rules(force_refresh: bool) -> (RuleSet, String) {
     let dir = cache_dir();
     match refresh_remote(&dir, force_refresh).await {
         Ok((remote, source)) => (remote, source),
         Err(reason) => {
-            if let Some(cached) = load_cached(&dir) {
+            if let Some(cached) = load_cached_for_current_base(&dir) {
                 (cached, format!("stale cache ({reason})"))
             } else {
                 (
@@ -556,7 +646,7 @@ pub async fn resolve_rules(force_refresh: bool) -> (RuleSet, String) {
 /// Synchronous/offline resolver: cache if present, else empty defaults. No network.
 pub fn resolve_rules_offline() -> (RuleSet, String) {
     let dir = cache_dir();
-    if let Some(cached) = load_cached(&dir) {
+    if let Some(cached) = load_cached_for_current_base(&dir) {
         return (cached, "cache".to_string());
     }
     (
@@ -568,7 +658,7 @@ pub fn resolve_rules_offline() -> (RuleSet, String) {
 pub fn status() -> RegistryStatus {
     let dir = cache_dir();
     let meta = read_meta(&dir);
-    let fresh = is_fresh(&meta, ttl());
+    let fresh = meta_matches_base(&meta, &registry_base_url()) && is_fresh(&meta, ttl());
     let (rules, source) = resolve_rules_offline();
     RegistryStatus {
         cache_dir: dir,
@@ -695,10 +785,32 @@ mod tests {
     }
 
     #[test]
-    fn packages_toml_tolerates_updated_at() {
+    fn packages_toml_tolerates_updated_at_and_rejects_future_schema() {
         let text = "schema_version = 1\nupdated_at = \"2026-12-20\"\n\n[packages]\npytest = [\".pytest_cache/\"]\n";
         let rules = parse_rules(text, "{}").unwrap();
         assert!(rules.lookup("pytest").is_some());
+
+        // Missing schema_version means legacy/unversioned (0).
+        let legacy = "[packages]\npytest = [\".pytest_cache/\"]\n";
+        assert!(parse_rules(legacy, "{}").is_some());
+
+        let future = "schema_version = 2\n[packages]\npytest = [\".pytest_cache/\"]\n";
+        assert!(parse_rules(future, "{}").is_none());
+    }
+
+    #[test]
+    fn registry_cache_metadata_is_scoped_to_base_url() {
+        let meta = RegistryMeta {
+            url: Some("https://registry.example/base/gitignore/packages.toml".to_string()),
+            ..RegistryMeta::default()
+        };
+        assert!(meta_matches_base(&meta, "https://registry.example/base"));
+        assert!(!meta_matches_base(&meta, "https://registry.example/bas"));
+        assert!(!meta_matches_base(&meta, "https://other.example/base"));
+        assert!(!meta_matches_base(
+            &RegistryMeta::default(),
+            "https://registry.example"
+        ));
     }
 
     #[test]
@@ -708,7 +820,25 @@ mod tests {
         assert!(!is_safe_pattern("/"));
         assert!(!is_safe_pattern(".*"));
         assert!(!is_safe_pattern("!.env"));
+        assert!(!is_safe_pattern("# pyspace: evil"));
         assert!(is_safe_pattern(".env"));
         assert!(is_safe_pattern(".coverage.*"));
+    }
+
+    #[test]
+    fn alias_chains_collapse_and_cycles_are_dropped() {
+        let mut aliases = BTreeMap::new();
+        aliases.insert("a".to_string(), "b".to_string());
+        aliases.insert("b".to_string(), "c".to_string());
+        aliases.insert("x".to_string(), "y".to_string());
+        aliases.insert("y".to_string(), "x".to_string());
+        let resolved = normalize_alias_map(aliases);
+        assert_eq!(resolved.get("a").map(String::as_str), Some("c"));
+        assert_eq!(resolved.get("b").map(String::as_str), Some("c"));
+        assert!(!resolved.contains_key("x"));
+        assert!(!resolved.contains_key("y"));
+        let mut unsafe_aliases = BTreeMap::new();
+        unsafe_aliases.insert("bad name".to_string(), "target".to_string());
+        assert!(!normalize_alias_map(unsafe_aliases).contains_key("bad name"));
     }
 }

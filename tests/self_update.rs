@@ -363,12 +363,26 @@ fn copy_binary(dest: &Path) {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).unwrap();
     }
-    std::fs::copy(env!("CARGO_BIN_EXE_pyspace"), dest).unwrap();
+    // Copy under a non-executed sibling name, then rename into place once
+    // the writable handle is closed. Executing a file while another parallel
+    // test thread still has it open for writing can fail with ETXTBSY.
+    let staged = dest.with_file_name(format!(
+        ".{}.{}.copying",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pyspace"),
+        std::process::id()
+    ));
+    std::fs::copy(env!("CARGO_BIN_EXE_pyspace"), &staged).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(&staged, dest).unwrap();
 }
 
 fn update_command(

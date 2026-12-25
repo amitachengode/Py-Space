@@ -97,6 +97,28 @@ fn read_build_system(srcdir: &Path) -> Result<BuildSystem, BuildError> {
 
 /// Unpack a `.tar.gz`/`.zip` sdist archive into `dest`, returning the
 /// directory containing the actual source tree.
+const MAX_SDIST_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_SDIST_ENTRIES: usize = 100_000;
+
+fn copy_entry_limited<R: Read + ?Sized>(
+    reader: &mut R,
+    out: &mut std::fs::File,
+    extracted: &mut u64,
+    limit: u64,
+) -> std::io::Result<()> {
+    let remaining = limit.saturating_sub(*extracted);
+    let mut limited = (&mut *reader).take(remaining.saturating_add(1));
+    let copied = std::io::copy(&mut limited, out)?;
+    if copied > remaining {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("sdist archive expands beyond the {limit}-byte limit"),
+        ));
+    }
+    *extracted += copied;
+    Ok(())
+}
+
 fn unpack_sdist(archive: &Path, dest: &Path) -> Result<PathBuf, BuildError> {
     let name = archive
         .file_name()
@@ -124,7 +146,25 @@ fn unpack_sdist(archive: &Path, dest: &Path) -> Result<PathBuf, BuildError> {
 /// Extract tar entries, stripping a single common top-level component is
 /// NOT done here — sdists already nest under `name-version/`.
 fn unpack_tar<R: Read>(ar: &mut tar::Archive<R>, dest: &Path) -> std::io::Result<()> {
+    unpack_tar_limited(ar, dest, MAX_SDIST_EXTRACTED_BYTES, MAX_SDIST_ENTRIES)
+}
+
+fn unpack_tar_limited<R: Read>(
+    ar: &mut tar::Archive<R>,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> std::io::Result<()> {
+    let mut entries = 0usize;
+    let mut extracted = 0u64;
     for entry in ar.entries()? {
+        entries += 1;
+        if entries > max_entries {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("sdist archive contains more than {max_entries} entries"),
+            ));
+        }
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         let rel = sanitize(&path);
@@ -173,10 +213,15 @@ fn unpack_tar<R: Read>(ar: &mut tar::Archive<R>, dest: &Path) -> std::io::Result
             if let Some(p) = out.parent() {
                 std::fs::create_dir_all(p)?;
             }
+            let mode = entry.header().mode().ok();
             let mut f = std::fs::File::create(&out)?;
-            std::io::copy(&mut entry, &mut f)?;
+            if let Err(e) = copy_entry_limited(&mut entry, &mut f, &mut extracted, max_bytes) {
+                drop(f);
+                let _ = std::fs::remove_file(&out);
+                return Err(e);
+            }
             #[cfg(unix)]
-            if let Ok(mode) = entry.header().mode() {
+            if let Some(mode) = mode {
                 use std::os::unix::fs::PermissionsExt;
                 let _ =
                     std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o777));
@@ -187,10 +232,30 @@ fn unpack_tar<R: Read>(ar: &mut tar::Archive<R>, dest: &Path) -> std::io::Result
     Ok(())
 }
 
-fn unpack_zip(z: &mut zip::ZipArchive<std::fs::File>, dest: &Path) -> zip::result::ZipResult<()> {
+fn zip_io_error(error: zip::result::ZipError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string())
+}
+
+fn unpack_zip(z: &mut zip::ZipArchive<std::fs::File>, dest: &Path) -> std::io::Result<()> {
+    unpack_zip_limited(z, dest, MAX_SDIST_EXTRACTED_BYTES, MAX_SDIST_ENTRIES)
+}
+
+fn unpack_zip_limited(
+    z: &mut zip::ZipArchive<std::fs::File>,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> std::io::Result<()> {
+    let mut extracted = 0u64;
+    if z.len() > max_entries {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("sdist archive contains more than {max_entries} entries"),
+        ));
+    }
     for i in 0..z.len() {
-        let mut entry = z.by_index(i)?;
-        let name = entry.name()?.into_owned();
+        let mut entry = z.by_index(i).map_err(zip_io_error)?;
+        let name = entry.name().map_err(zip_io_error)?.into_owned();
         if name.ends_with('/') {
             continue;
         }
@@ -202,7 +267,11 @@ fn unpack_zip(z: &mut zip::ZipArchive<std::fs::File>, dest: &Path) -> zip::resul
             std::fs::create_dir_all(p)?;
         }
         let mut f = std::fs::File::create(&out)?;
-        std::io::copy(&mut entry, &mut f)?;
+        if let Err(e) = copy_entry_limited(&mut entry, &mut f, &mut extracted, max_bytes) {
+            drop(f);
+            let _ = std::fs::remove_file(&out);
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -389,6 +458,19 @@ fn wheel_build_key(ctx: &BuildContext<'_>, sdist: &DistFile) -> String {
         .collect()
 }
 
+/// Marker files store a bare wheel basename. Reject paths/traversal so a
+/// stale or tampered marker cannot select a file outside the wheel cache.
+fn safe_cached_wheel_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.ends_with(".whl")
+        && !name.contains(['/', '\\'])
+        && name != "."
+        && name != ".."
+        && Path::new(name)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 /// Build a wheel from an sdist `DistFile`. Returns the path to the built
 /// `.whl` inside `wheel_cache` (cached across runs via a marker file).
 pub async fn build_wheel(
@@ -404,9 +486,10 @@ pub async fn build_wheel(
         .join(format!("{}.built", wheel_build_key(ctx, sdist)));
     if let Ok(text) = std::fs::read_to_string(&marker)
         && let Some(name) = text.lines().next()
+        && safe_cached_wheel_name(name)
     {
         let candidate = ctx.wheel_cache.join(name);
-        if candidate.exists() {
+        if candidate.is_file() {
             return Ok(candidate);
         }
     }
@@ -657,6 +740,22 @@ mod tests {
     }
 
     #[test]
+    fn cached_wheel_marker_names_are_restricted_to_basenames() {
+        assert!(safe_cached_wheel_name("pkg-1.0-py3-none-any.whl"));
+        for bad in [
+            "",
+            "pkg.tar.gz",
+            "../pkg-1.0-py3-none-any.whl",
+            "dir/pkg-1.0-py3-none-any.whl",
+            "dir\\pkg-1.0-py3-none-any.whl",
+            ".",
+            "..",
+        ] {
+            assert!(!safe_cached_wheel_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn unpack_tar_gz_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         // Build a .tar.gz in memory.
@@ -734,5 +833,73 @@ mod tests {
             );
         }
         assert!(src.join("escape").symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn unpack_limits_reject_excessive_bytes_and_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let tar_path = dir.path().join("big.tar.gz");
+        {
+            let f = std::fs::File::create(&tar_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tw = tar::Builder::new(enc);
+            for (name, data) in [
+                ("pkg/a.py", b"0123456789abcdef".as_slice()),
+                ("pkg/b.py", b"abc".as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                tw.append_data(&mut header, name, data).unwrap();
+            }
+            tw.finish().unwrap();
+        }
+        let dest = dir.path().join("tar-out");
+        std::fs::create_dir_all(&dest).unwrap();
+        {
+            let f = std::fs::File::open(&tar_path).unwrap();
+            let gz = flate2::read::GzDecoder::new(f);
+            let mut ar = tar::Archive::new(gz);
+            let err = unpack_tar_limited(&mut ar, &dest, 8, 10).unwrap_err();
+            assert!(err.to_string().contains("expands beyond"), "{err}");
+        }
+        let dest = dir.path().join("tar-out-entries");
+        std::fs::create_dir_all(&dest).unwrap();
+        {
+            let f = std::fs::File::open(&tar_path).unwrap();
+            let gz = flate2::read::GzDecoder::new(f);
+            let mut ar = tar::Archive::new(gz);
+            let err = unpack_tar_limited(&mut ar, &dest, 1024, 1).unwrap_err();
+            assert!(err.to_string().contains("more than 1 entries"), "{err}");
+        }
+
+        let zip_path = dir.path().join("big.zip");
+        {
+            let f = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("pkg/a.py", opts).unwrap();
+            std::io::Write::write_all(&mut zw, b"0123456789abcdef").unwrap();
+            zw.start_file("pkg/b.py", opts).unwrap();
+            std::io::Write::write_all(&mut zw, b"abc").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest = dir.path().join("zip-out");
+        std::fs::create_dir_all(&dest).unwrap();
+        {
+            let f = std::fs::File::open(&zip_path).unwrap();
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            let err = unpack_zip_limited(&mut z, &dest, 8, 10).unwrap_err();
+            assert!(err.to_string().contains("expands beyond"), "{err}");
+        }
+        let dest = dir.path().join("zip-out-entries");
+        std::fs::create_dir_all(&dest).unwrap();
+        {
+            let f = std::fs::File::open(&zip_path).unwrap();
+            let mut z = zip::ZipArchive::new(f).unwrap();
+            let err = unpack_zip_limited(&mut z, &dest, 1024, 1).unwrap_err();
+            assert!(err.to_string().contains("more than 1 entries"), "{err}");
+        }
     }
 }

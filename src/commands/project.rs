@@ -8,6 +8,45 @@ use super::{cache_root_for, ensure_venv, gitignore_extras, project_client};
 use crate::cli;
 use crate::{gitignore, install, lock, project, pypi, python, source, ui, venv};
 
+fn read_optional_file(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn restore_file(path: &std::path::Path, backup: &Option<Vec<u8>>) -> std::io::Result<()> {
+    match backup {
+        Some(bytes) => std::fs::write(path, bytes),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+fn rollback_manifest_and_lock(
+    root: &std::path::Path,
+    manifest_backup: &[u8],
+    lock_backup: &Option<Vec<u8>>,
+) -> Result<(), String> {
+    let manifest = root.join("pyproject.toml");
+    let mut failures = Vec::new();
+    if let Err(e) = std::fs::write(&manifest, manifest_backup) {
+        failures.push(format!("pyproject.toml: {e}"));
+    }
+    if let Err(e) = restore_file(&lock::lock_path(root), lock_backup) {
+        failures.push(format!("{}: {e}", lock::LOCK_FILE));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
+}
+
 /// Dependency-group selection shared by `sync`, `run`, `tree`, and `export`.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GroupSelection {
@@ -125,11 +164,27 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
         return Ok(());
     }
     ensure_venv(&root, python_spec.as_deref())?;
-    // Snapshot the manifest so a failed lock/sync can roll the edit
-    // back without touching pre-existing entries for the same
+    // Snapshot the manifest and lockfile so a failed lock/sync can roll
+    // both edits back without touching pre-existing entries for the same
     // package (remove_dependency would delete those too).
-    let manifest_backup = std::fs::read_to_string(root.join("pyproject.toml"))?;
+    let manifest_backup = std::fs::read(root.join("pyproject.toml"))?;
+    let lock_backup = read_optional_file(&lock::lock_path(&root))?;
     project::add_dependency(&root, &package_arg, args.dev)?;
+    // If locking/syncing fails, roll the manifest and lockfile edits back
+    // so a bad requirement doesn't leave the project permanently broken.
+    let result = async {
+        lock_project(false).await?;
+        sync_project(false, false, &GroupSelection::default()).await
+    }
+    .await;
+    if let Err(e) = result {
+        if let Err(rollback) = rollback_manifest_and_lock(&root, &manifest_backup, &lock_backup) {
+            return Err(anyhow::anyhow!(
+                "add failed: {e}; ALSO failed to roll back project files: {rollback}"
+            ));
+        }
+        return Err(e.context("add failed; manifest and lockfile edits rolled back"));
+    }
     println!(
         "Added `{}` to {}",
         package_arg,
@@ -139,22 +194,6 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
             "dependencies"
         }
     );
-    // If locking/syncing fails, roll the manifest edit back so a
-    // bad requirement doesn't leave pyproject.toml permanently
-    // broken.
-    let result = async {
-        lock_project(false).await?;
-        sync_project(false, false, &GroupSelection::default()).await
-    }
-    .await;
-    if let Err(e) = result {
-        if let Err(rollback) = std::fs::write(root.join("pyproject.toml"), &manifest_backup) {
-            return Err(anyhow::anyhow!(
-                "add failed: {e}; ALSO failed to roll back pyproject.toml: {rollback}"
-            ));
-        }
-        return Err(e.context("add failed; manifest edit rolled back"));
-    }
     if !args.no_gitignore {
         let pkg_name = crate::gitignore_registry::strip_specifier(&package_arg);
         // Best-effort: never fail a successful add because registry is unavailable.
@@ -208,21 +247,34 @@ pub(crate) async fn remove(args: &cli::RemoveArgs) -> Result<()> {
         }
         return Ok(());
     }
+    let manifest_backup = std::fs::read(root.join("pyproject.toml"))?;
+    let lock_backup = read_optional_file(&lock::lock_path(&root))?;
     let removed = project::remove_dependency(&root, &args.package)?;
     if removed == 0 {
         println!("`{}` not found in manifest", args.package);
         return Ok(());
     }
     let python_spec = project::load(&cwd)?.pyspace.python.clone();
-    ensure_venv(&root, python_spec.as_deref())?;
+    let result = async {
+        ensure_venv(&root, python_spec.as_deref())?;
+        lock_project(false).await?;
+        sync_project(false, false, &GroupSelection::default()).await
+    }
+    .await;
+    if let Err(e) = result {
+        if let Err(rollback) = rollback_manifest_and_lock(&root, &manifest_backup, &lock_backup) {
+            return Err(anyhow::anyhow!(
+                "remove failed: {e}; ALSO failed to roll back project files: {rollback}"
+            ));
+        }
+        return Err(e.context("remove failed; manifest and lockfile edits rolled back"));
+    }
     println!(
         "Removed `{}` ({} entr{})",
         args.package,
         removed,
         if removed == 1 { "y" } else { "ies" }
     );
-    lock_project(false).await?;
-    sync_project(false, false, &GroupSelection::default()).await?;
     if !args.keep_gitignore {
         // Reconcile removes orphaned managed sections while keeping shared patterns.
         super::reconcile_project_gitignore(&root).await;
@@ -601,7 +653,7 @@ pub(crate) fn export_requirements(args: &cli::ExportArgs) -> Result<()> {
                     } else {
                         root.join(path)
                     };
-                    lines.push(format!("{} @ file://{}", pkg.name, abs.display()));
+                    lines.push(format!("{} @ {}", pkg.name, source::file_url(&abs)));
                 } else if let Some(git) = &src.git {
                     lines.push(format!("{} @ git+{}", pkg.name, git));
                 }

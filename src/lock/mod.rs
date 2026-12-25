@@ -136,10 +136,29 @@ pub fn from_resolution(resolution: &Resolution, requires_python: Option<String>)
 pub fn write(lock: &Lockfile, project_root: &Path) -> Result<PathBuf, LockError> {
     let path = lock_path(project_root);
     let text = toml::to_string_pretty(lock)?;
-    std::fs::write(&path, text).map_err(|e| LockError::Io {
-        path: path.clone(),
-        source: e,
-    })?;
+    let io_err = |path: PathBuf, source: std::io::Error| LockError::Io { path, source };
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = project_root.join(format!(".{LOCK_FILE}.{}.{}.tmp", std::process::id(), nonce));
+    if let Err(e) = std::fs::write(&tmp, text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_err(path, e));
+    }
+    let result = match std::fs::rename(&tmp, &path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            // Windows rename cannot replace an existing destination.
+            if path.exists() {
+                std::fs::remove_file(&path).and_then(|()| std::fs::rename(&tmp, &path))
+            } else {
+                Err(first)
+            }
+        }
+    };
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_err(path, e));
+    }
     Ok(path)
 }
 
@@ -235,6 +254,23 @@ mod tests {
         assert!(a.semantically_eq(&b));
         b.package[0].version = "2.9.3".into();
         assert!(!a.semantically_eq(&b));
+    }
+
+    #[test]
+    fn write_replaces_existing_atomically_without_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = sample_resolution();
+        let lock = from_resolution(&res, None);
+        std::fs::write(dir.path().join(LOCK_FILE), "stale").unwrap();
+        write(&lock, dir.path()).unwrap();
+        assert!(read(dir.path()).is_ok());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

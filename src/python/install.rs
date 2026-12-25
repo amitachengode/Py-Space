@@ -15,10 +15,33 @@ const RELEASES_API: &str =
 /// `$XDG_DATA_HOME/pyspace/python` or `~/.local/share/pyspace/python`.
 pub fn install_root() -> PathBuf {
     std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        })
         .unwrap_or_else(|| PathBuf::from("."))
         .join("pyspace/python")
+}
+
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn http_client() -> Result<reqwest::Client, PythonError> {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .user_agent(concat!("pyspace/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| PythonError::Download(e.to_string()))
 }
 
 /// A parsed version request: `3`, `3.12`, or `3.12.1`.
@@ -100,11 +123,15 @@ fn pick_asset<'a>(spec: Spec, assets: &'a [Asset], target: &str) -> Option<&'a A
         .max_by_key(|a| parse_asset_name(&a.name).map(|(v, _)| v))
 }
 
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Download `url` to `dest` with a simple progress bar.
 async fn download_file(url: &str, dest: &Path, label: &str) -> Result<(), PythonError> {
-    let client = reqwest::Client::new();
+    let client = http_client()?;
     let mut resp = client
         .get(url)
+        .timeout(std::time::Duration::from_secs(600))
         .send()
         .await
         .map_err(|e| PythonError::Download(e.to_string()))?;
@@ -115,9 +142,15 @@ async fn download_file(url: &str, dest: &Path, label: &str) -> Result<(), Python
             url
         )));
     }
+    let expected_len = resp.content_length();
+    if expected_len.is_some_and(|len| len > MAX_ARCHIVE_BYTES) {
+        return Err(PythonError::Download(format!(
+            "{label}: archive is larger than the {MAX_ARCHIVE_BYTES}-byte limit"
+        )));
+    }
 
     use std::io::IsTerminal;
-    let pb = indicatif::ProgressBar::new(resp.content_length().unwrap_or(0));
+    let pb = indicatif::ProgressBar::new(expected_len.unwrap_or(0));
     pb.set_style(
         indicatif::ProgressStyle::with_template(
             "{msg:<24}{bar:30.green/black.bright} {bytes}/{total_bytes} {bytes_per_sec} ETA {eta}",
@@ -161,39 +194,77 @@ async fn download_file(url: &str, dest: &Path, label: &str) -> Result<(), Python
                 source: e,
             });
         }
-        downloaded += chunk.len() as u64;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_ARCHIVE_BYTES {
+            drop(out);
+            pb.finish_and_clear();
+            let _ = std::fs::remove_file(dest);
+            return Err(PythonError::Download(format!(
+                "{label}: archive is larger than the {MAX_ARCHIVE_BYTES}-byte limit"
+            )));
+        }
         pb.set_position(downloaded);
     }
     pb.finish_and_clear();
+    if let Some(expected) = expected_len
+        && downloaded != expected
+    {
+        let _ = std::fs::remove_file(dest);
+        return Err(PythonError::Download(format!(
+            "{label}: incomplete download (expected {expected} bytes, got {downloaded})"
+        )));
+    }
     eprintln!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));
     Ok(())
 }
 
-/// True when `path` is relative and contains only normal/`.` components —
-/// no root, prefix, or `..` parts that could escape a destination dir.
+/// True when `path` is relative with at least one normal component and
+/// contains no root, prefix, or `..` parts that could escape a destination.
 fn is_safe_rel(path: &Path) -> bool {
-    path.components().all(|c| {
-        matches!(
-            c,
-            std::path::Component::Normal(_) | std::path::Component::CurDir
-        )
-    })
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(_) => has_normal = true,
+            std::path::Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    has_normal
 }
+
+const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 
 /// Extract a `.tar.gz` python-build-standalone archive into `dest`.
 /// The archive's top-level `python/` directory is stripped so `dest`
 /// directly contains `bin/`, `lib/`, etc.
 fn extract_archive(archive: &Path, dest: &Path) -> Result<(), PythonError> {
+    extract_archive_limited(archive, dest, MAX_EXTRACTED_BYTES, MAX_ARCHIVE_ENTRIES)
+}
+
+fn extract_archive_limited(
+    archive: &Path,
+    dest: &Path,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), PythonError> {
     let file = std::fs::File::open(archive).map_err(|e| PythonError::Io {
         path: archive.to_path_buf(),
         source: e,
     })?;
     let gz = flate2::read::GzDecoder::new(file);
     let mut tar = tar::Archive::new(gz);
+    let mut extracted_bytes = 0u64;
+    let mut entries = 0usize;
     for entry in tar
         .entries()
         .map_err(|e| PythonError::Extract(e.to_string()))?
     {
+        entries += 1;
+        if entries > max_entries {
+            return Err(PythonError::Extract(format!(
+                "archive contains more than {max_entries} entries"
+            )));
+        }
         let mut entry = entry.map_err(|e| PythonError::Extract(e.to_string()))?;
         let path = entry
             .path()
@@ -205,7 +276,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), PythonError> {
             Ok(r) => r.to_path_buf(),
             Err(_) => continue, // cpython test data etc. outside python/
         };
-        if rel.as_os_str().is_empty() || !is_safe_rel(&rel) {
+        if !is_safe_rel(&rel) {
             continue;
         }
         let out = dest.join(&rel);
@@ -238,22 +309,35 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), PythonError> {
                 path: out.clone(),
                 source: e,
             })?;
-        } else {
+        } else if entry_type.is_file() {
             let mut f = std::fs::File::create(&out).map_err(|e| PythonError::Io {
                 path: out.clone(),
                 source: e,
             })?;
-            std::io::copy(&mut entry, &mut f).map_err(|e| PythonError::Io {
+            let remaining = max_bytes.saturating_sub(extracted_bytes);
+            let mut limited = std::io::Read::take(&mut entry, remaining.saturating_add(1));
+            let copied = std::io::copy(&mut limited, &mut f).map_err(|e| PythonError::Io {
                 path: out.clone(),
                 source: e,
             })?;
+            if copied > remaining {
+                drop(f);
+                let _ = std::fs::remove_file(&out);
+                return Err(PythonError::Extract(format!(
+                    "archive expands beyond the {max_bytes}-byte limit"
+                )));
+            }
+            extracted_bytes += copied;
             // Preserve the executable bit — File::create yields 0644.
             #[cfg(unix)]
             if let Ok(mode) = entry.header().mode() {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode));
+                let _ =
+                    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(mode & 0o777));
             }
         }
+        // Skip hard links and special files; standalone Python archives
+        // only need regular files, directories, and relative symlinks.
     }
     Ok(())
 }
@@ -262,25 +346,51 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<(), PythonError> {
 /// interpreter path inside the managed install root.
 pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
     let target = target_triple()?;
+    const MAX_RELEASE_JSON: u64 = 16 * 1024 * 1024;
 
-    let release: Release = reqwest::Client::new()
+    let mut release_resp = http_client()?
         .get(RELEASES_API)
-        .header("User-Agent", "pyspace")
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
         .map_err(|e| PythonError::Download(e.to_string()))?
         .error_for_status()
-        .map_err(|e| PythonError::Download(e.to_string()))?
-        .json()
-        .await
         .map_err(|e| PythonError::Download(e.to_string()))?;
+    if release_resp
+        .content_length()
+        .is_some_and(|len| len > MAX_RELEASE_JSON)
+    {
+        return Err(PythonError::Download(
+            "release metadata response is too large".into(),
+        ));
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = release_resp
+        .chunk()
+        .await
+        .map_err(|e| PythonError::Download(e.to_string()))?
+    {
+        if body.len() as u64 + chunk.len() as u64 > MAX_RELEASE_JSON {
+            return Err(PythonError::Download(
+                "release metadata response is too large".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let release: Release =
+        serde_json::from_slice(&body).map_err(|e| PythonError::Download(e.to_string()))?;
 
     let asset = pick_asset(spec, &release.assets, target)
         .ok_or_else(|| PythonError::NoBuild(spec_version_hint(spec).to_string()))?;
     let (version, _) = parse_asset_name(&asset.name).unwrap();
 
+    let root = install_root();
+    std::fs::create_dir_all(&root).map_err(|e| PythonError::Io {
+        path: root.clone(),
+        source: e,
+    })?;
     // Already installed?
-    let dest_dir = install_root().join(format!("cpython-{}", version));
+    let dest_dir = root.join(format!("cpython-{}", version));
     if dest_dir.join("bin/python3").is_file() {
         let (implementation, v) = query(&dest_dir.join("bin/python3"))?;
         return Ok(super::Interpreter {
@@ -290,16 +400,14 @@ pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
         });
     }
 
-    let tmp = install_root().join(".tmp-download.tar.gz");
-    download_file(&asset.browser_download_url, &tmp, &asset.name).await?;
-
-    let stage = install_root().join(".staging");
-    if stage.exists() {
-        std::fs::remove_dir_all(&stage).map_err(|e| PythonError::Io {
-            path: stage.clone(),
-            source: e,
-        })?;
+    let suffix = unique_suffix();
+    let tmp = root.join(format!(".tmp-download-{suffix}.tar.gz"));
+    let stage = root.join(format!(".staging-{suffix}"));
+    if let Err(e) = download_file(&asset.browser_download_url, &tmp, &asset.name).await {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
+
     let extracted = std::fs::create_dir_all(&stage)
         .map_err(|e| PythonError::Io {
             path: stage.clone(),
@@ -307,7 +415,10 @@ pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
         })
         .and_then(|_| extract_archive(&tmp, &stage));
     let _ = std::fs::remove_file(&tmp);
-    extracted?;
+    if let Err(e) = extracted {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(e);
+    }
 
     if dest_dir.exists() {
         std::fs::remove_dir_all(&dest_dir).map_err(|e| PythonError::Io {
@@ -315,14 +426,13 @@ pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
             source: e,
         })?;
     }
-    std::fs::create_dir_all(install_root()).map_err(|e| PythonError::Io {
-        path: install_root(),
-        source: e,
-    })?;
-    std::fs::rename(&stage, &dest_dir).map_err(|e| PythonError::Io {
-        path: dest_dir.clone(),
-        source: e,
-    })?;
+    if let Err(e) = std::fs::rename(&stage, &dest_dir) {
+        let _ = std::fs::remove_dir_all(&stage);
+        return Err(PythonError::Io {
+            path: dest_dir,
+            source: e,
+        });
+    }
 
     let bin = dest_dir.join("bin/python3");
     let (implementation, v) = query(&bin)?;
@@ -400,6 +510,42 @@ mod tests {
         assert!(!is_safe_rel(Path::new("../evil")));
         assert!(!is_safe_rel(Path::new("a/../../x")));
         assert!(!is_safe_rel(Path::new("/abs/path")));
+        assert!(!is_safe_rel(Path::new(".")));
+        assert!(!is_safe_rel(Path::new("")));
+    }
+
+    #[test]
+    fn extract_archive_enforces_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("py.tar.gz");
+        {
+            let f = std::fs::File::create(&archive).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tw = tar::Builder::new(enc);
+            let data = b"0123456789abcdef";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            tw.append_data(&mut header, "python/bin/python3", &data[..])
+                .unwrap();
+            let data2 = b"abc";
+            let mut header2 = tar::Header::new_gnu();
+            header2.set_size(data2.len() as u64);
+            header2.set_mode(0o644);
+            header2.set_cksum();
+            tw.append_data(&mut header2, "python/lib/x.py", &data2[..])
+                .unwrap();
+            tw.finish().unwrap();
+        }
+        let dest = dir.path().join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        let err = extract_archive_limited(&archive, &dest, 8, 10).unwrap_err();
+        assert!(err.to_string().contains("expands beyond"), "{err}");
+        let dest2 = dir.path().join("out-entries");
+        std::fs::create_dir_all(&dest2).unwrap();
+        let err = extract_archive_limited(&archive, &dest2, 1024, 1).unwrap_err();
+        assert!(err.to_string().contains("more than 1 entries"), "{err}");
     }
 
     #[test]

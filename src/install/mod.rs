@@ -63,24 +63,40 @@ pub fn wheel_supported(filename: &str, interpreter: &crate::python::Interpreter)
     }
 
     let v = &interpreter.version;
+    let is_cpython = interpreter.implementation == "cpython";
+    let is_pypy = interpreter.implementation == "pypy";
     let impl_tag = match interpreter.implementation.as_str() {
         "cpython" => Some(format!("cp{}{}", v.major, v.minor)),
         "pypy" => Some(format!("pp{}{}", v.major, v.minor)),
         _ => None,
     };
+    let versioned_impl_tag = match interpreter.implementation.as_str() {
+        "cpython" => format!("cp{}{}", v.major, v.minor),
+        "pypy" => format!("pypy{}{}", v.major, v.minor),
+        _ => String::new(),
+    };
+    let py_version_tag = format!("py{}{}", v.major, v.minor);
+    let pypy_abi_prefix = format!("pypy{}{}_", v.major, v.minor);
 
-    // abi3 wheels are forward-compatible: cp3N-abi3 works on any 3.x >= N.
+    // abi3 wheels are forward-compatible on CPython: cp3N-abi3 works on
+    // any CPython 3.x >= N.
     let has_abi3 = tag_set(abi).iter().any(|t| t == "abi3");
 
     let py_ok = tag_set(pytag).iter().any(|t| {
-        t == "py3"
-            || t.starts_with("py3") && t[3..].chars().all(|c| c.is_ascii_digit())
+        // `py3` matches any CPython/PyPy 3.x; `py3N` must match the target
+        // minor (e.g. py311 is not compatible with Python 3.12).
+        (t == "py3" && v.major == 3)
+            || t == &py_version_tag
             || impl_tag.as_deref() == Some(t.as_str())
-            || (has_abi3 && abi3_python_tag_ok(t, v))
+            || (is_pypy && t == &versioned_impl_tag)
+            || (is_cpython && has_abi3 && abi3_python_tag_ok(t, v))
     });
-    let abi_ok = tag_set(abi)
-        .iter()
-        .any(|t| t == "none" || t == "abi3" || impl_tag.as_deref() == Some(t.as_str()));
+    let abi_ok = tag_set(abi).iter().any(|t| {
+        t == "none"
+            || (is_cpython && (t == "abi3" || impl_tag.as_deref() == Some(t.as_str())))
+            || (is_pypy
+                && (t.starts_with(&pypy_abi_prefix) || impl_tag.as_deref() == Some(t.as_str())))
+    });
     py_ok && abi_ok
 }
 
@@ -114,6 +130,7 @@ fn platform_member_ok(member: &str) -> bool {
             || member.starts_with("musllinux")
             || member.starts_with("linux_"))
             && member.ends_with(&format!("_{tag_arch}"))
+            && linux_libc_supports(member)
     } else if cfg!(target_os = "macos") {
         let tag_arch = if arch == "aarch64" { "arm64" } else { arch };
         member.starts_with("macosx_")
@@ -128,6 +145,72 @@ fn platform_member_ok(member: &str) -> bool {
     } else {
         false
     }
+}
+
+/// Minimum glibc `(major, minor)` encoded by a manylinux platform tag.
+fn manylinux_glibc_min(member: &str) -> Option<(u32, u32)> {
+    if let Some(rest) = member.strip_prefix("manylinux_") {
+        let mut parts = rest.split('_');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        return Some((major, minor));
+    }
+    // Legacy aliases for the same policy versions.
+    if member.starts_with("manylinux2014_") {
+        return Some((2, 17));
+    }
+    if member.starts_with("manylinux2010_") {
+        return Some((2, 12));
+    }
+    if member.starts_with("manylinux1_") {
+        return Some((2, 5));
+    }
+    None
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn host_glibc_version() -> Option<(u32, u32)> {
+    static VERSION: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        // SAFETY: gnu_get_libc_version returns a static NUL-terminated string.
+        let ptr = unsafe { libc::gnu_get_libc_version() };
+        if ptr.is_null() {
+            return None;
+        }
+        let text = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().ok()?;
+        let mut parts = text.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts
+            .next()
+            .and_then(|m| m.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|m| m.parse().ok())
+            .unwrap_or(0);
+        Some((major, minor))
+    })
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn host_glibc_version() -> Option<(u32, u32)> {
+    None
+}
+
+/// A Linux platform tag must match the host libc family and, for
+/// manylinux, not demand a newer glibc than the host provides.
+fn linux_libc_supports(member: &str) -> bool {
+    if member.starts_with("linux_") {
+        return true;
+    }
+    if member.starts_with("musllinux_") {
+        return cfg!(target_env = "musl");
+    }
+    let Some((major, minor)) = manylinux_glibc_min(member) else {
+        return false;
+    };
+    if !cfg!(target_env = "gnu") {
+        return false;
+    }
+    host_glibc_version()
+        .is_some_and(|(host_major, host_minor)| (major, minor) <= (host_major, host_minor))
 }
 
 /// True when `value` is a 64-character hex sha256 digest.
@@ -271,15 +354,17 @@ pub async fn fetch(
     if let Some(hash) = &expected_hash {
         let dest = cache_dir.join(hash).join(filename);
         if dest.exists() {
-            if verify_sha256(&dest, Some(hash)).unwrap_or(false) {
-                return Ok(dest);
+            match verify_sha256(&dest, Some(hash))? {
+                true => return Ok(dest),
+                false => {
+                    // Corrupt cache entry — refetch.
+                    let _ = std::fs::remove_file(&dest);
+                }
             }
-            // Corrupt cache entry — refetch.
-            let _ = std::fs::remove_file(&dest);
         }
         // Migrate a legacy flat cache entry if it verifies.
         let legacy = cache_dir.join(filename);
-        if legacy.is_file() && verify_sha256(&legacy, Some(hash)).unwrap_or(false) {
+        if legacy.is_file() && verify_sha256(&legacy, Some(hash))? {
             move_into_content_store(&legacy, &dest)?;
             return Ok(dest);
         }
@@ -355,6 +440,9 @@ fn wheel_unpacked_dir(wheel_path: &Path) -> PathBuf {
     }
 }
 
+const MAX_WHEEL_EXTRACTED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_WHEEL_ENTRIES: usize = 100_000;
+
 /// Extract a wheel into `store` once; later installs link from this tree.
 /// Extraction happens in a temporary sibling directory and is renamed into
 /// place once complete, so concurrent installs never observe a partial tree.
@@ -374,6 +462,14 @@ fn unpack_wheel_to_store(wheel_path: &Path, store: &Path) -> Result<(), InstallE
     let result = (|| -> Result<(), InstallError> {
         let file = std::fs::File::open(wheel_path)?;
         let mut archive = zip::ZipArchive::new(file)?;
+        if archive.len() > MAX_WHEEL_ENTRIES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("wheel contains more than {MAX_WHEEL_ENTRIES} entries"),
+            )
+            .into());
+        }
+        let mut extracted = 0u64;
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i)?;
             let name = entry.name()?.into_owned();
@@ -392,7 +488,26 @@ fn unpack_wheel_to_store(wheel_path: &Path, store: &Path) -> Result<(), InstallE
             }
             let mode = entry.unix_mode();
             let mut outfile = std::fs::File::create(&out)?;
-            std::io::copy(&mut entry, &mut outfile)?;
+            let remaining = MAX_WHEEL_EXTRACTED_BYTES.saturating_sub(extracted);
+            let mut limited = (&mut entry).take(remaining.saturating_add(1));
+            let copied = match std::io::copy(&mut limited, &mut outfile) {
+                Ok(copied) => copied,
+                Err(e) => {
+                    drop(outfile);
+                    let _ = std::fs::remove_file(&out);
+                    return Err(e.into());
+                }
+            };
+            if copied > remaining {
+                drop(outfile);
+                let _ = std::fs::remove_file(&out);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("wheel expands beyond the {MAX_WHEEL_EXTRACTED_BYTES}-byte limit"),
+                )
+                .into());
+            }
+            extracted += copied;
             #[cfg(unix)]
             if let Some(mode) = mode {
                 use std::os::unix::fs::PermissionsExt;
@@ -477,6 +592,9 @@ fn try_reflink(src: &Path, dst: &Path) -> std::io::Result<()> {
     // back to hardlink/copy below.
     let ret = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
     if ret == 0 {
+        // FICLONE clones data only; preserve the source permission bits.
+        let perms = std::fs::metadata(src)?.permissions();
+        dst_file.set_permissions(perms)?;
         Ok(())
     } else {
         let err = std::io::Error::last_os_error();
@@ -529,6 +647,7 @@ pub fn install_wheel(
     files.sort_by(|a, b| a.1.cmp(&b.1));
 
     let mut dist_info = None;
+    let venv_include = venv_bin.parent().map(|root| root.join("include"));
     std::fs::create_dir_all(site_packages)?;
     std::fs::create_dir_all(venv_bin)?;
 
@@ -550,6 +669,18 @@ pub fn install_wheel(
             continue;
         }
 
+        // {dist}-{ver}.data/headers/* belong to the venv include tree, not
+        // site-packages.
+        if let Some(idx) = name.find(".data/headers/")
+            && let Some(include_root) = &venv_include
+        {
+            let header = &name[idx + ".data/headers/".len()..];
+            if let Some(rel) = sanitize_rel(std::path::Path::new(header)) {
+                link_or_copy(&src, &include_root.join(rel))?;
+            }
+            continue;
+        }
+
         // Route .data/{scheme}/... entries to their install scheme.
         let (rel, is_dist_info) = route_path(&name);
         let Some(rel) = rel else { continue };
@@ -559,14 +690,13 @@ pub fn install_wheel(
         };
         let rel = rel.to_string_lossy().into_owned();
 
-        if rel.contains(".dist-info/") && dist_info.is_none() {
+        if is_dist_info && dist_info.is_none() {
             dist_info =
                 Some(rel.split(".dist-info/").next().unwrap_or("").to_string() + ".dist-info");
         }
 
         let out = site_packages.join(&rel);
         link_or_copy(&src, &out)?;
-        let _ = is_dist_info;
     }
 
     let dist_info = dist_info.ok_or(InstallError::NoDistInfo)?;
@@ -662,16 +792,19 @@ fn generate_entry_points(
                 lines.push("sys.exit(_ep_main())".to_string());
                 lines.join("\n")
             }
-            None => format!(
-                "import {} as _ep_main\nsys.exit(_ep_main.main())",
-                ep.module
-            ),
+            // No `:attr` means the module itself is the entry point.
+            None => format!("import {} as _ep_main\nsys.exit(_ep_main())", ep.module),
         };
-        let script = format!(
-            "#!{python}\nimport sys\n{call}\n",
-            python = venv_bin.join("python").display(),
-            call = call
-        );
+        let python = venv_bin.join("python");
+        let python = python.to_string_lossy();
+        let script = if python.chars().any(char::is_whitespace) {
+            // A shebang cannot contain whitespace; use a sh/Python polyglot
+            // so interpreters installed under paths with spaces still work.
+            let quoted = format!("'{}'", python.replace('\'', "'\\''"));
+            format!("#!/bin/sh\n'''exec' {quoted} \"$0\" \"$@\"\n' '''\nimport sys\n{call}\n")
+        } else {
+            format!("#!{python}\nimport sys\n{call}\n")
+        };
         let out = venv_bin.join(&ep.name);
         // Never follow an existing symlink (e.g. a crafted venv shim) when
         // writing a generated wrapper.
@@ -762,7 +895,7 @@ fn valid_module_path(s: &str) -> bool {
 }
 
 /// Map a wheel-internal path to (site-packages-relative path, is_dist_info).
-/// Handles `.data/{scheme}/` redirection; unknown schemes go to purelib.
+/// Handles `.data/{scheme}/` redirection; unknown schemes are skipped.
 fn route_path(name: &str) -> (Option<String>, bool) {
     // Wheel data dir is `{dist}-{version}.data/{scheme}/{path}`.
     if let Some(idx) = name.find(".data/") {
@@ -771,8 +904,9 @@ fn route_path(name: &str) -> (Option<String>, bool) {
         let scheme = parts.next().unwrap_or("");
         let inner = parts.next().unwrap_or("");
         let rel = match scheme {
-            "purelib" | "platlib" | "headers" => inner.to_string(),
-            _ => return (None, false), // scripts handled earlier; unknown: skip
+            "purelib" | "platlib" => inner.to_string(),
+            // scripts/headers are handled earlier; unknown: skip
+            _ => return (None, false),
         };
         let is_dist_info = rel.contains(".dist-info/");
         return (Some(rel), is_dist_info);
@@ -780,14 +914,58 @@ fn route_path(name: &str) -> (Option<String>, bool) {
     (Some(name.to_string()), name.contains(".dist-info/"))
 }
 
+/// Extract the path field from one `RECORD` CSV line.
+fn record_path(line: &str) -> Option<&str> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return None;
+    }
+    if let Some(rest) = line.strip_prefix('"') {
+        let mut end = 0;
+        let bytes = rest.as_bytes();
+        while end < bytes.len() {
+            if bytes[end] == b'"' {
+                if bytes.get(end + 1) == Some(&b'"') {
+                    end += 2;
+                    continue;
+                }
+                return Some(&rest[..end]);
+            }
+            end += 1;
+        }
+        None
+    } else {
+        line.split(',').next().filter(|p| !p.is_empty())
+    }
+}
+
+/// Lexically normalize a path without touching the filesystem.
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(c) => out.push(c),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => out.push(comp),
+        }
+    }
+    Some(out)
+}
+
 /// Remove a package's files from `site_packages`: its `.dist-info`
-/// directory and top-level package dirs matching the normalized name.
-/// Returns true if anything was removed.
+/// directory, files listed in `RECORD`, and top-level package dirs matching
+/// the normalized name. Returns true if anything was removed.
 pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::Result<bool> {
     let norm = crate::pypi::normalize_name(name);
     let underscore = norm.replace('-', "_");
     let mut removed = false;
     let mut scripts: Vec<String> = Vec::new();
+    let mut recorded: Vec<String> = Vec::new();
 
     for entry in std::fs::read_dir(site_packages)? {
         let entry = entry?;
@@ -795,16 +973,20 @@ pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::
         // dist-info dirs are {name}-{version}.dist-info (name may use _ or -).
         // Match the distribution name exactly so uninstalling `foo` does not
         // remove `foo-bar`'s dist-info.
-        let is_dist_info = fname.ends_with(".dist-info")
-            && dist_info_name(&fname).is_some_and(|n| n == norm || n == underscore);
+        let is_dist_info =
+            fname.ends_with(".dist-info") && dist_info_name(&fname).is_some_and(|n| n == norm);
         let is_pkg_dir = entry.path().is_dir() && (fname == norm || fname == underscore);
         // Single-file modules: {name}.py / {name_underscore}.py
         let is_py_module = entry.path().is_file()
             && (fname == format!("{norm}.py") || fname == format!("{underscore}.py"));
         if is_dist_info {
-            // Capture console script names before deleting the dist-info.
+            // Capture console script names and owned files before deleting
+            // the dist-info (import names may differ from the dist name).
             if let Ok(text) = std::fs::read_to_string(entry.path().join("entry_points.txt")) {
                 scripts.extend(parse_console_scripts(&text).into_iter().map(|ep| ep.name));
+            }
+            if let Ok(text) = std::fs::read_to_string(entry.path().join("RECORD")) {
+                recorded.extend(text.lines().filter_map(record_path).map(|p| p.to_string()));
             }
         }
         if is_dist_info || is_pkg_dir || is_py_module {
@@ -815,6 +997,85 @@ pub fn uninstall(site_packages: &Path, venv_bin: &Path, name: &str) -> std::io::
                 std::fs::remove_file(&path)?;
             }
             removed = true;
+        }
+    }
+
+    for rel in recorded {
+        let rel_path = Path::new(&rel);
+        if rel_path.is_absolute() {
+            continue;
+        }
+        // Wheels may record original archive paths for files installed by
+        // the `.data` scheme (headers, scripts, purelib/platlib overrides).
+        // Map those to their actual install destination before removing.
+        let target = if let Some(idx) = rel.find(".data/") {
+            let rest = &rel[idx + ".data/".len()..];
+            let mut parts = rest.splitn(2, '/');
+            let scheme = parts.next().unwrap_or("");
+            let inner = parts.next().unwrap_or("");
+            match scheme {
+                "scripts" => {
+                    let script_name = inner.rsplit('/').next().unwrap_or(inner);
+                    if !valid_script_name(script_name) || is_reserved_script_name(script_name) {
+                        continue;
+                    }
+                    venv_bin.join(script_name)
+                }
+                "headers" => {
+                    let Some(inner_rel) = sanitize_rel(Path::new(inner)) else {
+                        continue;
+                    };
+                    let Some(include_root) = venv_bin.parent().map(|root| root.join("include"))
+                    else {
+                        continue;
+                    };
+                    include_root.join(inner_rel)
+                }
+                "purelib" | "platlib" => {
+                    let Some(inner_rel) = sanitize_rel(Path::new(inner)) else {
+                        continue;
+                    };
+                    site_packages.join(inner_rel)
+                }
+                _ => continue,
+            }
+        } else if let Some(safe_rel) = sanitize_rel(rel_path) {
+            site_packages.join(safe_rel)
+        } else {
+            // Wheel scripts are recorded as `../../../bin/name` relative to
+            // site-packages; only accept escapes that normalize into bin/.
+            let Some(normalized) = normalize_lexical(&site_packages.join(rel_path)) else {
+                continue;
+            };
+            if !normalized.starts_with(venv_bin) {
+                continue;
+            }
+            normalized
+        };
+        if target.starts_with(venv_bin)
+            && let Some(fname) = target.file_name().and_then(|n| n.to_str())
+            && is_reserved_script_name(fname)
+        {
+            continue;
+        }
+        if let Ok(meta) = target.symlink_metadata() {
+            if meta.is_dir() {
+                continue;
+            }
+            if std::fs::remove_file(&target).is_ok() {
+                removed = true;
+                // Prune now-empty package dirs, stopping at site-packages.
+                let mut parent = target.parent();
+                while let Some(dir) = parent {
+                    if dir == site_packages || !dir.starts_with(site_packages) {
+                        break;
+                    }
+                    if std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+            }
         }
     }
 
@@ -972,6 +1233,43 @@ mod tests {
             "a-1-cp312-cp313-manylinux_2_17_x86_64.whl",
             &i
         ));
+        // py3N must match the interpreter minor version.
+        assert!(wheel_supported("a-1-py312-none-any.whl", &i));
+        assert!(!wheel_supported("a-1-py311-none-any.whl", &i));
+
+        // PyPy ABI tags look like pypy310_pp73.
+        let pypy = crate::python::Interpreter {
+            path: PathBuf::from("/usr/bin/pypy3"),
+            implementation: "pypy".into(),
+            version: crate::python::Version {
+                major: 3,
+                minor: 10,
+                patch: 0,
+            },
+        };
+        assert!(wheel_supported(
+            "a-1-pypy310-pypy310_pp73-manylinux_2_17_x86_64.whl",
+            &pypy
+        ));
+        assert!(!wheel_supported(
+            "a-1-cp310-cp310-manylinux_2_17_x86_64.whl",
+            &pypy
+        ));
+
+        #[cfg(target_os = "linux")]
+        {
+            let arch = if std::env::consts::ARCH == "x86" {
+                "i686"
+            } else {
+                std::env::consts::ARCH
+            };
+            let too_new = format!("a-1-cp312-cp312-manylinux_99_0_{arch}.whl");
+            assert!(!wheel_supported(&too_new, &i), "{too_new}");
+            let wrong_musl = format!("a-1-cp312-cp312-musllinux_1_2_{arch}.whl");
+            if cfg!(target_env = "gnu") {
+                assert!(!wheel_supported(&wrong_musl, &i), "{wrong_musl}");
+            }
+        }
     }
 
     #[test]
@@ -1015,8 +1313,9 @@ mod tests {
             route_path("foo/__init__.py").0.as_deref(),
             Some("foo/__init__.py")
         );
-        // scripts scheme is routed to venv bin earlier — route_path skips it
+        // scripts/headers schemes are handled earlier — route_path skips them
         assert_eq!(route_path("pkg-1.0.data/scripts/tool").0, None);
+        assert_eq!(route_path("pkg-1.0.data/headers/demo.h").0, None);
         assert_eq!(
             route_path("pkg-1.0.data/purelib/lib/foo.py").0.as_deref(),
             Some("lib/foo.py")
@@ -1038,6 +1337,8 @@ mod tests {
             zw.write_all(b"X = 1\n").unwrap();
             zw.start_file("demo-1.0.dist-info/METADATA", opts).unwrap();
             zw.write_all(b"Name: demo\nVersion: 1.0\n").unwrap();
+            zw.start_file("demo-1.0.data/headers/demo.h", opts).unwrap();
+            zw.write_all(b"int demo(void);\n").unwrap();
             zw.start_file("demo-1.0.dist-info/RECORD", opts).unwrap();
             zw.write_all(b"").unwrap();
             zw.finish().unwrap();
@@ -1049,6 +1350,8 @@ mod tests {
         assert_eq!(dist_info, "demo-1.0.dist-info");
         assert!(site.join("demo/__init__.py").exists());
         assert!(site.join("demo-1.0.dist-info/INSTALLER").exists());
+        assert!(!site.join("demo.h").exists());
+        assert!(dir.path().join("include/demo.h").exists());
     }
 
     #[test]
@@ -1081,6 +1384,74 @@ mod tests {
         assert!(!dir.path().join("escape.py").exists());
         assert!(!dir.path().join("escape2.py").exists());
         assert!(!site.join("../escape.py").exists());
+    }
+
+    #[test]
+    fn uninstall_removes_record_owned_files_with_other_import_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site-packages");
+        let bin = dir.path().join("bin");
+        let dist_info = site.join("beautifulsoup4-4.12.0.dist-info");
+        std::fs::create_dir_all(dist_info.join("nested")).unwrap();
+        std::fs::create_dir_all(site.join("bs4/sub")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(site.join("bs4/__init__.py"), "X = 1\n").unwrap();
+        std::fs::write(site.join("bs4/sub/helper.py"), "Y = 2\n").unwrap();
+        std::fs::write(site.join("doc.txt"), "owned\n").unwrap();
+        std::fs::write(dir.path().join("outside.txt"), "keep\n").unwrap();
+        std::fs::write(
+            dist_info.join("RECORD"),
+            "bs4/__init__.py,sha256=,x\n\
+             bs4/sub/helper.py,sha256=,y\n\
+             doc.txt,sha256=,z\n\
+             beautifulsoup4-4.12.0.dist-info/METADATA,,\n\
+             ../../../../outside.txt,,\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dist_info.join("entry_points.txt"),
+            "[console_scripts]\nsoup = bs4:main\n",
+        )
+        .unwrap();
+        assert!(uninstall(&site, &bin, "beautifulsoup4").unwrap());
+        assert!(!site.join("bs4").exists());
+        assert!(!site.join("doc.txt").exists());
+        assert!(!dist_info.exists());
+        // Escaping RECORD path outside site-packages/bin is ignored.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("outside.txt")).unwrap(),
+            "keep\n"
+        );
+    }
+
+    #[test]
+    fn uninstall_removes_data_scheme_record_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site-packages");
+        let bin = dir.path().join("bin");
+        let include = dir.path().join("include");
+        let dist_info = site.join("demo-1.0.dist-info");
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&include).unwrap();
+        std::fs::write(include.join("demo.h"), "int demo(void);\n").unwrap();
+        std::fs::write(bin.join("tool"), "#!/bin/sh\n").unwrap();
+        std::fs::write(bin.join("python"), "keep\n").unwrap();
+        std::fs::write(site.join("other.py"), "X = 1\n").unwrap();
+        std::fs::write(
+            dist_info.join("RECORD"),
+            "demo-1.0.data/headers/demo.h,,\n\
+             demo-1.0.data/scripts/tool,,\n\
+             demo-1.0.data/scripts/python,,\n\
+             demo-1.0.data/purelib/other.py,,\n",
+        )
+        .unwrap();
+        assert!(uninstall(&site, &bin, "demo").unwrap());
+        assert!(!include.join("demo.h").exists());
+        assert!(!bin.join("tool").exists());
+        assert!(bin.join("python").exists());
+        assert!(!site.join("other.py").exists());
+        assert!(!dist_info.exists());
     }
 
     #[test]
@@ -1119,6 +1490,26 @@ mod tests {
         assert!(script.contains("getattr(_ep_main, 'Runner')"));
         assert!(script.contains("getattr(_ep_main, 'main')"));
         assert!(bin.join("plain").exists());
+
+        // Missing `:func` targets the module itself, and wrappers survive
+        // interpreter paths containing spaces.
+        let spaced_bin = dir.path().join("venv with space/bin");
+        std::fs::create_dir_all(&spaced_bin).unwrap();
+        std::fs::write(
+            dist_info.join("entry_points.txt"),
+            "[console_scripts]\nmodonly = demo.cli\nspaced = demo.cli:run\n",
+        )
+        .unwrap();
+        generate_entry_points(&site, "demo-1.0.dist-info", &spaced_bin).unwrap();
+        let modonly = std::fs::read_to_string(spaced_bin.join("modonly")).unwrap();
+        assert!(modonly.contains("sys.exit(_ep_main())"), "{modonly}");
+        assert!(modonly.starts_with("#!/bin/sh\n'''exec'"), "{modonly}");
+        assert!(modonly.contains("venv with space/bin/python"), "{modonly}");
+        std::fs::write(
+            dist_info.join("entry_points.txt"),
+            "[console_scripts]\ndemo-cli = demo.cli:Runner.main\nplain = demo.cli:run\n",
+        )
+        .unwrap();
 
         // Uninstall removes declared scripts, not just a script named after
         // the package.

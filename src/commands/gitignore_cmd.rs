@@ -8,7 +8,10 @@ use crate::{gitignore, project};
 pub(crate) async fn run(args: &cli::GitignoreArgs) -> Result<()> {
     match &args.action {
         cli::GitignoreAction::Sync => sync().await,
-        cli::GitignoreAction::Status => status(),
+        cli::GitignoreAction::Status => {
+            status();
+            Ok(())
+        }
         cli::GitignoreAction::Apply { dry_run } => apply(*dry_run).await,
     }
 }
@@ -16,7 +19,11 @@ pub(crate) async fn run(args: &cli::GitignoreArgs) -> Result<()> {
 async fn sync() -> Result<()> {
     let (rules, source) = crate::gitignore_registry::resolve_rules(true).await;
     let status = crate::gitignore_registry::status();
-    println!("gitignore registry synced");
+    if source == "remote" || source.starts_with("cache (304") {
+        println!("gitignore registry synced");
+    } else {
+        println!("gitignore registry sync incomplete");
+    }
     println!("source: {source}");
     println!("cache: {}", status.cache_dir.display());
     if let Some(etag) = status.etag {
@@ -30,7 +37,7 @@ async fn sync() -> Result<()> {
     Ok(())
 }
 
-fn status() -> Result<()> {
+fn status() {
     let status = crate::gitignore_registry::status();
     println!("cache: {}", status.cache_dir.display());
     println!("source: {}", status.source);
@@ -68,7 +75,6 @@ fn status() -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 async fn apply(dry_run: bool) -> Result<()> {
@@ -84,7 +90,7 @@ async fn apply(dry_run: bool) -> Result<()> {
         println!("gitignore management disabled by config/env");
         return Ok(());
     }
-    if !has_gitignore && !(has_git && cfg.create_if_missing) {
+    if !has_gitignore && (!has_git || !cfg.create_if_missing) {
         println!("no .gitignore to update (not a git repo or create_if_missing=false)");
         return Ok(());
     }

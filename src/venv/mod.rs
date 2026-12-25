@@ -60,24 +60,27 @@ pub fn create(project_root: &Path, interpreter: &Interpreter) -> Result<Venv, Ve
         return Err(VenvError::AlreadyExists(venv));
     }
 
-    let status = Command::new(&interpreter.path)
+    let output = Command::new(&interpreter.path)
         .args(["-m", "venv", "--without-pip"])
         .arg(&venv)
-        .status()
+        .output()
         .map_err(|e| VenvError::Spawn {
             cmd: format!("{} -m venv", interpreter.path.display()),
             source: e,
         })?;
-    if !status.success() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let _ = std::fs::remove_dir_all(&venv);
         return Err(VenvError::Command {
             cmd: format!("{} -m venv", interpreter.path.display()),
-            status: status.to_string(),
-            stderr: String::new(),
+            status: output.status.to_string(),
+            stderr,
         });
     }
 
     let python = venv.join("bin/python");
     if !python.exists() {
+        let _ = std::fs::remove_dir_all(&venv);
         return Err(VenvError::MissingInterpreter(python));
     }
 

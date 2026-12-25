@@ -1,8 +1,10 @@
 //! `pyspace publish` — upload `dist/` artifacts to a package index.
 //!
 //! Speaks the PyPI legacy upload API (`multipart/form-data` POST to
-//! `<repository>`). Auth precedence: `PYPI_TOKEN`, then
-//! `PYPI_USERNAME`+`PYPI_PASSWORD`, then `~/.config/pyspace/credentials.toml`.
+//! `<repository>`). Auth precedence: a matching `[[index]]` entry in
+//! `~/.config/pyspace/credentials.toml`, then `PYPI_TOKEN`, then
+//! `PYPI_USERNAME`+`PYPI_PASSWORD`, then legacy global credentials in the
+//! same file.
 
 use std::path::{Path, PathBuf};
 
@@ -340,7 +342,9 @@ pub const DEFAULT_REPOSITORY: &str = "https://upload.pypi.org/legacy/";
 pub fn validate_repository(url: &str) -> Result<(), PublishError> {
     let parsed = reqwest::Url::parse(url)
         .map_err(|e| PublishError::BadMetadata(url.into(), e.to_string()))?;
-    if parsed.scheme() == "https" {
+    let has_host = parsed.host_str().is_some_and(|host| !host.is_empty());
+    let no_userinfo = parsed.username().is_empty() && parsed.password().is_none();
+    if parsed.scheme() == "https" && has_host && no_userinfo {
         return Ok(());
     }
     let loopback = parsed.host_str().is_some_and(|host| {
@@ -352,16 +356,12 @@ pub fn validate_repository(url: &str) -> Result<(), PublishError> {
                 .ok()
                 .is_some_and(|ip| ip.is_loopback())
     });
-    if parsed.scheme() == "http"
-        && loopback
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-    {
+    if parsed.scheme() == "http" && loopback && no_userinfo {
         return Ok(());
     }
     Err(PublishError::BadMetadata(
         url.into(),
-        "repository must use https:// (plain HTTP would leak credentials); only http://localhost is allowed for local testing".into(),
+        "repository must use https:// without embedded credentials (plain HTTP would leak credentials); only http://localhost is allowed for local testing".into(),
     ))
 }
 
@@ -471,6 +471,8 @@ mod tests {
         assert!(validate_repository("http://example.com/").is_err());
         assert!(validate_repository("http://user:pass@localhost/").is_err());
         assert!(validate_repository("http://:pass@localhost/").is_err());
+        assert!(validate_repository("https://user:pass@upload.pypi.org/legacy/").is_err());
+        assert!(validate_repository("https://user@upload.pypi.org/legacy/").is_err());
     }
 
     #[test]

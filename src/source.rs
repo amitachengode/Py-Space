@@ -8,12 +8,12 @@
 //! carries a [`crate::resolve::PackageSource`] so `sync` knows to build a
 //! wheel from the source tree instead of downloading one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pep508_rs::{Requirement, VersionOrUrl};
+use pep508_rs::{ExtraName, Requirement, VersionOrUrl};
 
 use crate::pypi::MetadataSource;
 use crate::resolve::{self, PackageSource, Resolution, ResolveError, ResolvedPackage};
@@ -24,6 +24,30 @@ pub struct LocalPkg {
     pub version: String,
     /// `dependencies` entries (dev-dependencies are not propagated).
     pub deps: Vec<String>,
+    /// `optional-dependencies` groups keyed by normalized extra name.
+    pub optional_deps: BTreeMap<String, Vec<String>>,
+}
+
+impl LocalPkg {
+    /// Requirements activated by `extras`, in declaration order.
+    fn deps_for_extras(&self, extras: &[ExtraName]) -> Vec<String> {
+        let mut out = self.deps.clone();
+        let mut seen = std::collections::BTreeSet::new();
+        for extra in extras {
+            let key = crate::pypi::normalize_name(extra.as_ref());
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if let Some(extra_deps) = self.optional_deps.get(&key) {
+                for dep in extra_deps {
+                    if !out.contains(dep) {
+                        out.push(dep.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Where a URL requirement's source lives.
@@ -32,6 +56,75 @@ enum SourceKind {
     Path(PathBuf),
     /// `git+<url>` — cloned under the cache dir.
     Git(String),
+}
+
+fn percent_decode_path(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Percent-encode a filesystem path for use in a `file:` URL while keeping
+/// path separators (and a Windows drive colon) readable.
+fn encode_file_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/' | b':') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Absolute `file://` URL for an exported requirements entry.
+pub(crate) fn file_url(path: &Path) -> String {
+    let encoded = encode_file_path(path);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+/// Convert a percent-decoded `file:` URL path into a host filesystem path.
+/// Windows absolute `file:///C:/x` URLs decode to `/C:/x`; drop the leading
+/// slash so the drive prefix is recognized.
+fn decoded_url_path(decoded: String) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            return PathBuf::from(&decoded[1..]);
+        }
+    }
+    PathBuf::from(decoded)
 }
 
 /// Extract the filesystem path from a `file:` URL requirement.
@@ -45,10 +138,10 @@ fn file_url_path(url: &pep508_rs::VerbatimUrl) -> Option<PathBuf> {
         if host.is_none() || host == Some("localhost") {
             if let Some(rest) = g.strip_prefix("file://") {
                 if rest.starts_with('/') {
-                    return Some(PathBuf::from(rest));
+                    return Some(decoded_url_path(percent_decode_path(rest)));
                 }
             } else if let Some(rest) = g.strip_prefix("file:") {
-                return Some(PathBuf::from(rest));
+                return Some(decoded_url_path(percent_decode_path(rest)));
             }
         }
     }
@@ -77,6 +170,12 @@ pub fn looks_like_path(arg: &str) -> bool {
 /// Read name/version/dependencies from a source checkout.
 pub fn local_metadata(dir: &Path) -> anyhow::Result<LocalPkg> {
     let p = crate::project::parse(dir)?;
+    let optional_deps = p
+        .project
+        .optional_dependencies
+        .into_iter()
+        .map(|(name, deps)| (crate::pypi::normalize_name(&name), deps))
+        .collect();
     Ok(LocalPkg {
         name: p.project.name,
         version: p
@@ -85,6 +184,7 @@ pub fn local_metadata(dir: &Path) -> anyhow::Result<LocalPkg> {
             .clone()
             .unwrap_or_else(|| "0.0.0".to_string()),
         deps: p.project.dependencies,
+        optional_deps,
     })
 }
 
@@ -144,15 +244,15 @@ pub fn path_requirement(
     // Absolute paths stay absolute; relative paths are stored relative to
     // the project root when possible so the manifest stays portable.
     let url = if is_absolute {
-        format!("file://{}", canon.display())
+        file_url(&canon)
     } else {
         match project_root
             .canonicalize()
             .ok()
             .and_then(|r| relative_to(&canon, &r))
         {
-            Some(rel) => format!("file:{}", rel.display()),
-            None => format!("file://{}", canon.display()),
+            Some(rel) => format!("file:{}", encode_file_path(&rel)),
+            None => file_url(&canon),
         }
     };
     Ok(Some(format!("{} @ {}", meta.name, url)))
@@ -293,12 +393,15 @@ where
     let mut index_reqs: Vec<String> = Vec::new();
     let mut url_pkgs: Vec<(String, LocalPkg, PackageSource)> = Vec::new();
     let mut seen: HashMap<String, (String, PackageSource)> = HashMap::new();
-    let mut stack: Vec<String> = requirements.to_vec();
-    let mut depth_guard = 0usize;
+    // (requirement text, parent extras for marker evaluation, source nesting depth)
+    let mut stack: Vec<(String, Vec<ExtraName>, usize)> = requirements
+        .iter()
+        .map(|raw| (raw.clone(), Vec::new(), 0usize))
+        .collect();
+    let env = resolve::marker_env(python);
 
-    while let Some(raw) = stack.pop() {
-        depth_guard += 1;
-        if depth_guard > 100 {
+    while let Some((raw, marker_extras, depth)) = stack.pop() {
+        if depth > 100 {
             return Err(ResolveError::Conflict(
                 "<sources>".into(),
                 "too many nested source requirements".into(),
@@ -306,6 +409,9 @@ where
         }
         let req = Requirement::parse(&raw, Path::new("/"))
             .map_err(|e| ResolveError::BadRequirement(raw.clone(), e.to_string()))?;
+        if !req.evaluate_markers(&env, &marker_extras) {
+            continue;
+        }
         match classify(&req) {
             Some(SourceKind::Path(path)) => {
                 // `path` may be relative — it is relative to the project
@@ -332,7 +438,14 @@ where
                     }
                 } else {
                     seen.insert(name.clone(), identity);
-                    stack.extend(meta.deps.iter().cloned());
+                    let mut meta = meta;
+                    meta.deps = meta.deps_for_extras(&req.extras);
+                    stack.extend(
+                        meta.deps
+                            .iter()
+                            .cloned()
+                            .map(|dep| (dep, req.extras.clone(), depth + 1)),
+                    );
                     url_pkgs.push((name, meta, source));
                 }
             }
@@ -356,7 +469,14 @@ where
                     }
                 } else {
                     seen.insert(name.clone(), identity);
-                    stack.extend(meta.deps.iter().cloned());
+                    let mut meta = meta;
+                    meta.deps = meta.deps_for_extras(&req.extras);
+                    stack.extend(
+                        meta.deps
+                            .iter()
+                            .cloned()
+                            .map(|dep| (dep, req.extras.clone(), depth + 1)),
+                    );
                     url_pkgs.push((name, meta, source));
                 }
             }
@@ -425,6 +545,73 @@ mod tests {
         assert!(!rel.contains("file://"), "{rel}");
     }
 
+    #[tokio::test]
+    async fn path_requirements_roundtrip_spaces() {
+        let base = tempfile::tempdir().unwrap();
+        let proj = base.path().join("proj");
+        let pkg = base.path().join("my pkg");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            proj.join("pyproject.toml"),
+            "[project]\nname = \"proj\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("pyproject.toml"),
+            "[project]\nname = \"spaced\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let canon = pkg.canonicalize().unwrap();
+        for arg in [pkg.to_str().unwrap(), "../my pkg"] {
+            let req = path_requirement(arg, &proj, &proj).unwrap().unwrap();
+            assert!(!req.contains("my pkg"), "{req}");
+            let parsed = Requirement::parse(&req, Path::new("/")).unwrap();
+            match classify(&parsed) {
+                Some(SourceKind::Path(path)) => {
+                    let resolved = if path.is_absolute() {
+                        path
+                    } else {
+                        proj.join(path)
+                    };
+                    assert_eq!(resolved.canonicalize().unwrap(), canon);
+                }
+                _ => panic!("expected path source for {req}"),
+            }
+        }
+        // Relative URL remains relative and encoded.
+        let rel = path_requirement("../my pkg", &proj, &proj)
+            .unwrap()
+            .unwrap();
+        assert!(rel.contains("file:../my%20pkg"), "{rel}");
+        // Extras deps are recorded on the resolved source package.
+        std::fs::write(
+            pkg.join("pyproject.toml"),
+            "[project]\nname = \"spaced\"\nversion = \"0.1.0\"\n[project.optional-dependencies]\ncli = [\"click\"]\n",
+        )
+        .unwrap();
+        let req = format!("spaced[cli] @ file:{}", encode_file_path(&canon));
+        let err = resolve_with_sources(
+            &NoIndex,
+            &[req],
+            &crate::python::Version {
+                major: 3,
+                minor: 12,
+                patch: 0,
+            },
+            &proj,
+            &base.path().join("cache"),
+        )
+        .await
+        .unwrap_err();
+        // The missing extra dependency is attempted, which proves it was
+        // activated and recorded.
+        assert!(
+            matches!(err, ResolveError::PackageNotFound(ref n) if n == "click"),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn git_remote_validation() {
         // Allowed transports.
@@ -463,6 +650,113 @@ mod tests {
         ) -> Result<crate::pypi::PackageMetadata, crate::pypi::PyPiError> {
             Err(crate::pypi::PyPiError::NotFound(name.to_string()))
         }
+    }
+
+    #[test]
+    fn local_metadata_includes_optional_dependencies_by_extra() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "srcpkg"
+version = "1.2.3"
+dependencies = ["base>=1"]
+
+[project.optional-dependencies]
+CLI = ["click>=8"]
+"#,
+        )
+        .unwrap();
+        let meta = local_metadata(dir.path()).unwrap();
+        let extra: ExtraName = "cli".parse().unwrap();
+        let deps = meta.deps_for_extras(&[extra]);
+        assert_eq!(deps, vec!["base>=1", "click>=8"]);
+    }
+
+    #[tokio::test]
+    async fn source_markers_and_many_siblings_do_not_hit_depth_limit() {
+        let base = tempfile::tempdir().unwrap();
+        let pkg = base.path().join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let mut deps: Vec<String> = (0..120)
+            .map(|i| format!("missing{i}; python_version < '3.0'"))
+            .collect();
+        deps.push("also-missing; python_version >= '3.0'".to_string());
+        let escaped: Vec<String> = deps.iter().map(|d| format!("{d:?}")).collect();
+        std::fs::write(
+            pkg.join("pyproject.toml"),
+            format!(
+                "[project]\nname = \"pkg\"\nversion = \"1.0.0\"\ndependencies = [{}]\n",
+                escaped.join(", ")
+            ),
+        )
+        .unwrap();
+        let python = crate::python::Version {
+            major: 3,
+            minor: 12,
+            patch: 0,
+        };
+        let req = format!("pkg @ file://{}", pkg.display());
+        // The marker-false siblings are skipped; only the marker-true index
+        // requirement reaches the (empty) index and fails there.
+        let err = resolve_with_sources(
+            &NoIndex,
+            &[req],
+            &python,
+            base.path(),
+            &base.path().join("cache"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ResolveError::PackageNotFound(ref n) if n == "also-missing"),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deeply_nested_source_requirements_hit_depth_limit() {
+        let base = tempfile::tempdir().unwrap();
+        let chain = 102usize;
+        for i in 0..chain {
+            let dir = base.path().join(format!("p{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let deps = if i + 1 < chain {
+                let next = base.path().join(format!("p{}", i + 1));
+                format!(
+                    "dependencies = [\"p{} @ file://{}\" ]\n",
+                    i + 1,
+                    next.display()
+                )
+            } else {
+                String::new()
+            };
+            std::fs::write(
+                dir.join("pyproject.toml"),
+                format!("[project]\nname = \"p{i}\"\nversion = \"1.0.0\"\n{deps}"),
+            )
+            .unwrap();
+        }
+        let python = crate::python::Version {
+            major: 3,
+            minor: 12,
+            patch: 0,
+        };
+        let req = format!("p0 @ file://{}", base.path().join("p0").display());
+        let err = resolve_with_sources(
+            &NoIndex,
+            &[req],
+            &python,
+            base.path(),
+            &base.path().join("cache"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ResolveError::Conflict(ref who, ref msg) if who == "<sources>" && msg.contains("nested source requirements")),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]

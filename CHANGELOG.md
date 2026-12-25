@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Hardened downloads and archives across package/Python installs, build
+  extraction, gitignore registry fetches, and self-update with bounded
+  responses, entry-count and path-safety checks, partial-file cleanup, and
+  clearer offline/error reporting
+- Preserved manifest and lockfile state when `add`/`remove` fail, corrected
+  wheel uninstall for `.data` payloads and RECORD-owned files, routed wheel
+  headers into the virtualenv include tree, and fixed spaced `file://`
+  dependency URLs in exports and lockfiles
+- Tightened Python interpreter selection (explicit `.python-version` and
+  `PYSPACE_PYTHON` pins, relative/tilde paths, versioned PATH scans), cache
+  and registry validation/scoping, atomic lockfile writes, and several
+  resolver/build/gitignore edge cases
+
 ## [0.5.0] - 2026-12-24
 
 ### Added
