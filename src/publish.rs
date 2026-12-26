@@ -171,6 +171,59 @@ pub fn inspect(path: &Path) -> Result<Artifact, PublishError> {
             ));
         }
     };
+    // Cross-check the archive metadata against the artifact filename so a
+    // malformed or crafted archive cannot upload mismatched name/version
+    // fields for an artifact under a different filename. PEP 440 spells
+    // equivalent versions in multiple ways (`1.0-0` == `1.0.post0`, `v1.0`
+    // == `1.0`), so compare canonical versions rather than raw strings.
+    let stem = artifact_stem(&fname);
+    let filename_parts = if fname.ends_with(".whl") {
+        let mut parts = stem.split('-');
+        match (parts.next(), parts.next()) {
+            (Some(dist), Some(ver)) if !dist.is_empty() && !ver.is_empty() => Some((dist, ver)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (filename_name, filename_version) = if let Some((dist, ver)) = filename_parts {
+        (dist, ver)
+    } else if fname.ends_with(".whl") {
+        return Err(PublishError::BadMetadata(
+            fname,
+            "wheel filename has no name/version".into(),
+        ));
+    } else {
+        // `{name}-{version}.tar.gz` / `.zip`: split at the final `-` that
+        // begins a valid PEP 440 version (names may contain hyphens, versions
+        // do not).
+        match split_sdist_stem(stem) {
+            Some((dist, ver)) => (dist, ver),
+            None => {
+                return Err(PublishError::BadMetadata(
+                    fname,
+                    "sdist filename has no name/version".into(),
+                ));
+            }
+        }
+    };
+    let expected_identity = (
+        crate::pypi::normalize_name(&name),
+        VersionIdentity::parse(&version),
+    );
+    let filename_identity = (
+        crate::pypi::normalize_name(filename_name),
+        VersionIdentity::parse(filename_version),
+    );
+    if expected_identity != filename_identity {
+        return Err(PublishError::BadMetadata(
+            fname,
+            format!(
+                "metadata identity `{}-{}` does not match artifact filename `{}-{}`",
+                expected_identity.0, expected_identity.1, filename_identity.0, filename_identity.1
+            ),
+        ));
+    }
     Ok(Artifact {
         path: path.to_path_buf(),
         pyversion,
@@ -202,36 +255,117 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String, PublishError> {
         .collect())
 }
 
-/// Extract `{name}-{ver}.dist-info/METADATA` text from a wheel.
+/// Artifact filename without its recognized archive extension.
+fn artifact_stem(fname: &str) -> &str {
+    for ext in [".tar.gz", ".zip", ".whl"] {
+        if let Some(stem) = fname.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    fname
+}
+
+/// Version identity for filename/metadata checks: valid PEP 440 versions
+/// compare by parsed semantics (so `1.0-0`, `1.0.post0`, and `v1.0` match
+/// accordingly); invalid legacy versions fall back to normalized text.
+#[derive(Debug, PartialEq, Eq)]
+enum VersionIdentity {
+    Parsed(pep440_rs::Version),
+    Raw(String),
+}
+
+impl VersionIdentity {
+    fn parse(version: &str) -> Self {
+        match version.trim().parse::<pep440_rs::Version>() {
+            Ok(parsed) => Self::Parsed(parsed),
+            Err(_) => Self::Raw(version.trim().to_ascii_lowercase().replace('_', "-")),
+        }
+    }
+}
+
+impl std::fmt::Display for VersionIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Parsed(v) => write!(f, "{v}"),
+            Self::Raw(v) => write!(f, "{v}"),
+        }
+    }
+}
+
+/// Split an sdist stem into `(distribution, version)` at the last `-` whose
+/// suffix parses as a PEP 440 version. Distribution names may contain
+/// hyphens, while canonical versions do not (except invalid legacy names).
+fn split_sdist_stem(stem: &str) -> Option<(&str, &str)> {
+    let mut search_end = stem.len();
+    while let Some(idx) = stem[..search_end].rfind('-') {
+        let (dist, version) = (&stem[..idx], &stem[idx + 1..]);
+        if !dist.is_empty() && !version.is_empty() && version.parse::<pep440_rs::Version>().is_ok()
+        {
+            return Some((dist, version));
+        }
+        search_end = idx;
+    }
+    None
+}
+
+/// Extract the exact top-level `{name}-{ver}.dist-info/METADATA` entry from
+/// a wheel.
 fn read_wheel_metadata(path: &Path) -> Result<String, PublishError> {
+    let fname = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = artifact_stem(&fname);
+    let mut parts = stem.split('-');
+    let expected = match (parts.next(), parts.next()) {
+        (Some(dist), Some(ver)) if !dist.is_empty() && !ver.is_empty() => {
+            format!("{dist}-{ver}.dist-info/METADATA")
+        }
+        _ => {
+            return Err(PublishError::BadMetadata(
+                fname,
+                "wheel filename has no name/version".into(),
+            ));
+        }
+    };
     let f = std::fs::File::open(path)?;
     let mut zip = zip::ZipArchive::new(f)
         .map_err(|e| PublishError::BadMetadata(path.display().to_string(), e.to_string()))?;
+    let mut found: Option<String> = None;
     for i in 0..zip.len() {
         let name = zip.by_index(i)?.name()?.into_owned();
-        if name.ends_with(".dist-info/METADATA") {
-            let mut entry = zip.by_index(i)?;
-            let mut text = String::new();
-            std::io::Read::read_to_string(&mut entry, &mut text)?;
-            return Ok(text);
+        if name != expected {
+            continue;
         }
+        if found.is_some() {
+            return Err(PublishError::BadMetadata(
+                path.display().to_string(),
+                format!("duplicate {expected} entry"),
+            ));
+        }
+        let mut entry = zip.by_index(i)?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut entry, &mut text)?;
+        found = Some(text);
     }
-    Err(PublishError::BadMetadata(
-        path.display().to_string(),
-        "no .dist-info/METADATA entry".into(),
-    ))
+    found.ok_or_else(|| {
+        PublishError::BadMetadata(path.display().to_string(), format!("no {expected} entry"))
+    })
 }
 
-/// Extract the `PKG-INFO` text from an sdist (`.tar.gz` or `.zip`).
+/// Extract the exact top-level `{stem}/PKG-INFO` text from an sdist
+/// (`.tar.gz` or `.zip`).
 fn read_sdist_metadata(path: &Path) -> Result<String, PublishError> {
     let fname = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let expected = format!("{}/PKG-INFO", artifact_stem(&fname));
     if fname.ends_with(".tar.gz") || fname.ends_with(".tgz") {
         let f = std::fs::File::open(path)?;
         let gz = flate2::read::GzDecoder::new(f);
         let mut ar = tar::Archive::new(gz);
+        let mut found: Option<String> = None;
         for entry in ar
             .entries()
             .map_err(|e| PublishError::BadMetadata(path.display().to_string(), e.to_string()))?
@@ -242,29 +376,58 @@ fn read_sdist_metadata(path: &Path) -> Result<String, PublishError> {
             let p = entry.path().map_err(|e| {
                 PublishError::BadMetadata(path.display().to_string(), e.to_string())
             })?;
-            if p.file_name().is_some_and(|n| n == "PKG-INFO") {
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut entry, &mut text)?;
-                return Ok(text);
+            let rel: String = p
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(part) => Some(part.to_string_lossy()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if rel != expected {
+                continue;
             }
+            if found.is_some() {
+                return Err(PublishError::BadMetadata(
+                    path.display().to_string(),
+                    format!("duplicate {expected} entry"),
+                ));
+            }
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text)?;
+            found = Some(text);
+        }
+        if let Some(text) = found {
+            return Ok(text);
         }
     } else {
         let f = std::fs::File::open(path)?;
         let mut z = zip::ZipArchive::new(f)
             .map_err(|e| PublishError::BadMetadata(path.display().to_string(), e.to_string()))?;
+        let mut found: Option<String> = None;
         for i in 0..z.len() {
             let name = z.by_index(i)?.name()?.into_owned();
-            if name.ends_with("/PKG-INFO") || name == "PKG-INFO" {
-                let mut entry = z.by_index(i)?;
-                let mut text = String::new();
-                std::io::Read::read_to_string(&mut entry, &mut text)?;
-                return Ok(text);
+            if name != expected {
+                continue;
             }
+            if found.is_some() {
+                return Err(PublishError::BadMetadata(
+                    path.display().to_string(),
+                    format!("duplicate {expected} entry"),
+                ));
+            }
+            let mut entry = z.by_index(i)?;
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut entry, &mut text)?;
+            found = Some(text);
+        }
+        if let Some(text) = found {
+            return Ok(text);
         }
     }
     Err(PublishError::BadMetadata(
         path.display().to_string(),
-        "no PKG-INFO entry".into(),
+        format!("no {expected} entry"),
     ))
 }
 
@@ -462,6 +625,72 @@ mod tests {
     }
 
     #[test]
+    fn inspect_rejects_nested_or_mismatched_wheel_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        for (entry, expect_ok) in [
+            ("nested/demo-1.0.dist-info/METADATA", false),
+            ("demo-9.9.dist-info/METADATA", false),
+            ("demo-1.0.dist-info/METADATA", true),
+        ] {
+            let wheel = dir.path().join("demo-1.0-py3-none-any.whl");
+            let f = std::fs::File::create(&wheel).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file(entry, opts).unwrap();
+            zw.write_all(b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n")
+                .unwrap();
+            zw.finish().unwrap();
+            let res = inspect(&wheel);
+            assert_eq!(res.is_ok(), expect_ok, "{entry}: {res:?}");
+        }
+
+        let wheel = dir.path().join("demo-1.0-py3-none-any.whl");
+        let f = std::fs::File::create(&wheel).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("demo-1.0.dist-info/METADATA", opts).unwrap();
+        zw.write_all(b"Metadata-Version: 2.1\nName: other\nVersion: 9.9\n")
+            .unwrap();
+        zw.finish().unwrap();
+        assert!(matches!(
+            inspect(&wheel),
+            Err(PublishError::BadMetadata(..))
+        ));
+    }
+
+    #[test]
+    fn inspect_rejects_nested_or_mismatched_sdist_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let sdist = dir.path().join("demo-1.0.tar.gz");
+        let make = |entry: &str| {
+            let f = std::fs::File::create(&sdist).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tw = tar::Builder::new(enc);
+            let data = b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tw.append_data(&mut header, entry, &data[..]).unwrap();
+            tw.finish().unwrap();
+        };
+        for entry in [
+            "nested/PKG-INFO",
+            "other-1.0/PKG-INFO",
+            "demo-1.0/nested/PKG-INFO",
+        ] {
+            make(entry);
+            let err = inspect(&sdist).unwrap_err();
+            assert!(
+                matches!(err, PublishError::BadMetadata(..)),
+                "{entry}: {err:?}"
+            );
+        }
+        make("demo-1.0/PKG-INFO");
+        assert!(inspect(&sdist).is_ok());
+    }
+
+    #[test]
     fn validate_repository_loopback_only() {
         assert!(validate_repository("https://upload.pypi.org/legacy/").is_ok());
         assert!(validate_repository("http://localhost:8080/").is_ok());
@@ -473,6 +702,58 @@ mod tests {
         assert!(validate_repository("http://:pass@localhost/").is_err());
         assert!(validate_repository("https://user:pass@upload.pypi.org/legacy/").is_err());
         assert!(validate_repository("https://user@upload.pypi.org/legacy/").is_err());
+    }
+
+    #[test]
+    fn inspect_accepts_equivalent_pep440_version_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let wheel = dir.path().join("demo-1.0.post0-py3-none-any.whl");
+        {
+            let f = std::fs::File::create(&wheel).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("demo-1.0.post0.dist-info/METADATA", opts)
+                .unwrap();
+            zw.write_all(b"Metadata-Version: 2.1\nName: Demo\nVersion: 1.0-0\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(inspect(&wheel).is_ok());
+
+        let sdist = dir.path().join("my-demo-v1.0.tar.gz");
+        {
+            let f = std::fs::File::create(&sdist).unwrap();
+            let enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            let mut tw = tar::Builder::new(enc);
+            let data = b"Metadata-Version: 2.1\nName: my_demo\nVersion: 1.0.0\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tw.append_data(&mut header, "my-demo-v1.0/PKG-INFO", &data[..])
+                .unwrap();
+            tw.finish().unwrap();
+        }
+        assert!(inspect(&sdist).is_ok());
+    }
+
+    #[test]
+    fn inspect_rejects_mismatched_distribution() {
+        let dir = tempfile::tempdir().unwrap();
+        let wheel = dir.path().join("demo-1.0-py3-none-any.whl");
+        {
+            let f = std::fs::File::create(&wheel).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("demo-1.0.dist-info/METADATA", opts).unwrap();
+            zw.write_all(b"Metadata-Version: 2.1\nName: other\nVersion: 1.0\n")
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(matches!(
+            inspect(&wheel),
+            Err(PublishError::BadMetadata(..))
+        ));
     }
 
     #[test]

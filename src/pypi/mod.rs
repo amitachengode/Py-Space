@@ -294,6 +294,11 @@ impl PyPiClient {
         self.offline
     }
 
+    /// Configured simple-index base URL (used to scope cache keys).
+    pub fn index_url(&self) -> &str {
+        &self.index_url
+    }
+
     /// Suppress per-download status lines (used by ephemeral environments
     /// whose stdout belongs to the executed script/tool).
     pub fn with_quiet(mut self, quiet: bool) -> Self {
@@ -731,6 +736,14 @@ impl PyPiClient {
                     }
                 }
             }
+            // Tokio's File `poll_write` returns once the write is handed to
+            // the blocking pool; flush waits for the final write and surfaces
+            // any deferred write error before we rename the temp file.
+            if transient.is_none()
+                && let Err(e) = tokio::io::AsyncWriteExt::flush(&mut out).await
+            {
+                transient = Some(PyPiError::Io(e));
+            }
             drop(out);
             drop(permit);
             if let Some(err) = transient {
@@ -764,18 +777,9 @@ impl PyPiClient {
                     ));
                 }
             }
-            if let Err(first) = tokio::fs::rename(&tmp, dest).await {
-                // On Windows rename refuses to replace an existing file.
-                if tokio::fs::metadata(dest).await.is_ok() {
-                    let _ = tokio::fs::remove_file(dest).await;
-                    if let Err(e) = tokio::fs::rename(&tmp, dest).await {
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                        return Err(PyPiError::Io(e));
-                    }
-                } else {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err(PyPiError::Io(first));
-                }
+            if let Err(e) = crate::fsutil::replace_file(&tmp, dest) {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(PyPiError::Io(e));
             }
             if !self.quiet {
                 let line = format!("[{}] {label} ({downloaded} bytes)", crate::ui::ok("+"));

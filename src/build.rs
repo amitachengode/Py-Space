@@ -379,6 +379,56 @@ pub struct BuildContext<'a> {
     pub mp: Option<&'a indicatif::MultiProgress>,
 }
 
+fn unique_scratch_dir(base: &Path, prefix: &str) -> Result<PathBuf, BuildError> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = base.join(format!(".{prefix}.{}.{nonce}.tmp", std::process::id()));
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)?;
+    }
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn unique_scratch_file(base: &Path, prefix: &str, extension: &str) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    base.join(format!(
+        ".{prefix}.{}.{nonce}.{extension}",
+        std::process::id()
+    ))
+}
+
+/// Move a built artifact into its destination, replacing an existing file
+/// atomically where the platform allows it.
+fn move_artifact(src: &Path, dest: &Path) -> Result<(), BuildError> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if std::fs::rename(src, dest).is_ok() {
+        return Ok(());
+    }
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp = unique_scratch_file(
+        dest.parent().unwrap_or_else(|| Path::new(".")),
+        &format!("{name}.move"),
+        "tmp",
+    );
+    if let Err(e) = std::fs::copy(src, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = crate::fsutil::replace_file(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    let _ = std::fs::remove_file(src);
+    Ok(())
+}
+
 /// Ensure the isolated build env for `bs` exists: resolve build requires,
 /// download wheels, install into `<env>/site-packages`.
 async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<PathBuf, BuildError> {
@@ -391,15 +441,9 @@ async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<Pa
         let _ = std::fs::write(&done, "");
         return Ok(site);
     }
-    // A previous build may have failed partway through installing build
-    // dependencies; start from a clean environment.
-    if env.exists() {
-        std::fs::remove_dir_all(&env)?;
-    }
 
     let resolution =
         resolve::resolve(ctx.client, &build_requires(bs), &ctx.interpreter.version).await?;
-    let bin = env.join("bin");
     let mut jobs: Vec<(String, DistFile)> = Vec::new();
     for (name, pkg) in &resolution.packages {
         let dist = install::select_dist(&pkg.files, ctx.interpreter)
@@ -429,14 +473,54 @@ async fn ensure_build_env(ctx: &BuildContext<'_>, bs: &BuildSystem) -> Result<Pa
     for (name, result) in results {
         fetched.insert(name, result?);
     }
-    for name in resolution.packages.keys() {
-        if let Some(wheel) = fetched.get(name) {
-            install::install_wheel(wheel, &site, &bin)?;
+
+    // Install into a private staging directory, then publish it by renaming
+    // into place. Concurrent builds never observe (or wipe) a half-built
+    // shared environment.
+    std::fs::create_dir_all(ctx.env_root)?;
+    let staging = unique_scratch_dir(ctx.env_root, "env-build")?;
+    let staging_site = staging.join("site-packages");
+    let staging_bin = if cfg!(windows) {
+        staging.join("Scripts")
+    } else {
+        staging.join("bin")
+    };
+    let install_result: Result<(), BuildError> = (|| {
+        for name in resolution.packages.keys() {
+            if let Some(wheel) = fetched.get(name) {
+                install::install_wheel(wheel, &staging_site, &staging_bin)?;
+            }
+        }
+        std::fs::write(staging.join(".complete"), b"")?;
+        Ok(())
+    })();
+    if let Err(e) = install_result {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    if std::fs::rename(&staging, &env).is_ok() {
+        return Ok(site);
+    }
+    if done.exists() && site.is_dir() {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Ok(site);
+    }
+    // A stale incomplete environment from an interrupted older run. Only
+    // remove it when it still lacks the completion marker.
+    if env.exists() && !(done.exists() && site.is_dir()) {
+        let _ = std::fs::remove_dir_all(&env);
+    }
+    match std::fs::rename(&staging, &env) {
+        Ok(()) => Ok(site),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&staging);
+            if done.exists() && site.is_dir() {
+                Ok(site)
+            } else {
+                Err(e.into())
+            }
         }
     }
-    std::fs::create_dir_all(&env)?;
-    std::fs::write(&done, "")?;
-    Ok(site)
 }
 
 /// Cache key for a built wheel: sdist identity + target interpreter/platform.
@@ -480,37 +564,44 @@ pub async fn build_wheel(
 ) -> Result<PathBuf, BuildError> {
     // Reuse a previously built wheel when present. The marker key includes
     // the target interpreter and platform so a wheel built for one
-    // Python/architecture is not reused by another.
-    let marker = ctx
-        .wheel_cache
-        .join(format!("{}.built", wheel_build_key(ctx, sdist)));
+    // Python/architecture is not reused by another. Each key gets its own
+    // output directory so equal wheel filenames from different builds never
+    // overwrite each other.
+    let key = wheel_build_key(ctx, sdist);
+    let marker = ctx.wheel_cache.join(format!("{key}.built"));
+    let built_dir = ctx.wheel_cache.join("built").join(&key);
     if let Ok(text) = std::fs::read_to_string(&marker)
         && let Some(name) = text.lines().next()
         && safe_cached_wheel_name(name)
     {
-        let candidate = ctx.wheel_cache.join(name);
+        let candidate = built_dir.join(name);
         if candidate.is_file() {
+            let _ = std::fs::write(&marker, name);
             return Ok(candidate);
         }
     }
 
-    // 1. Download + unpack.
+    // 1. Download + unpack into a private scratch directory.
     let archive = install::fetch(ctx.client, sdist, ctx.wheel_cache, pkg_name, ctx.mp).await?;
-    let unpack_root = ctx.env_root.join("sdist-src");
-    if unpack_root.exists() {
-        std::fs::remove_dir_all(&unpack_root)?;
+    std::fs::create_dir_all(ctx.env_root)?;
+    let unpack_root = unique_scratch_dir(ctx.env_root, "sdist-src")?;
+    let build_result: Result<PathBuf, BuildError> = async {
+        let srcdir = unpack_sdist(&archive, &unpack_root)?;
+        compile_srcdir(ctx, &srcdir, &sdist.filename, Some(&key)).await
     }
-    std::fs::create_dir_all(&unpack_root)?;
-    let srcdir = unpack_sdist(&archive, &unpack_root)?;
-
-    let dest = compile_srcdir(ctx, &srcdir, &sdist.filename).await?;
+    .await;
+    let _ = std::fs::remove_dir_all(&unpack_root);
+    let dest = build_result?;
 
     // 4. Marker for reuse.
     let wheel_name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    std::fs::write(&marker, wheel_name)?;
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    crate::fsutil::atomic_write(&marker, wheel_name.as_bytes())?;
     Ok(dest)
 }
 
@@ -522,7 +613,7 @@ pub async fn build_wheel_from_dir(
     srcdir: &Path,
     label: &str,
 ) -> Result<PathBuf, BuildError> {
-    compile_srcdir(ctx, srcdir, label).await
+    compile_srcdir(ctx, srcdir, label, None).await
 }
 
 /// Run one PEP 517 backend hook (`build_wheel`, `build_sdist`, ...) in
@@ -538,8 +629,8 @@ fn run_backend_hook(
     hook: &str,
     label: &str,
 ) -> Result<PathBuf, BuildError> {
-    let driver = ctx.env_root.join("pep517_driver.py");
     std::fs::create_dir_all(ctx.env_root)?;
+    let driver = unique_scratch_file(ctx.env_root, "pep517-driver", "py");
     std::fs::write(&driver, PEP517_DRIVER)?;
 
     let mut cmd = std::process::Command::new(&ctx.interpreter.path);
@@ -552,7 +643,9 @@ fn run_backend_hook(
     for p in &bs.backend_path {
         cmd.arg(p);
     }
-    let output = cmd.output()?;
+    let output_result = cmd.output();
+    let _ = std::fs::remove_file(&driver);
+    let output = output_result?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
@@ -622,22 +715,18 @@ pub async fn build_project(
         if !wanted {
             continue;
         }
-        // Fresh output dir per hook so artifacts don't collide.
-        let outdir = ctx.env_root.join(format!("project-out-{hook}"));
-        if outdir.exists() {
-            std::fs::remove_dir_all(&outdir)?;
-        }
-        std::fs::create_dir_all(&outdir)?;
-        let built = run_backend_hook(ctx, &bs, &build_site, srcdir, &outdir, hook, label)?;
-        let dest = out_dir.join(built.file_name().ok_or(BuildError::NoWheelProduced)?);
-        if dest.exists() {
-            std::fs::remove_file(&dest)?;
-        }
-        std::fs::rename(&built, &dest).or_else(|_| {
-            std::fs::copy(&built, &dest)?;
-            std::fs::remove_file(&built)
-        })?;
-        artifacts.push(dest);
+        // Private output dir per hook so concurrent builds and hooks don't
+        // collide.
+        let outdir = unique_scratch_dir(ctx.env_root, &format!("project-out-{hook}"))?;
+        let result: Result<PathBuf, BuildError> = (|| {
+            let built = run_backend_hook(ctx, &bs, &build_site, srcdir, &outdir, hook, label)?;
+            let name = built.file_name().ok_or(BuildError::NoWheelProduced)?;
+            let dest = out_dir.join(name);
+            move_artifact(&built, &dest)?;
+            Ok(dest)
+        })();
+        let _ = std::fs::remove_dir_all(&outdir);
+        artifacts.push(result?);
     }
     Ok(artifacts)
 }
@@ -648,43 +737,56 @@ async fn compile_srcdir(
     ctx: &BuildContext<'_>,
     srcdir: &Path,
     label: &str,
+    cache_key: Option<&str>,
 ) -> Result<PathBuf, BuildError> {
     // 2. Build-system requires.
     let bs = read_build_system(srcdir)?;
     let build_site = ensure_build_env(ctx, &bs).await?;
 
-    // 3. Drive the backend.
-    let outdir = ctx.env_root.join("wheel-out");
-    if outdir.exists() {
-        std::fs::remove_dir_all(&outdir)?;
-    }
-    std::fs::create_dir_all(&outdir)?;
-    let built = run_backend_hook(ctx, &bs, &build_site, srcdir, &outdir, "build_wheel", label)?;
-    let wheel_name = built
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // The backend controls this string — require a plain `.whl` basename
-    // so `../` can't redirect the move outside the cache.
-    let safe_name = std::path::Path::new(&wheel_name)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == wheel_name && n.ends_with(".whl"));
-    if !safe_name {
-        return Err(BuildError::NoWheelProduced);
-    }
+    // 3. Drive the backend in a private output directory.
+    std::fs::create_dir_all(ctx.env_root)?;
+    let outdir = unique_scratch_dir(ctx.env_root, "wheel-out")?;
+    let result: Result<PathBuf, BuildError> = (|| {
+        let built = run_backend_hook(ctx, &bs, &build_site, srcdir, &outdir, "build_wheel", label)?;
+        let wheel_name = built
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // The backend controls this string — require a plain `.whl` basename
+        // so `../` can't redirect the move outside the cache.
+        let safe_name = std::path::Path::new(&wheel_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == wheel_name && n.ends_with(".whl"));
+        if !safe_name {
+            return Err(BuildError::NoWheelProduced);
+        }
 
-    // 4. Move into the wheel cache.
-    std::fs::create_dir_all(ctx.wheel_cache)?;
-    let dest = ctx.wheel_cache.join(&wheel_name);
-    if dest.exists() {
-        std::fs::remove_file(&dest)?;
-    }
-    std::fs::rename(&built, &dest).or_else(|_| {
-        std::fs::copy(&built, &dest)?;
-        std::fs::remove_file(&built)
-    })?;
-    Ok(dest)
+        // 4. Move into a keyed directory under the wheel cache. Local source
+        // builds (no stable key) get a private directory under the build
+        // root so they never overwrite each other; remove that scratch dir
+        // when a move fails so failures do not leak cache directories.
+        match cache_key {
+            Some(key) => {
+                let build_dir = ctx.wheel_cache.join("built").join(key);
+                std::fs::create_dir_all(&build_dir)?;
+                let dest = build_dir.join(&wheel_name);
+                move_artifact(&built, &dest)?;
+                Ok(dest)
+            }
+            None => {
+                let build_dir = unique_scratch_dir(ctx.env_root, "wheel-build")?;
+                let dest = build_dir.join(&wheel_name);
+                if let Err(e) = move_artifact(&built, &dest) {
+                    let _ = std::fs::remove_dir_all(&build_dir);
+                    return Err(e);
+                }
+                Ok(dest)
+            }
+        }
+    })();
+    let _ = std::fs::remove_dir_all(&outdir);
+    result
 }
 
 #[cfg(test)]
@@ -753,6 +855,79 @@ mod tests {
         ] {
             assert!(!safe_cached_wheel_name(bad), "{bad:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn built_wheel_cache_is_keyed_and_reused_without_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = PyPiClient::new(None)
+            .unwrap()
+            .with_offline(true)
+            .with_retries(0, std::time::Duration::from_millis(1));
+        let interpreter = crate::python::Interpreter {
+            path: PathBuf::from("/usr/bin/python3.12"),
+            version: crate::python::Version {
+                major: 3,
+                minor: 12,
+                patch: 1,
+            },
+            implementation: "cpython".into(),
+        };
+        let env_root = dir.path().join("build");
+        let wheel_cache = dir.path().join("wheels");
+        let ctx = BuildContext {
+            client: &client,
+            interpreter: &interpreter,
+            env_root: &env_root,
+            wheel_cache: &wheel_cache,
+            mp: None,
+        };
+        let sdist = DistFile {
+            filename: "pkg-1.0.tar.gz".into(),
+            url: "https://example.invalid/pkg-1.0.tar.gz".into(),
+            sha256: Some("a".repeat(64)),
+            requires_python: None,
+            packagetype: "sdist".into(),
+        };
+        let key = wheel_build_key(&ctx, &sdist);
+        let built_dir = wheel_cache.join("built").join(&key);
+        std::fs::create_dir_all(&built_dir).unwrap();
+        let wheel_name = "pkg-1.0-py3-none-any.whl";
+        let built_wheel = built_dir.join(wheel_name);
+        std::fs::write(&built_wheel, b"wheel-bytes").unwrap();
+        std::fs::write(wheel_cache.join(format!("{key}.built")), wheel_name).unwrap();
+        assert_eq!(build_wheel(&ctx, &sdist, "pkg").await.unwrap(), built_wheel);
+
+        // A different sdist identity (same filename, different digest) uses a
+        // different keyed directory and must not reuse the first wheel.
+        let mut other = sdist.clone();
+        other.sha256 = Some("b".repeat(64));
+        let other_key = wheel_build_key(&ctx, &other);
+        assert_ne!(key, other_key);
+        assert!(
+            !wheel_cache
+                .join("built")
+                .join(&other_key)
+                .join(wheel_name)
+                .exists()
+        );
+        let err = build_wheel(&ctx, &other, "pkg").await.unwrap_err();
+        assert!(err.to_string().contains("not cached"), "{err}");
+
+        // Same sdist under a different interpreter also gets a distinct key.
+        let other_interp = crate::python::Interpreter {
+            version: crate::python::Version {
+                major: 3,
+                minor: 13,
+                patch: 0,
+            },
+            ..interpreter.clone()
+        };
+        let ctx2 = BuildContext {
+            interpreter: &other_interp,
+            ..ctx
+        };
+        assert_ne!(wheel_build_key(&ctx2, &sdist), key);
     }
 
     #[test]

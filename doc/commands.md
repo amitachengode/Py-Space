@@ -246,7 +246,10 @@ index access).
 
 ## `pyspace cache clean | status | dir | prune`
 
-Manage `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace` when set):
+Manage the global cache at `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace`
+when set, or `PYSPACE_CACHE_DIR` when exported). A project's
+`[tool.pyspace] cache-dir` overrides the cache used by project operations
+but is not inspected by these subcommands:
 
 - `status` — top-level wheel and metadata JSON entry counts plus their
   top-level sizes (content inside wheel subdirectories, build envs, and git

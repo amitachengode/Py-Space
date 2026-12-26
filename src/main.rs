@@ -4,6 +4,7 @@ mod cache;
 mod cli;
 mod commands;
 mod config;
+mod fsutil;
 mod gitignore;
 mod gitignore_registry;
 mod install;

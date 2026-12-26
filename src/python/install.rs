@@ -20,6 +20,7 @@ pub fn install_root() -> PathBuf {
         .or_else(|| {
             std::env::var_os("HOME")
                 .filter(|v| !v.is_empty())
+                .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
                 .map(|h| PathBuf::from(h).join(".local/share"))
         })
         .unwrap_or_else(|| PathBuf::from("."))
@@ -391,10 +392,10 @@ pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
     })?;
     // Already installed?
     let dest_dir = root.join(format!("cpython-{}", version));
-    if dest_dir.join("bin/python3").is_file() {
-        let (implementation, v) = query(&dest_dir.join("bin/python3"))?;
+    if let Some(bin) = managed_python_path(&dest_dir) {
+        let (implementation, v) = query(&bin)?;
         return Ok(super::Interpreter {
-            path: dest_dir.join("bin/python3"),
+            path: bin,
             version: v,
             implementation,
         });
@@ -434,13 +435,25 @@ pub async fn install(spec: Spec) -> Result<super::Interpreter, PythonError> {
         });
     }
 
-    let bin = dest_dir.join("bin/python3");
+    let bin = managed_python_path(&dest_dir).ok_or_else(|| {
+        PythonError::Extract(format!(
+            "installed Python is missing an interpreter executable under {}",
+            dest_dir.display()
+        ))
+    })?;
     let (implementation, v) = query(&bin)?;
     Ok(super::Interpreter {
         path: bin,
         version: v,
         implementation,
     })
+}
+
+/// Interpreter path inside a pyspace-managed install directory (host layout).
+fn managed_python_path(dir: &Path) -> Option<PathBuf> {
+    super::managed_python_candidates(dir)
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 /// Remove pyspace-managed interpreters matching `spec`.
@@ -468,7 +481,9 @@ pub fn uninstall(spec: Spec) -> Result<Vec<PathBuf>, PythonError> {
         if !name.starts_with("cpython-") || !dir.is_dir() {
             continue;
         }
-        let bin = dir.join("bin/python3");
+        let Some(bin) = managed_python_path(&dir) else {
+            continue;
+        };
         let Ok((_, v)) = query(&bin) else { continue };
         if !spec_matches(spec, &v) {
             continue;

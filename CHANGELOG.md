@@ -21,6 +21,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PYSPACE_PYTHON` pins, relative/tilde paths, versioned PATH scans), cache
   and registry validation/scoping, atomic lockfile writes, and several
   resolver/build/gitignore edge cases
+- Made dependency-group lock closures extras/marker-aware, merged repeated
+  source-package extras, and keyed path/git/PEP 723 ephemeral environments
+  by content/source fingerprints so local edits invalidate cached envs
+- Isolated PEP 517 scratch dirs and staged build environments, keyed built
+  wheels by source identity and interpreter/platform, scoped no-digest wheel
+  caching by source URL, and cleaned local source build scratch dirs after
+  install/failure
+- Centralized atomic file replacement for cache, metadata, lockfile,
+  gitignore, registry, build, and self-update writes; made `cache prune`
+  understand nested built-wheel and URL-scoped wheel caches
+- Fixed `tool run` discovery on Python 3.14+ (ignore the `𝜋thon` interpreter
+  alias) and made venv/console-script paths platform-aware for Windows
+- Hardened publish metadata inspection to require exact top-level metadata
+  entries and cross-check PEP 440 name/version identity against artifact
+  filenames, and rejected embedded git credentials while redacting
+  credential-bearing URLs from resolver/parse errors
 
 ## [0.5.0] - 2026-12-24
 

@@ -34,6 +34,26 @@ pub fn venv_path(project_root: &Path) -> PathBuf {
     project_root.join(".venv")
 }
 
+/// Scripts/interpreter directory inside a venv (`Scripts` on Windows,
+/// `bin` elsewhere).
+pub fn bin_dir(venv_root: &Path) -> PathBuf {
+    if cfg!(windows) {
+        venv_root.join("Scripts")
+    } else {
+        venv_root.join("bin")
+    }
+}
+
+/// Path to the venv's Python executable on the host platform.
+pub fn python_path(venv_root: &Path) -> PathBuf {
+    let name = if cfg!(windows) {
+        "python.exe"
+    } else {
+        "python"
+    };
+    bin_dir(venv_root).join(name)
+}
+
 /// Legacy `.pyspace/` state dir — no longer written, removed on sight.
 fn state_dir(project_root: &Path) -> PathBuf {
     project_root.join(".pyspace")
@@ -78,7 +98,7 @@ pub fn create(project_root: &Path, interpreter: &Interpreter) -> Result<Venv, Ve
         });
     }
 
-    let python = venv.join("bin/python");
+    let python = python_path(&venv);
     if !python.exists() {
         let _ = std::fs::remove_dir_all(&venv);
         return Err(VenvError::MissingInterpreter(python));
@@ -113,6 +133,18 @@ mod tests {
         let root = Path::new("/proj");
         assert_eq!(venv_path(root), PathBuf::from("/proj/.venv"));
         assert_eq!(state_dir(root), PathBuf::from("/proj/.pyspace"));
+    }
+
+    #[test]
+    fn host_layout_helpers_match_platform() {
+        let root = Path::new("/proj/.venv");
+        if cfg!(windows) {
+            assert_eq!(bin_dir(root), root.join("Scripts"));
+            assert_eq!(python_path(root), root.join("Scripts/python.exe"));
+        } else {
+            assert_eq!(bin_dir(root), root.join("bin"));
+            assert_eq!(python_path(root), root.join("bin/python"));
+        }
     }
 
     #[test]

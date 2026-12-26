@@ -144,18 +144,7 @@ pub fn write(lock: &Lockfile, project_root: &Path) -> Result<PathBuf, LockError>
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(path, e));
     }
-    let result = match std::fs::rename(&tmp, &path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            // Windows rename cannot replace an existing destination.
-            if path.exists() {
-                std::fs::remove_file(&path).and_then(|()| std::fs::rename(&tmp, &path))
-            } else {
-                Err(first)
-            }
-        }
-    };
-    if let Err(e) = result {
+    if let Err(e) = crate::fsutil::replace_file(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(path, e));
     }

@@ -52,7 +52,7 @@ pub(crate) async fn python_cmd(args: &cli::PythonArgs) -> Result<()> {
             );
             // Warn when the existing .venv was built by a different
             // interpreter — the next sync/run/add recreates it.
-            let venv_python = venv::venv_path(&root).join("bin/python");
+            let venv_python = venv::python_path(&venv::venv_path(&root));
             if venv::exists(&root)
                 && let Ok(prev) = python::describe(&venv_python)
                 && (prev.version != i.version || prev.implementation != i.implementation)
@@ -72,7 +72,7 @@ pub(crate) async fn python_cmd(args: &cli::PythonArgs) -> Result<()> {
             // removal — venv pythons are symlinks into the install.
             let cwd = std::env::current_dir()?;
             let venv_target = project::find_project_root(&cwd).ok().and_then(|root| {
-                std::fs::canonicalize(venv::venv_path(&root).join("bin/python")).ok()
+                std::fs::canonicalize(venv::python_path(&venv::venv_path(&root))).ok()
             });
             let removed = python::install::uninstall(spec)?;
             if removed.is_empty() {

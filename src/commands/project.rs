@@ -2,11 +2,15 @@
 //! `add`, `remove`, `lock`, `sync`, `tree`, `export`, `outdated`,
 //! `upgrade`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
+
 use anyhow::Result;
+use pep508_rs::{ExtraName, MarkerEnvironment, Requirement};
 
 use super::{cache_root_for, ensure_venv, gitignore_extras, project_client};
 use crate::cli;
-use crate::{gitignore, install, lock, project, pypi, python, source, ui, venv};
+use crate::{gitignore, install, lock, project, pypi, python, resolve, source, ui, venv};
 
 fn read_optional_file(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
@@ -143,8 +147,13 @@ pub(crate) async fn add(args: &cli::AddArgs) -> Result<()> {
         args.package.clone()
     };
     // Validate the requirement parses before touching the manifest.
-    let req: pep508_rs::Requirement = pep508_rs::Requirement::parse(&package_arg, &cwd)
-        .map_err(|e| anyhow::anyhow!("invalid requirement: {e}"))?;
+    let req: pep508_rs::Requirement =
+        pep508_rs::Requirement::parse(&package_arg, &cwd).map_err(|e| {
+            anyhow::anyhow!(
+                "invalid requirement: {}",
+                source::redact_credentials(&e.to_string())
+            )
+        })?;
     let python_spec = project::load(&cwd)?.pyspace.python.clone();
     if args.dry_run {
         println!(
@@ -348,16 +357,21 @@ pub(crate) async fn sync_project(
     let manifest = project::load(&cwd)?;
     let python_spec = manifest.pyspace.python.clone();
     let lockfile = lock::read(&root)?;
+    let selected_interpreter = python::select_with(&root, python_spec.as_deref())?;
     // `--locked` is a verification mode: check freshness before the
     // dry-run return and before any filesystem writes.
     if locked {
         let reqs = manifest.all_requirements()?;
-        let interpreter = python::select_with(&root, python_spec.as_deref())?;
         let client = project_client(&root, &manifest)?;
         let cache_root = cache_root_for(&root, &manifest);
-        let resolution =
-            source::resolve_with_sources(&client, &reqs, &interpreter.version, &root, &cache_root)
-                .await?;
+        let resolution = source::resolve_with_sources(
+            &client,
+            &reqs,
+            &selected_interpreter.version,
+            &root,
+            &cache_root,
+        )
+        .await?;
         let expected = lock::from_resolution(&resolution, manifest.project.requires_python.clone());
         let fresh = expected.semantically_eq(&lockfile);
         if !fresh {
@@ -367,7 +381,8 @@ pub(crate) async fn sync_project(
     }
     let roots =
         manifest.selected_requirements(&selection.groups, selection.no_default_groups, true)?;
-    let lockfile = selected_lockfile(&lockfile, &roots, &root)?;
+    let env = resolve::marker_env(&selected_interpreter.version);
+    let lockfile = selected_lockfile(&lockfile, &roots, &env, &root)?;
     if dry_run {
         // Only report what a real sync would still install — packages
         // already present in .venv are skipped by the installer.
@@ -401,10 +416,10 @@ pub(crate) async fn sync_project(
     ensure_venv(&root, python_spec.as_deref())?;
     let venv_root = venv::venv_path(&root);
     let site_packages = install::site_packages(&venv_root)?;
-    let venv_bin = venv_root.join("bin");
+    let venv_bin = venv::bin_dir(&venv_root);
     let client = project_client(&root, &manifest)?;
     let cache_root = cache_root_for(&root, &manifest);
-    let interpreter = python::describe(&venv_root.join("bin/python"))
+    let interpreter = python::describe(&venv::python_path(&venv_root))
         .ok()
         .or_else(|| python::select_with(&root, None).ok())
         .ok_or_else(|| anyhow::anyhow!("no interpreter for install"))?;
@@ -437,48 +452,150 @@ pub(crate) async fn sync_project(
     Ok(())
 }
 
-/// Filter a lockfile down to the transitive closure of `roots`. Errors
-/// when a selected manifest requirement is absent from the lockfile.
-fn selected_lockfile(
+/// Environment used to evaluate dependency markers for tree/export (which
+/// do not otherwise need to create a venv). Falls back to a neutral Python
+/// version when no interpreter can be selected.
+fn closure_env(root: &Path, p: &project::PyProject) -> MarkerEnvironment {
+    let version = python::select_with(root, p.pyspace.python.as_deref())
+        .map(|i| i.version)
+        .unwrap_or(python::Version {
+            major: 3,
+            minor: 12,
+            patch: 0,
+        });
+    resolve::marker_env(&version)
+}
+
+fn parse_requirement(raw: &str) -> Option<Requirement> {
+    Requirement::parse(raw, Path::new("/")).ok()
+}
+
+/// Evaluate one requirement's marker in `parent_extras` and return its
+/// normalized package name when active. Malformed entries fall back to the
+/// name-only parser rather than being dropped silently.
+fn active_requirement_name(
+    raw: &str,
+    env: &MarkerEnvironment,
+    parent_extras: &[ExtraName],
+) -> Option<String> {
+    match parse_requirement(raw) {
+        Some(req) => req
+            .evaluate_markers(env, parent_extras)
+            .then(|| pypi::normalize_name(req.name.as_ref())),
+        None => {
+            let name = project::requirement_name(raw);
+            (!name.is_empty()).then_some(name)
+        }
+    }
+}
+
+type LockClosure = (HashSet<String>, HashMap<String, Vec<ExtraName>>);
+
+#[allow(clippy::too_many_arguments)]
+fn insert_closure_requirement(
+    raw: &str,
+    env: &MarkerEnvironment,
+    parent_extras: &[ExtraName],
+    by_name: &HashMap<String, &lock::LockedPackage>,
+    selected: &mut HashSet<String>,
+    active_extras: &mut HashMap<String, Vec<ExtraName>>,
+    queue: &mut VecDeque<String>,
+    strict_root: Option<&Path>,
+) -> Result<()> {
+    let parsed = parse_requirement(raw);
+    let Some(active_name) = active_requirement_name(raw, env, parent_extras) else {
+        return Ok(());
+    };
+    if !by_name.contains_key(&active_name) {
+        if let Some(project_root) = strict_root {
+            anyhow::bail!(
+                "`{active_name}` from pyproject.toml is not in {} — run `pyspace lock`",
+                lock::lock_path(project_root).display()
+            );
+        }
+        return Ok(());
+    }
+    let extras: Vec<ExtraName> = parsed
+        .as_ref()
+        .map(|r| r.extras.to_vec())
+        .unwrap_or_default();
+    let mut extras_changed = false;
+    {
+        let entry = active_extras.entry(active_name.clone()).or_default();
+        for extra in extras {
+            if !entry.contains(&extra) {
+                entry.push(extra);
+                extras_changed = true;
+            }
+        }
+    }
+    let newly_selected = selected.insert(active_name.clone());
+    if newly_selected || extras_changed {
+        queue.push_back(active_name);
+    }
+    Ok(())
+}
+
+/// Transitive closure of `roots` through the lockfile, evaluating PEP 508
+/// markers against `env` and activating dependencies gated on parent extras.
+fn lock_closure(
     lockfile: &lock::Lockfile,
     roots: &[String],
-    project_root: &std::path::Path,
-) -> Result<lock::Lockfile> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-
+    env: &MarkerEnvironment,
+    strict_root_missing: Option<&Path>,
+) -> Result<LockClosure> {
     let by_name: HashMap<String, &lock::LockedPackage> = lockfile
         .package
         .iter()
         .map(|pkg| (pypi::normalize_name(&pkg.name), pkg))
         .collect();
     let mut selected: HashSet<String> = HashSet::new();
+    let mut active_extras: HashMap<String, Vec<ExtraName>> = HashMap::new();
     let mut queue: VecDeque<String> = VecDeque::new();
     for req in roots {
-        let name = project::requirement_name(req);
-        if name.is_empty() {
-            continue;
-        }
-        if !by_name.contains_key(&name) {
-            anyhow::bail!(
-                "`{name}` from pyproject.toml is not in {} — run `pyspace lock`",
-                lock::lock_path(project_root).display()
-            );
-        }
-        if selected.insert(name.clone()) {
-            queue.push_back(name);
-        }
+        // Evaluate root requirements with no parent extras; marker-false
+        // manifest entries are not part of the selected closure.
+        insert_closure_requirement(
+            req,
+            env,
+            &[],
+            &by_name,
+            &mut selected,
+            &mut active_extras,
+            &mut queue,
+            strict_root_missing,
+        )?;
     }
     while let Some(name) = queue.pop_front() {
         let Some(pkg) = by_name.get(&name) else {
             continue;
         };
-        for r in &pkg.requires_dist {
-            let dep = project::requirement_name(r);
-            if by_name.contains_key(&dep) && selected.insert(dep.clone()) {
-                queue.push_back(dep);
-            }
+        let parent_extras = active_extras.get(&name).cloned().unwrap_or_default();
+        for raw in &pkg.requires_dist {
+            insert_closure_requirement(
+                raw,
+                env,
+                &parent_extras,
+                &by_name,
+                &mut selected,
+                &mut active_extras,
+                &mut queue,
+                None,
+            )?;
         }
     }
+    Ok((selected, active_extras))
+}
+
+/// Filter a lockfile down to the transitive closure of `roots`. Errors
+/// when a selected manifest requirement is absent from the lockfile.
+fn selected_lockfile(
+    lockfile: &lock::Lockfile,
+    roots: &[String],
+    env: &MarkerEnvironment,
+    project_root: &std::path::Path,
+) -> Result<lock::Lockfile> {
+    let (selected, _) = lock_closure(lockfile, roots, env, Some(project_root))?;
     let package = lockfile
         .package
         .iter()
@@ -528,23 +645,43 @@ pub(crate) fn tree_project(args: &cli::TreeArgs) -> Result<()> {
     } else {
         p.selected_requirements(&args.group, args.no_default_groups, true)?
     };
+    let env = closure_env(&root, &p);
+    let (selected, active_extras) = lock_closure(&lock, &roots, &env, None)?;
 
     for req in &roots {
-        let name = project::requirement_name(req);
-        if let Some(pkg) = by_name.get(&name) {
-            print_tree(pkg, "", 0, true, &by_name, &mut seen);
+        let Some(name) = active_requirement_name(req, &env, &[]) else {
+            continue;
+        };
+        if selected.contains(&name)
+            && let Some(pkg) = by_name.get(&name)
+        {
+            print_tree(
+                pkg,
+                "",
+                0,
+                true,
+                &by_name,
+                &mut seen,
+                &env,
+                &selected,
+                &active_extras,
+            );
         }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_tree<'a>(
     pkg: &'a lock::LockedPackage,
     prefix: &str,
     depth: usize,
     is_last: bool,
-    by_name: &std::collections::HashMap<String, &'a lock::LockedPackage>,
-    seen: &mut std::collections::HashSet<String>,
+    by_name: &HashMap<String, &'a lock::LockedPackage>,
+    seen: &mut HashSet<String>,
+    env: &MarkerEnvironment,
+    selected: &HashSet<String>,
+    active_extras: &HashMap<String, Vec<ExtraName>>,
 ) {
     let name = pypi::normalize_name(&pkg.name);
     let connector = if depth == 0 {
@@ -554,7 +691,7 @@ fn print_tree<'a>(
     } else {
         "├── ".to_string()
     };
-    let dup = !seen.insert(name);
+    let dup = !seen.insert(name.clone());
     println!(
         "{prefix}{connector}{} {}{}",
         pkg.name,
@@ -565,10 +702,17 @@ fn print_tree<'a>(
         return;
     }
 
+    let parent_extras = active_extras.get(&name).cloned().unwrap_or_default();
     let children: Vec<&lock::LockedPackage> = pkg
         .requires_dist
         .iter()
-        .filter_map(|r| by_name.get(&project::requirement_name(r)).copied())
+        .filter_map(|r| {
+            let dep = active_requirement_name(r, env, &parent_extras)?;
+            if !selected.contains(&dep) {
+                return None;
+            }
+            by_name.get(&dep).copied()
+        })
         .collect();
     let extension = if depth == 0 {
         ""
@@ -586,14 +730,15 @@ fn print_tree<'a>(
             i + 1 == children.len(),
             by_name,
             seen,
+            env,
+            selected,
+            active_extras,
         );
     }
 }
 
 /// Write the lockfile as a pinned `requirements.txt`.
 pub(crate) fn export_requirements(args: &cli::ExportArgs) -> Result<()> {
-    use std::collections::{HashMap, HashSet, VecDeque};
-
     let cwd = std::env::current_dir()?;
     let root = project::find_project_root(&cwd)?;
     let p = project::load(&cwd)?;
@@ -603,12 +748,6 @@ pub(crate) fn export_requirements(args: &cli::ExportArgs) -> Result<()> {
             lock::lock_path(&root).display()
         )
     })?;
-
-    let by_name: HashMap<String, &lock::LockedPackage> = lock
-        .package
-        .iter()
-        .map(|pkg| (pypi::normalize_name(&pkg.name), pkg))
-        .collect();
 
     let mut roots: Vec<String> = Vec::new();
     if !args.dev {
@@ -621,26 +760,8 @@ pub(crate) fn export_requirements(args: &cli::ExportArgs) -> Result<()> {
         roots.extend(p.group_requirements(group)?);
     }
 
-    // BFS the transitive closure of the selected roots.
-    let mut selected: HashSet<String> = HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-    for req in &roots {
-        let name = project::requirement_name(req);
-        if by_name.contains_key(&name) && selected.insert(name.clone()) {
-            queue.push_back(name);
-        }
-    }
-    while let Some(name) = queue.pop_front() {
-        let Some(pkg) = by_name.get(&name) else {
-            continue;
-        };
-        for r in &pkg.requires_dist {
-            let dep = project::requirement_name(r);
-            if by_name.contains_key(&dep) && selected.insert(dep.clone()) {
-                queue.push_back(dep);
-            }
-        }
-    }
+    let env = closure_env(&root, &p);
+    let (selected, _) = lock_closure(&lock, &roots, &env, None)?;
 
     let mut lines = vec!["# Generated by pyspace — do not edit by hand".to_string()];
     for pkg in &lock.package {
@@ -763,37 +884,39 @@ pub(crate) async fn upgrade_project(packages: &[String]) -> Result<()> {
         .map(|pkg| (pypi::normalize_name(&pkg.name), pkg))
         .collect();
 
-    // Transitive closure of the named packages — these float free.
-    let mut floating: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let interpreter = python::select_with(&root, p.pyspace.python.as_deref())?;
+
+    // Transitive closure of the named packages — these float free. Only
+    // marker-active edges for the target interpreter are included.
+    let mut seeds: Vec<String> = Vec::new();
     for name in packages {
         let norm = pypi::normalize_name(name);
-        if by_name.contains_key(&norm) && floating.insert(norm.clone()) {
-            queue.push_back(norm);
-        } else if !by_name.contains_key(&norm) {
+        if !by_name.contains_key(&norm) {
             anyhow::bail!("`{name}` is not in the lockfile — run `pyspace add {name}` first");
         }
-    }
-    while let Some(name) = queue.pop_front() {
-        let Some(pkg) = by_name.get(&name) else {
-            continue;
-        };
-        for r in &pkg.requires_dist {
-            let dep = project::requirement_name(r);
-            if by_name.contains_key(&dep) && floating.insert(dep.clone()) {
-                queue.push_back(dep);
-            }
+        if !seeds.contains(&norm) {
+            seeds.push(norm);
         }
     }
+    let env = resolve::marker_env(&interpreter.version);
+    let (floating, _) = lock_closure(&lock, &seeds, &env, None)?;
 
     // Manifest requirement for direct deps being upgraded (keeps any
     // user specifier); bare name for transitive ones. Includes every
     // dependency group because `lock` resolves all of them.
     let all_reqs = p.all_requirements()?;
     let direct = |norm: &str| -> Option<String> {
+        // Prefer the requirement whose marker is active for this interpreter;
+        // fall back to any same-name requirement so source dependencies keep
+        // their manifest reference even when platform-specific.
         all_reqs
             .iter()
-            .find(|r| project::requirement_name(r) == norm)
+            .find(|r| active_requirement_name(r, &env, &[]).as_deref() == Some(norm))
+            .or_else(|| {
+                all_reqs
+                    .iter()
+                    .find(|r| project::requirement_name(r) == norm)
+            })
             .cloned()
     };
 
@@ -809,7 +932,6 @@ pub(crate) async fn upgrade_project(packages: &[String]) -> Result<()> {
         }
     }
 
-    let interpreter = python::select_with(&root, p.pyspace.python.as_deref())?;
     let client = project_client(&root, &p)?;
     let cache_root = cache_root_for(&root, &p);
     let resolution =
@@ -818,4 +940,120 @@ pub(crate) async fn upgrade_project(packages: &[String]) -> Result<()> {
     let lockfile = lock::from_resolution(&resolution, p.project.requires_python.clone());
     lock::write(&lockfile, &root)?;
     sync_project(false, false, &GroupSelection::default()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg(name: &str, deps: &[&str]) -> lock::LockedPackage {
+        lock::LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            requires_dist: deps.iter().map(|s| s.to_string()).collect(),
+            files: Vec::new(),
+            source: None,
+        }
+    }
+
+    fn fixture() -> lock::Lockfile {
+        lock::Lockfile {
+            version: lock::LOCK_VERSION,
+            requires_python: Some(">=3.9".to_string()),
+            package: vec![
+                pkg(
+                    "app",
+                    &[
+                        "dep>=1",
+                        "winonly; sys_platform == 'win32'",
+                        "extra-dep; extra == 'feature'",
+                    ],
+                ),
+                pkg("dep", &[]),
+                pkg("winonly", &[]),
+                pkg("extra-dep", &[]),
+            ],
+        }
+    }
+
+    fn env_for(major: u32, minor: u32) -> MarkerEnvironment {
+        resolve::marker_env(&python::Version {
+            major,
+            minor,
+            patch: 0,
+        })
+    }
+
+    #[test]
+    fn closure_evaluates_markers_and_extras() {
+        let lock = fixture();
+        let env = env_for(3, 12);
+        let (selected, active) = lock_closure(&lock, &["app".to_string()], &env, None).unwrap();
+        assert!(selected.contains("app"));
+        assert!(selected.contains("dep"));
+        assert!(!selected.contains("winonly"));
+        assert!(!selected.contains("extra-dep"));
+        assert!(active.get("app").is_none_or(Vec::is_empty));
+
+        let (selected, active) =
+            lock_closure(&lock, &["app[feature]".to_string()], &env, None).unwrap();
+        assert!(selected.contains("extra-dep"), "{selected:?}");
+        assert!(active["app"].iter().any(|e| e.as_ref() == "feature"));
+    }
+
+    #[test]
+    fn closure_skips_marker_false_roots_without_requiring_lock_entries() {
+        let lock = fixture();
+        let env = env_for(3, 12);
+        // Missing package behind a false marker must not error even in strict mode.
+        let root = Path::new("/tmp/project");
+        let (selected, _) = lock_closure(
+            &lock,
+            &[
+                "missing; sys_platform == 'win32'".to_string(),
+                "winonly; sys_platform == 'win32'".to_string(),
+            ],
+            &env,
+            Some(root),
+        )
+        .unwrap();
+        assert!(selected.is_empty(), "{selected:?}");
+
+        // A missing marker-true root still errors in strict mode.
+        let err = lock_closure(&lock, &["missing".to_string()], &env, Some(root)).unwrap_err();
+        assert!(err.to_string().contains("not in"), "{err}");
+    }
+
+    #[test]
+    fn closure_activates_extras_requested_later() {
+        let lock = fixture();
+        let env = env_for(3, 12);
+        let (selected, _) = lock_closure(
+            &lock,
+            &["app".to_string(), "app[feature]".to_string()],
+            &env,
+            None,
+        )
+        .unwrap();
+        assert!(selected.contains("extra-dep"), "{selected:?}");
+    }
+
+    #[test]
+    fn marker_env_matches_host_platform() {
+        let env = env_for(3, 12);
+        if cfg!(target_os = "windows") {
+            assert_eq!(env.os_name(), "nt");
+            assert_eq!(env.platform_system(), "Windows");
+            assert_eq!(env.sys_platform(), "win32");
+        } else if cfg!(target_os = "macos") {
+            assert_eq!(env.os_name(), "posix");
+            assert_eq!(env.platform_system(), "Darwin");
+            assert_eq!(env.sys_platform(), "darwin");
+        } else {
+            assert_eq!(env.os_name(), "posix");
+            assert_eq!(env.platform_system(), "Linux");
+            assert_eq!(env.sys_platform(), "linux");
+        }
+        assert!(!env.platform_machine().is_empty());
+    }
 }

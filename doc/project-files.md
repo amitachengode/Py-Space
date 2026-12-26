@@ -53,9 +53,11 @@ gitignore = [              # extra patterns for the managed block
   `PYSPACE_PYTHON` and `.python-version`.
 - `[tool.pyspace] index-url` overrides the package index for this project
   (precedence: `PYPI_INDEX_URL` env > this key > default PyPI).
-- `[tool.pyspace] cache-dir` overrides the global cache location for this
-  project (precedence: `PYSPACE_CACHE_DIR` env > this key > XDG default);
-  relative paths resolve against the project root.
+- `[tool.pyspace] cache-dir` overrides the cache location used by project
+  operations (lock/sync/run/build, etc.) for this project (precedence:
+  `PYSPACE_CACHE_DIR` env > this key > XDG default); relative paths resolve
+  against the project root. The top-level `pyspace cache` commands continue
+  to manage the global cache (`PYSPACE_CACHE_DIR` or XDG default).
 - `[tool.pyspace] gitignore` adds extra patterns to the managed
   `.gitignore` block (see below).
 - Standalone binary builds (`pyspace build --binary`) require no

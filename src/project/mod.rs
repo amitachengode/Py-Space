@@ -509,8 +509,48 @@ fn normalize_tool(doc: &mut toml_edit::DocumentMut) {
     }
 }
 
+/// Insert or update a requirement entry in an array so re-adding a package
+/// replaces its previous specifier in place instead of duplicating it.
+fn upsert_requirement_entry(arr: &mut toml_edit::Array, req: &str) -> bool {
+    let target = requirement_name(req);
+    let mut first = None;
+    let mut duplicates = Vec::new();
+    for (i, value) in arr.iter().enumerate() {
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        if requirement_name(text) != target {
+            continue;
+        }
+        if first.is_none() {
+            first = Some((i, text == req));
+        } else {
+            duplicates.push(i);
+        }
+    }
+    match first {
+        None => {
+            arr.push(req);
+            true
+        }
+        Some((index, exact)) => {
+            let mut changed = false;
+            if !exact {
+                arr.replace(index, req);
+                changed = true;
+            }
+            for index in duplicates.into_iter().rev() {
+                arr.remove(index);
+                changed = true;
+            }
+            changed
+        }
+    }
+}
+
 /// Append `requirement` to `[project.dependencies]` or, when `dev` is true,
-/// to `[tool.pyspace] dev-dependencies`. Idempotent on exact string match.
+/// to `[tool.pyspace] dev-dependencies`. Adding the same package again
+/// updates its specifier in place instead of leaving a duplicate entry.
 pub fn add_dependency(root: &Path, requirement: &str, dev: bool) -> Result<(), ProjectError> {
     let manifest_path = root.join("pyproject.toml");
     let text = std::fs::read_to_string(&manifest_path).map_err(|e| ProjectError::Io {
@@ -546,9 +586,7 @@ pub fn add_dependency(root: &Path, requirement: &str, dev: bool) -> Result<(), P
             )))
             .as_array_mut()
             .ok_or_else(|| ProjectError::Edit("dev-dependencies is not an array".into()))?;
-        if !arr.iter().any(|v| v.as_str() == Some(req)) {
-            arr.push(req);
-        }
+        upsert_requirement_entry(arr, req);
     } else {
         let project = doc
             .get_mut("project")
@@ -561,9 +599,7 @@ pub fn add_dependency(root: &Path, requirement: &str, dev: bool) -> Result<(), P
             )))
             .as_array_mut()
             .ok_or_else(|| ProjectError::Edit("dependencies is not an array".into()))?;
-        if !arr.iter().any(|v| v.as_str() == Some(req)) {
-            arr.push(req);
-        }
+        upsert_requirement_entry(arr, req);
     }
 
     normalize_tool(&mut doc);
@@ -976,6 +1012,36 @@ c = [{ include-group = "missing" }]
         // Virtual dev group is unknown when neither legacy nor PEP dev exists.
         let err = p.group_requirements("dev").unwrap_err().to_string();
         assert!(err.contains("unknown dependency group `dev`"), "{err}");
+    }
+
+    #[test]
+    fn add_dependency_updates_existing_package_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            r#"
+[project]
+name = "upsert-deps"
+version = "0.1.0"
+dependencies = ["requests>=2", "click>=8"]
+"#,
+        )
+        .unwrap();
+        add_dependency(dir.path(), "requests[socks]>=2.31", false).unwrap();
+        let p = parse(dir.path()).unwrap();
+        assert_eq!(
+            p.project.dependencies,
+            ["requests[socks]>=2.31", "click>=8"]
+        );
+        // Re-adding the exact same requirement is a no-op.
+        add_dependency(dir.path(), "requests[socks]>=2.31", false).unwrap();
+        let p = parse(dir.path()).unwrap();
+        assert_eq!(p.project.dependencies.len(), 2);
+
+        add_dependency(dir.path(), "ruff", true).unwrap();
+        add_dependency(dir.path(), "ruff>=0.6", true).unwrap();
+        let p = parse(dir.path()).unwrap();
+        assert_eq!(p.pyspace.dev_dependencies, ["ruff>=0.6"]);
     }
 
     #[test]

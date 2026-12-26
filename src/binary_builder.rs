@@ -1608,11 +1608,18 @@ fn normalize_nuitka_onedir_output(
     if found == target {
         return Ok(());
     }
-    if let Ok(metadata) = std::fs::symlink_metadata(&target)
-        && metadata.file_type().is_dir()
-        && !dir_has_expected_executable(&target, artifact_base, executable_name)
-    {
-        return Err(BinaryError::ExistingOutputDir(target));
+    if let Ok(metadata) = std::fs::symlink_metadata(&target) {
+        // Never delete an unrelated regular file that happens to share the
+        // artifact directory name; only replace a managed output directory
+        // (containing the expected executable) or a symlink (which is
+        // unlinked without following its target).
+        let ft = metadata.file_type();
+        if !ft.is_symlink()
+            && (!ft.is_dir()
+                || !dir_has_expected_executable(&target, artifact_base, executable_name))
+        {
+            return Err(BinaryError::ExistingOutputDir(target));
+        }
     }
     remove_path_no_follow(&target)?;
     std::fs::rename(&found, &target)?;
@@ -2612,6 +2619,30 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, BinaryError::ExistingOutputDir(_)), "{err}");
         assert_eq!(fs::read(target.join("notes.txt")).unwrap(), b"important");
+        assert!(dist.is_dir());
+    }
+
+    #[test]
+    fn normalize_refuses_unrelated_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out");
+        let target = output.join("demo-1.0.0");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(&target, b"important-file").unwrap();
+        let dist = output.join("main.dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(dist.join("demo-1.0.0"), b"new").unwrap();
+
+        let err = normalize_nuitka_onedir_output(
+            &output,
+            Path::new("/tmp/proj/src/main.py"),
+            "demo-1.0.0",
+            "demo-1.0.0",
+            &ArtifactBaseline::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, BinaryError::ExistingOutputDir(_)), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"important-file");
         assert!(dist.is_dir());
     }
 

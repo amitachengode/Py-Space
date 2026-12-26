@@ -223,6 +223,8 @@ pub fn path_requirement(
 ) -> anyhow::Result<Option<String>> {
     let expanded = if let Some(rest) = arg.strip_prefix("~/") {
         std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
             .map(|h| PathBuf::from(h).join(rest))
             .unwrap_or_else(|| PathBuf::from(arg))
     } else {
@@ -294,17 +296,62 @@ fn valid_git_remote(remote: &str) -> bool {
             .is_some_and(|c| !remote[..c].contains('/') && c > 0)
 }
 
-/// Clone `git+<url>` into `cache_root/git/<slug>` if not already present.
-/// Returns the checkout dir. Currently clones HEAD (no rev pinning).
-pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
-    // Strip the `git+` scheme prefix for git itself.
-    let remote = url.strip_prefix("git+").unwrap_or(url);
-    if !valid_git_remote(remote) {
-        anyhow::bail!(
-            "unsupported git remote `{remote}` — use https://, ssh://, git://, file://, or scp-like `host:path`"
-        );
+/// Replace userinfo in URL-like text (`scheme://user:pass@host/...`) with
+/// `***` so credentials never appear in error messages or logs.
+pub(crate) fn redact_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let scheme_end = idx + 3;
+        out.push_str(&rest[..scheme_end]);
+        let after = &rest[scheme_end..];
+        let authority_end = after.find(['/', '?', '#', ' ']).unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &after[authority_end..];
     }
-    let slug: String = remote
+    out.push_str(rest);
+    out
+}
+
+/// True when a git remote embeds a username/password/token in its URL.
+/// SSH usernames without a password (`ssh://git@host/...`) are allowed;
+/// HTTP(S) userinfo and any password field are treated as secrets.
+fn remote_has_embedded_credentials(remote: &str) -> bool {
+    let Some(scheme_end) = remote.find("://") else {
+        return false;
+    };
+    let scheme = remote[..scheme_end].to_ascii_lowercase();
+    let rest = &remote[scheme_end + 3..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((userinfo, _host)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    if userinfo.is_empty() {
+        return false;
+    }
+    userinfo.contains(':') || scheme != "ssh"
+}
+
+/// Cache directory for a `git+<url>` checkout. The name combines a sanitized
+/// repository basename with a hash of the full URL so different remotes can
+/// never collide and credential-bearing URL text never appears in the path.
+pub(crate) fn git_clone_dir(url: &str, cache_root: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+
+    let remote = url.strip_prefix("git+").unwrap_or(url);
+    let repo = remote
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or("repo")
+        .trim_end_matches(".git");
+    let safe: String = repo
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -314,6 +361,182 @@ pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
             }
         })
         .collect();
+    let safe = safe.trim_matches(|c| c == '.' || c == '_');
+    let prefix: String = if safe.is_empty() {
+        "repo".to_string()
+    } else {
+        safe.chars().take(32).collect()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(remote.as_bytes());
+    let hash: String = hasher
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    cache_root.join("git").join(format!("{prefix}-{hash}"))
+}
+
+fn tree_fingerprint(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn collect(root: &Path, current: &Path, out: &mut Vec<(String, String)>) {
+        let Ok(entries) = std::fs::read_dir(current) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if matches!(
+                name_str,
+                ".git" | ".venv" | "__pycache__" | "target" | "node_modules" | "dist" | "build"
+            ) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                out.push((rel, format!("link:{target}")));
+            } else if meta.is_dir() {
+                collect(root, &path, out);
+            } else if meta.is_file() {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                use sha2::{Digest, Sha256};
+                let digest = std::fs::read(&path)
+                    .ok()
+                    .map(|bytes| {
+                        let hash = Sha256::digest(&bytes);
+                        hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    })
+                    .unwrap_or_default();
+                out.push((rel, format!("file:{}:{mtime}:{digest}", meta.len())));
+            } else {
+                // Special files (sockets, fifos, devices) are recorded by
+                // name/type only — never opened, which could block.
+                out.push((rel, "special".to_string()));
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    collect(dir, dir, &mut entries);
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = Sha256::new();
+    for (rel, desc) in entries {
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+        hasher.update(desc.as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn git_head_fingerprint(dir: &Path) -> String {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Content-shape fingerprint of a locked path/git source. Used to invalidate
+/// cached ephemeral environments when a local checkout or clone changes.
+pub(crate) fn package_source_fingerprint(
+    src: &PackageSource,
+    project_root: &Path,
+    cache_root: &Path,
+) -> String {
+    if let Some(path) = &src.path {
+        let dir = if path.is_absolute() {
+            path.clone()
+        } else {
+            project_root.join(path)
+        };
+        return format!("path={} tree={}", path.display(), tree_fingerprint(&dir));
+    }
+    if let Some(git) = &src.git {
+        let dir = git_clone_dir(git, cache_root);
+        return format!("git={git} head={}", git_head_fingerprint(&dir));
+    }
+    String::new()
+}
+
+/// Fingerprint for a required source URL in a raw requirement string, if it
+/// names a local path or git checkout.
+pub(crate) fn requirement_source_fingerprint(
+    raw: &str,
+    project_root: &Path,
+    cache_root: &Path,
+) -> String {
+    let Ok(req) = Requirement::parse(raw, Path::new("/")) else {
+        return String::new();
+    };
+    match classify(&req) {
+        Some(SourceKind::Path(path)) => {
+            let dir = if path.is_absolute() {
+                path.clone()
+            } else {
+                project_root.join(&path)
+            };
+            format!("path={} tree={}", path.display(), tree_fingerprint(&dir))
+        }
+        Some(SourceKind::Git(url)) => {
+            let dir = git_clone_dir(&url, cache_root);
+            format!("git={url} head={}", git_head_fingerprint(&dir))
+        }
+        None => String::new(),
+    }
+}
+
+/// Clone `git+<url>` into `cache_root/git/<slug>` if not already present.
+/// Returns the checkout dir. Currently clones HEAD (no rev pinning).
+pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
+    // Strip the `git+` scheme prefix for git itself.
+    let remote = url.strip_prefix("git+").unwrap_or(url);
+    if !valid_git_remote(remote) {
+        anyhow::bail!(
+            "unsupported git remote `{}` — use https://, ssh://, git://, file://, or scp-like `host:path`",
+            redact_credentials(remote)
+        );
+    }
+    if remote_has_embedded_credentials(remote) {
+        anyhow::bail!(
+            "git remote `{}` contains embedded credentials — remove them and use a git credential helper or SSH instead",
+            redact_credentials(remote)
+        );
+    }
+    let slug = git_clone_dir(url, cache_root)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo")
+        .to_string();
     let git_root = cache_root.join("git");
     let dir = git_root.join(&slug);
     if dir.join(".git").exists() {
@@ -321,7 +544,8 @@ pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
     }
     if crate::cache::offline_mode() {
         anyhow::bail!(
-            "offline mode (PYSPACE_OFFLINE=1): git dependency `{url}` is not cached at {} — run once without PYSPACE_OFFLINE=1 to clone it",
+            "offline mode (PYSPACE_OFFLINE=1): git dependency `{}` is not cached at {} — run once without PYSPACE_OFFLINE=1 to clone it",
+            redact_credentials(url),
             dir.display()
         );
     }
@@ -346,7 +570,7 @@ pub fn ensure_clone(url: &str, cache_root: &Path) -> anyhow::Result<PathBuf> {
     };
     if !status.success() {
         let _ = std::fs::remove_dir_all(&tmp);
-        anyhow::bail!("git clone failed for `{remote}`");
+        anyhow::bail!("git clone failed for `{}`", redact_credentials(remote));
     }
     if std::fs::rename(&tmp, &dir).is_ok() {
         return Ok(dir);
@@ -392,13 +616,66 @@ where
 {
     let mut index_reqs: Vec<String> = Vec::new();
     let mut url_pkgs: Vec<(String, LocalPkg, PackageSource)> = Vec::new();
-    let mut seen: HashMap<String, (String, PackageSource)> = HashMap::new();
+    // name -> (version, source, active extras)
+    let mut seen: HashMap<String, (String, PackageSource, Vec<ExtraName>)> = HashMap::new();
     // (requirement text, parent extras for marker evaluation, source nesting depth)
     let mut stack: Vec<(String, Vec<ExtraName>, usize)> = requirements
         .iter()
         .map(|raw| (raw.clone(), Vec::new(), 0usize))
         .collect();
     let env = resolve::marker_env(python);
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_source(
+        name: String,
+        mut meta: LocalPkg,
+        source: PackageSource,
+        req_extras: &[ExtraName],
+        stack: &mut Vec<(String, Vec<ExtraName>, usize)>,
+        seen: &mut HashMap<String, (String, PackageSource, Vec<ExtraName>)>,
+        url_pkgs: &mut Vec<(String, LocalPkg, PackageSource)>,
+        depth: usize,
+    ) -> Result<(), ResolveError> {
+        let version = meta.version.clone();
+        if let Some((prev_version, prev_source, active_extras)) = seen.get_mut(&name) {
+            if *prev_version != version || *prev_source != source {
+                return Err(ResolveError::Conflict(
+                    name.clone(),
+                    format!("conflicting source requirements for `{name}`"),
+                ));
+            }
+            // Requesting additional extras of the same source package must
+            // activate their optional dependencies too.
+            let mut added = false;
+            for extra in req_extras {
+                if !active_extras.contains(extra) {
+                    active_extras.push(extra.clone());
+                    added = true;
+                }
+            }
+            if added {
+                let all_extras = active_extras.clone();
+                if let Some((_, stored_meta, _)) = url_pkgs
+                    .iter_mut()
+                    .find(|(pkg_name, _, _)| pkg_name == &name)
+                {
+                    stored_meta.deps = stored_meta.deps_for_extras(&all_extras);
+                    for dep in &stored_meta.deps {
+                        stack.push((dep.clone(), all_extras.clone(), depth + 1));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let extras = req_extras.to_vec();
+        meta.deps = meta.deps_for_extras(&extras);
+        for dep in &meta.deps {
+            stack.push((dep.clone(), extras.clone(), depth + 1));
+        }
+        seen.insert(name.clone(), (version, source.clone(), extras));
+        url_pkgs.push((name, meta, source));
+        Ok(())
+    }
 
     while let Some((raw, marker_extras, depth)) = stack.pop() {
         if depth > 100 {
@@ -407,8 +684,12 @@ where
                 "too many nested source requirements".into(),
             ));
         }
-        let req = Requirement::parse(&raw, Path::new("/"))
-            .map_err(|e| ResolveError::BadRequirement(raw.clone(), e.to_string()))?;
+        let req = Requirement::parse(&raw, Path::new("/")).map_err(|e| {
+            ResolveError::BadRequirement(
+                redact_credentials(&raw),
+                redact_credentials(&e.to_string()),
+            )
+        })?;
         if !req.evaluate_markers(&env, &marker_extras) {
             continue;
         }
@@ -421,68 +702,57 @@ where
                 } else {
                     project_root.join(&path)
                 };
-                let meta = local_metadata(&dir)
-                    .map_err(|e| ResolveError::BadRequirement(raw.clone(), e.to_string()))?;
+                let meta = local_metadata(&dir).map_err(|e| {
+                    ResolveError::BadRequirement(
+                        redact_credentials(&raw),
+                        redact_credentials(&e.to_string()),
+                    )
+                })?;
                 let name = crate::pypi::normalize_name(&meta.name);
                 let source = PackageSource {
                     path: Some(path),
                     git: None,
                 };
-                let identity = (meta.version.clone(), source.clone());
-                if let Some(prev) = seen.get(&name) {
-                    if prev != &identity {
-                        return Err(ResolveError::Conflict(
-                            name.clone(),
-                            format!("conflicting source requirements for `{name}`"),
-                        ));
-                    }
-                } else {
-                    seen.insert(name.clone(), identity);
-                    let mut meta = meta;
-                    meta.deps = meta.deps_for_extras(&req.extras);
-                    stack.extend(
-                        meta.deps
-                            .iter()
-                            .cloned()
-                            .map(|dep| (dep, req.extras.clone(), depth + 1)),
-                    );
-                    url_pkgs.push((name, meta, source));
-                }
+                register_source(
+                    name,
+                    meta,
+                    source,
+                    &req.extras,
+                    &mut stack,
+                    &mut seen,
+                    &mut url_pkgs,
+                    depth,
+                )?;
             }
             Some(SourceKind::Git(url)) => {
-                let dir = ensure_clone(&url, cache_root)
-                    .map_err(|e| ResolveError::BadRequirement(raw.clone(), e.to_string()))?;
-                let meta = local_metadata(&dir)
-                    .map_err(|e| ResolveError::BadRequirement(raw.clone(), e.to_string()))?;
+                let dir = ensure_clone(&url, cache_root).map_err(|e| {
+                    ResolveError::BadRequirement(redact_credentials(&raw), e.to_string())
+                })?;
+                let meta = local_metadata(&dir).map_err(|e| {
+                    ResolveError::BadRequirement(
+                        redact_credentials(&raw),
+                        redact_credentials(&e.to_string()),
+                    )
+                })?;
                 let name = crate::pypi::normalize_name(&meta.name);
                 let source = PackageSource {
                     path: None,
                     git: Some(url.strip_prefix("git+").unwrap_or(&url).to_string()),
                 };
-                let identity = (meta.version.clone(), source.clone());
-                if let Some(prev) = seen.get(&name) {
-                    if prev != &identity {
-                        return Err(ResolveError::Conflict(
-                            name.clone(),
-                            format!("conflicting source requirements for `{name}`"),
-                        ));
-                    }
-                } else {
-                    seen.insert(name.clone(), identity);
-                    let mut meta = meta;
-                    meta.deps = meta.deps_for_extras(&req.extras);
-                    stack.extend(
-                        meta.deps
-                            .iter()
-                            .cloned()
-                            .map(|dep| (dep, req.extras.clone(), depth + 1)),
-                    );
-                    url_pkgs.push((name, meta, source));
-                }
+                register_source(
+                    name,
+                    meta,
+                    source,
+                    &req.extras,
+                    &mut stack,
+                    &mut seen,
+                    &mut url_pkgs,
+                    depth,
+                )?;
             }
             None => {
                 if matches!(req.version_or_url, Some(VersionOrUrl::Url(_))) {
-                    return Err(ResolveError::UrlRequirement(raw));
+                    return Err(ResolveError::UrlRequirement(redact_credentials(&raw)));
                 }
                 index_reqs.push(raw);
             }
@@ -516,6 +786,137 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_clone_dir_avoids_collisions_and_hides_credentials() {
+        let base = Path::new("/cache");
+        let a = git_clone_dir("git+https://user:secret@host/a/b", base);
+        let b = git_clone_dir("git+https://host/a_b", base);
+        let c = git_clone_dir("git+https://user:secret@host/a/b", base);
+        assert_ne!(a, b, "distinct remotes must not collide");
+        assert_eq!(a, c, "same remote is deterministic");
+        for path in [&a, &b, &c] {
+            let text = path.to_string_lossy();
+            assert!(!text.contains("secret"), "{text}");
+            assert!(!text.contains("user"), "{text}");
+            assert!(!text.contains("://"), "{text}");
+        }
+    }
+
+    #[test]
+    fn embedded_git_credentials_are_rejected_without_leaking_them() {
+        assert!(remote_has_embedded_credentials(
+            "https://token@example.com/r.git"
+        ));
+        assert!(remote_has_embedded_credentials(
+            "https://user:secret@example.com/r.git"
+        ));
+        assert!(remote_has_embedded_credentials(
+            "https://user:@example.com/r.git"
+        ));
+        assert!(remote_has_embedded_credentials(
+            "ssh://user:secret@example.com/r.git"
+        ));
+        assert!(!remote_has_embedded_credentials(
+            "ssh://git@example.com/r.git"
+        ));
+        assert!(!remote_has_embedded_credentials(
+            "https://example.com/r.git"
+        ));
+        assert!(!remote_has_embedded_credentials("git@example.com:r.git"));
+        assert_eq!(
+            redact_credentials("git+https://user:secret@example.com/r.git"),
+            "git+https://***@example.com/r.git"
+        );
+        assert_eq!(
+            redact_credentials("first https://a:b@one.invalid/x and https://c:d@two.invalid/y"),
+            "first https://***@one.invalid/x and https://***@two.invalid/y"
+        );
+
+        let base = tempfile::tempdir().unwrap();
+        let err = ensure_clone("git+https://user:secret@example.invalid/r.git", base.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("embedded credentials"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+        assert!(!err.contains("user:"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_errors_redact_embedded_credentials() {
+        let base = tempfile::tempdir().unwrap();
+        let python = crate::python::Version {
+            major: 3,
+            minor: 12,
+            patch: 0,
+        };
+        for raw in [
+            "pkg @ https://user:secret@example.com/pkg-1.0-py3-none-any.whl",
+            "not a requirement https://user:secret@example.com/x",
+        ] {
+            let err = resolve_with_sources(
+                &NoIndex,
+                &[raw.to_string()],
+                &python,
+                base.path(),
+                &base.path().join("cache"),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(!err.contains("secret"), "{err}");
+            assert!(!err.contains("user:"), "{err}");
+            assert!(err.contains("***@example.com"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn source_extras_are_merged_for_repeated_requirements() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path();
+        let pkg = root.join("pkg");
+        let other = root.join("other");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            pkg.join("pyproject.toml"),
+            r#"
+[project]
+name = "pkg"
+version = "1.0.0"
+dependencies = []
+
+[project.optional-dependencies]
+feature = ["other @ file:./other"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            other.join("pyproject.toml"),
+            "[project]\nname = \"other\"\nversion = \"2.0.0\"\n",
+        )
+        .unwrap();
+
+        let reqs = vec![
+            "pkg[feature] @ file:./pkg".to_string(),
+            "pkg @ file:./pkg".to_string(),
+        ];
+        let version = crate::python::Version {
+            major: 3,
+            minor: 12,
+            patch: 0,
+        };
+        let cache = root.join("cache");
+        let res = resolve_with_sources(&NoIndex, &reqs, &version, root, &cache)
+            .await
+            .unwrap();
+        assert!(res.packages.contains_key("pkg"));
+        assert!(
+            res.packages.contains_key("other"),
+            "optional extra dependency missing: {:?}",
+            res.packages.keys().collect::<Vec<_>>()
+        );
+    }
 
     #[test]
     fn path_requirement_keeps_absolute_input_absolute() {

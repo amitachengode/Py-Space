@@ -15,7 +15,7 @@ pub(crate) fn venv_cmd(args: &cli::VenvArgs) -> Result<()> {
     let root = project::find_project_root(&cwd)?;
     if venv::exists(&root)
         && !args.clear
-        && let Ok(prev) = python::describe(&venv::venv_path(&root).join("bin/python"))
+        && let Ok(prev) = python::describe(&venv::python_path(&venv::venv_path(&root)))
     {
         println!(
             "Existing venv uses {} ({})",
@@ -97,7 +97,7 @@ pub(crate) async fn run(args: &cli::RunArgs) -> Result<()> {
             );
         }
         vec![
-            venv_root.join("bin/python").into_os_string(),
+            venv::python_path(&venv_root).into_os_string(),
             main_py.into_os_string(),
         ]
     } else {
@@ -127,7 +127,7 @@ fn script_command(
     rest: &[String],
 ) -> Vec<std::ffi::OsString> {
     let mut command: Vec<std::ffi::OsString> = vec![
-        venv_root.join("bin/python").into_os_string(),
+        venv::python_path(venv_root).into_os_string(),
         script.as_os_str().to_os_string(),
     ];
     command.extend(rest.iter().map(std::ffi::OsString::from));
@@ -222,12 +222,31 @@ async fn run_ephemeral(
     // Project manifest dependencies are already PEP 508 and resolved against
     // `base_dir`, so only normalize the CLI/script-provided entries.
     if let Some(meta) = &script_meta {
-        let count = meta.dependencies.len() + args.with.len();
-        let normalized = requirements
-            .iter()
-            .take(count)
-            .map(|arg| ephemeral::normalize_requirement(arg, cwd, &base_dir, &cache_root))
-            .collect::<Result<Vec<_>>>()?;
+        if !args.group.is_empty() || args.no_default_groups {
+            anyhow::bail!(
+                "`--group`/`--no-default-groups` cannot be combined with a PEP 723 script"
+            );
+        }
+        let mut normalized = Vec::with_capacity(requirements.len());
+        // Paths in script metadata are relative to the script directory.
+        for dep in &meta.dependencies {
+            normalized.push(ephemeral::normalize_requirement(
+                dep,
+                &base_dir,
+                &base_dir,
+                &cache_root,
+            )?);
+        }
+        // CLI `--with` paths are relative to the caller's cwd, but the
+        // stored relative reference must resolve against `base_dir`.
+        for arg in &args.with {
+            normalized.push(ephemeral::normalize_requirement(
+                arg,
+                cwd,
+                &base_dir,
+                &cache_root,
+            )?);
+        }
         requirements = normalized;
     } else if !args.with.is_empty() {
         let prefix = requirements.len() - args.with.len();
@@ -279,7 +298,7 @@ async fn run_ephemeral(
             );
         }
         vec![
-            venv_root.join("bin/python").into_os_string(),
+            venv::python_path(&venv_root).into_os_string(),
             main_py.into_os_string(),
         ]
     } else if let Some(script) = existing_python_script(cwd, &args.command[0]) {
@@ -352,7 +371,7 @@ async fn tool_run(args: &cli::ToolRunArgs) -> Result<()> {
         None,
     )
     .await?;
-    let exe = ephemeral::find_tool_executable(&venv_root.join("bin"), &requirement)?;
+    let exe = ephemeral::find_tool_executable(&venv::bin_dir(&venv_root), &requirement)?;
     let mut command: Vec<std::ffi::OsString> = vec![exe.into_os_string()];
     command.extend(args.args.iter().map(std::ffi::OsString::from));
     exec_in_env(&venv_root, command)
@@ -366,7 +385,7 @@ pub(crate) fn activate() -> Result<()> {
     let p = project::load(&cwd)?;
     ensure_venv(&root, p.pyspace.python.as_deref())?;
     let venv_root = venv::venv_path(&root);
-    let venv_bin = venv_root.join("bin");
+    let venv_bin = venv::bin_dir(&venv_root);
 
     let shell = std::env::var("SHELL").unwrap_or_default();
     if shell.contains("fish") {
@@ -442,7 +461,7 @@ pub(crate) fn which() -> Result<()> {
     );
     println!("reason: {reason}");
 
-    let venv_python = venv::venv_path(&root).join("bin/python");
+    let venv_python = venv::python_path(&venv::venv_path(&root));
     if venv::exists(&root) {
         match python::describe(&venv_python) {
             Ok(v) if v.version == interp.version && v.implementation == interp.implementation => {

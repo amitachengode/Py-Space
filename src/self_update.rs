@@ -685,17 +685,9 @@ fn write_cache_atomic(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(&tmp, source));
     }
-    if let Err(first) = std::fs::rename(&tmp, path) {
-        if path.exists() {
-            let _ = std::fs::remove_file(path);
-            if let Err(source) = std::fs::rename(&tmp, path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(io_err(path, source));
-            }
-        } else {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(io_err(path, first));
-        }
+    if let Err(source) = crate::fsutil::replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_err(path, source));
     }
     Ok(())
 }

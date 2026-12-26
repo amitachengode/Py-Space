@@ -69,38 +69,52 @@ pub struct Resolution {
 pub fn marker_env(python: &crate::python::Version) -> MarkerEnvironment {
     let full = format!("{}.{}.{}", python.major, python.minor, python.patch);
     let short = format!("{}.{}", python.major, python.minor);
+    let (os_name, platform_system, sys_platform) = if cfg!(target_os = "windows") {
+        ("nt", "Windows", "win32")
+    } else if cfg!(target_os = "macos") {
+        ("posix", "Darwin", "darwin")
+    } else {
+        ("posix", "Linux", "linux")
+    };
+    let platform_machine = if cfg!(target_os = "windows") {
+        match std::env::consts::ARCH {
+            "x86_64" => "AMD64",
+            "aarch64" => "ARM64",
+            "x86" => "x86",
+            other => other,
+        }
+    } else {
+        match std::env::consts::ARCH {
+            "x86" => "i686",
+            "arm" => "armv7l",
+            "powerpc64" => "ppc64le",
+            other => other,
+        }
+    };
     pep508_rs::marker::MarkerEnvironmentBuilder {
         implementation_name: "cpython",
         implementation_version: &full,
-        os_name: "posix",
-        platform_machine: if cfg!(target_arch = "aarch64") {
-            "aarch64"
-        } else {
-            "x86_64"
-        },
+        os_name,
+        platform_machine,
         platform_python_implementation: "CPython",
         platform_release: "",
-        platform_system: if cfg!(target_os = "macos") {
-            "Darwin"
-        } else {
-            "Linux"
-        },
+        platform_system,
         platform_version: "",
         python_full_version: &full,
         python_version: &short,
-        sys_platform: if cfg!(target_os = "macos") {
-            "darwin"
-        } else {
-            "linux"
-        },
+        sys_platform,
     }
     .try_into()
     .expect("marker env builder with static values")
 }
 
 fn parse_req(raw: &str) -> Result<Requirement, ResolveError> {
-    Requirement::parse(raw, std::path::Path::new("/"))
-        .map_err(|e| ResolveError::BadRequirement(raw.to_string(), e.to_string()))
+    Requirement::parse(raw, std::path::Path::new("/")).map_err(|e| {
+        ResolveError::BadRequirement(
+            crate::source::redact_credentials(raw),
+            crate::source::redact_credentials(&e.to_string()),
+        )
+    })
 }
 
 fn req_name(req: &Requirement) -> String {
@@ -325,7 +339,9 @@ where
     Box::pin(async move {
         while let Some(req) = queue.pop() {
             if matches!(req.version_or_url, Some(VersionOrUrl::Url(_))) {
-                return Err(ResolveError::UrlRequirement(req.to_string()));
+                return Err(ResolveError::UrlRequirement(
+                    crate::source::redact_credentials(&req.to_string()),
+                ));
             }
             let name = req_name(&req);
             if let Some((version, raw_deps)) = state

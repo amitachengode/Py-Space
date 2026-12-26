@@ -26,7 +26,7 @@ pub(crate) fn ensure_venv(root: &std::path::Path, python_spec: Option<&str>) -> 
     if venv::exists(root) {
         // Recreate when the venv's interpreter no longer matches the
         // selected one (e.g. after `python use` or a pin change).
-        let venv_python = venv::venv_path(root).join("bin/python");
+        let venv_python = venv::python_path(&venv::venv_path(root));
         let matches = interpreters::describe(&venv_python).is_ok_and(|i| {
             i.version == interpreter.version && i.implementation == interpreter.implementation
         });
@@ -315,9 +315,9 @@ pub(crate) fn locked_package_names(root: &std::path::Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// PATH with the project's `.venv/bin` prepended.
+/// PATH with the project's venv script directory prepended.
 pub(crate) fn venv_path_env(venv_root: &std::path::Path) -> Result<std::ffi::OsString> {
-    let mut paths = vec![venv_root.join("bin")];
+    let mut paths = vec![venv::bin_dir(venv_root)];
     paths.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
     ));
@@ -362,7 +362,7 @@ pub(crate) async fn install_lockfile_into(
     announce: bool,
 ) -> Result<usize> {
     let site_packages = install::site_packages(venv_root)?;
-    let venv_bin = venv_root.join("bin");
+    let venv_bin = venv::bin_dir(venv_root);
     let cache_dir = cache::wheels_dir_in(cache_root);
 
     use std::io::IsTerminal;
@@ -396,8 +396,8 @@ pub(crate) async fn install_lockfile_into(
     };
 
     // Prepare all wheel downloads concurrently (bounded by the client's
-    // semaphore and this stream's concurrency cap). Builds stay serial
-    // because they share PEP 517 scratch directories.
+    // semaphore and this stream's concurrency cap). Builds stay serial to
+    // keep progress output and shared build-env setup deterministic.
     let concurrency = std::env::var("PYSPACE_HTTP_CONCURRENCY")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -450,6 +450,7 @@ pub(crate) async fn install_lockfile_into(
             }
             continue;
         }
+        let mut source_scratch: Option<std::path::PathBuf> = None;
         let wheel = if let Some(src) = &pkg.source {
             let srcdir = source_dir(project_root, cache_root, src)?;
             print_line(format!("  building {} from source", pkg.name));
@@ -461,9 +462,13 @@ pub(crate) async fn install_lockfile_into(
                 wheel_cache: &cache_dir,
                 mp: mp.as_ref(),
             };
-            build::build_wheel_from_dir(&ctx, &srcdir, &pkg.name)
+            let wheel = build::build_wheel_from_dir(&ctx, &srcdir, &pkg.name)
                 .await
-                .map_err(|e| anyhow::anyhow!("source build failed for {}: {e}", pkg.name))?
+                .map_err(|e| anyhow::anyhow!("source build failed for {}: {e}", pkg.name))?;
+            // Local source builds land in a private scratch directory; remove
+            // it once the wheel has been installed so cache builds don't leak.
+            source_scratch = wheel.parent().map(std::path::Path::to_path_buf);
+            wheel
         } else {
             let dists: Vec<pypi::DistFile> = pkg.files.iter().map(pypi::DistFile::from).collect();
             let dist = install::select_dist(&dists, interpreter)
@@ -496,9 +501,16 @@ pub(crate) async fn install_lockfile_into(
         };
         // Uninstall any previous version of this package first so stale
         // dist-info dirs, files, and console scripts don't linger.
-        install::uninstall(&site_packages, &venv_bin, &pkg.name)?;
-        install::install_wheel(&wheel, &site_packages, &venv_bin)
-            .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
+        let install_result = (|| -> Result<()> {
+            install::uninstall(&site_packages, &venv_bin, &pkg.name)?;
+            install::install_wheel(&wheel, &site_packages, &venv_bin)
+                .map_err(|e| anyhow::anyhow!("failed to install {}: {e}", pkg.name))?;
+            Ok(())
+        })();
+        if let Some(dir) = source_scratch {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        install_result?;
         if let Some(pb) = &pkg_pb {
             pb.inc(1);
         }

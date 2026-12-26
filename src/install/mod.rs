@@ -21,8 +21,13 @@ pub enum InstallError {
     Io(#[from] std::io::Error),
 }
 
-/// Locate `site-packages` inside a `.venv` (posix layout).
+/// Locate `site-packages` inside a `.venv` (Windows layout first, then the
+/// conventional `lib/<pythonX.Y>/site-packages` layout on Unix).
 pub fn site_packages(venv_root: &Path) -> Result<PathBuf, InstallError> {
+    let windows = venv_root.join("Lib").join("site-packages");
+    if windows.is_dir() {
+        return Ok(windows);
+    }
     let lib = venv_root.join("lib");
     let mut found = None;
     for entry in std::fs::read_dir(&lib)? {
@@ -237,30 +242,6 @@ fn sha256_hex(path: &Path) -> std::io::Result<String> {
         .collect())
 }
 
-/// Locate an already-cached copy of `filename` in the content-addressed
-/// store (or the legacy flat layout).
-fn find_cached_by_filename(cache_dir: &Path, filename: &str) -> Option<PathBuf> {
-    let legacy = cache_dir.join(filename);
-    if legacy.is_file() {
-        return Some(legacy);
-    }
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(cache_dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(is_sha256_hex)
-        })
-        .map(|dir| dir.join(filename))
-        .filter(|p| p.is_file())
-        .collect();
-    candidates.sort();
-    candidates.into_iter().next()
-}
-
 fn temp_sibling(path: &Path, tag: &str) -> PathBuf {
     static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -325,7 +306,9 @@ fn offline_missing(filename: &str, cache_dir: &Path) -> InstallError {
 ///
 /// Layout: `<cache_dir>/<sha256>/<filename>`. Legacy flat cache entries
 /// (`<cache_dir>/<filename>`) are reused and migrated on sight. Files with
-/// no index digest are hashed after download and then addressed by content.
+/// no index digest are scoped by source URL under
+/// `<cache_dir>/by-url/<sha256(url)>/<filename>` so equal basenames from
+/// different indexes cannot collide.
 pub async fn fetch(
     client: &PyPiClient,
     file: &DistFile,
@@ -375,30 +358,30 @@ pub async fn fetch(
         return Ok(dest);
     }
 
-    // No usable index digest: reuse any cached file with this basename and
-    // migrate it into the content-addressed layout.
-    if let Some(existing) = find_cached_by_filename(cache_dir, filename) {
-        let hash = sha256_hex(&existing)?;
-        let dest = cache_dir.join(&hash).join(filename);
-        if existing != dest {
-            move_into_content_store(&existing, &dest)?;
-        }
+    // No usable index digest: reuse is scoped to the exact source URL so two
+    // indexes serving different content under the same filename can never
+    // cross-reuse artifacts.
+    let url_hash = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(file.url.as_bytes());
+        h.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let dest = cache_dir.join("by-url").join(&url_hash).join(filename);
+    if dest.is_file() {
         return Ok(dest);
     }
-
     if client.is_offline() {
         return Err(offline_missing(filename, cache_dir));
     }
     let tmp = temp_sibling(&cache_dir.join(filename), "download");
     client.download(file, &tmp, label, mp).await?;
-    let hash = match sha256_hex(&tmp) {
-        Ok(hash) => hash,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-    };
-    let dest = cache_dir.join(&hash).join(filename);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     move_into_content_store(&tmp, &dest)?;
     Ok(dest)
 }
@@ -795,7 +778,11 @@ fn generate_entry_points(
             // No `:attr` means the module itself is the entry point.
             None => format!("import {} as _ep_main\nsys.exit(_ep_main())", ep.module),
         };
-        let python = venv_bin.join("python");
+        let python = venv_bin.join(if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python"
+        });
         let python = python.to_string_lossy();
         let script = if python.chars().any(char::is_whitespace) {
             // A shebang cannot contain whitespace; use a sh/Python polyglot
@@ -1713,6 +1700,59 @@ mod tests {
         assert_eq!(path, cache_dir.join(&hash).join(filename));
         assert!(path.is_file());
         assert!(!legacy.exists());
+    }
+
+    #[tokio::test]
+    async fn fetch_without_digest_scopes_cache_by_source_url() {
+        fn url_hash(url: &str) -> String {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(url.as_bytes());
+            h.finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("wheels");
+        let filename = "demo-1.0-py3-none-any.whl";
+        let url_a = "https://a.example/demo-1.0-py3-none-any.whl";
+        let url_b = "https://b.example/demo-1.0-py3-none-any.whl";
+        let cached_a = cache_dir
+            .join("by-url")
+            .join(url_hash(url_a))
+            .join(filename);
+        std::fs::create_dir_all(cached_a.parent().unwrap()).unwrap();
+        std::fs::write(&cached_a, b"a-bytes").unwrap();
+
+        let client = PyPiClient::new(None)
+            .unwrap()
+            .with_offline(true)
+            .with_retries(0, std::time::Duration::from_millis(1));
+        let file_a = DistFile {
+            filename: filename.into(),
+            url: url_a.into(),
+            sha256: None,
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        let path = fetch(&client, &file_a, &cache_dir, "demo", None)
+            .await
+            .unwrap();
+        assert_eq!(path, cached_a);
+
+        // A different URL with the same basename must not pick up A's file.
+        let file_b = DistFile {
+            filename: filename.into(),
+            url: url_b.into(),
+            sha256: None,
+            requires_python: None,
+            packagetype: "bdist_wheel".into(),
+        };
+        let err = fetch(&client, &file_b, &cache_dir, "demo", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not cached"), "{err}");
     }
 
     #[test]

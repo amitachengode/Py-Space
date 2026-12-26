@@ -151,17 +151,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), CacheError> {
 /// Rename `tmp` over `dest`, handling platforms where rename refuses to
 /// replace an existing destination.
 fn replace_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
-    match std::fs::rename(tmp, dest) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if dest.exists() {
-                std::fs::remove_file(dest)?;
-                std::fs::rename(tmp, dest)
-            } else {
-                Err(first)
-            }
-        }
-    }
+    crate::fsutil::replace_file(tmp, dest)
 }
 
 /// Write sidecar metadata for `name` atomically.
@@ -549,24 +539,96 @@ fn prune_wheels(dir: &Path, age: Duration, stats: &mut PruneStats) {
     };
     for entry in rd.flatten() {
         let path = entry.path();
+        let name = entry.file_name();
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
         if meta.is_dir() && !meta.file_type().is_symlink() {
-            let name = entry.file_name();
-            let is_temp = name.to_string_lossy().starts_with('.');
-            let stale = if is_temp {
-                is_stale(&path, age)
-            } else {
-                newest_is_stale(&path, age)
-            };
-            if stale && let Some(freed) = remove_entry(&path) {
-                stats.removed += 1;
-                stats.freed += freed;
+            match name.to_str() {
+                Some("built") => {
+                    prune_built_wheels(dir, &path, age, stats);
+                    let _ = std::fs::remove_dir(&path);
+                }
+                Some("by-url") => {
+                    prune_url_scoped_wheels(&path, age, stats);
+                    let _ = std::fs::remove_dir(&path);
+                }
+                _ => {
+                    let is_temp = name.to_string_lossy().starts_with('.');
+                    let stale = if is_temp {
+                        is_stale(&path, age)
+                    } else {
+                        newest_is_stale(&path, age)
+                    };
+                    if stale && let Some(freed) = remove_entry(&path) {
+                        stats.removed += 1;
+                        stats.freed += freed;
+                    }
+                }
             }
         } else {
             remove_if_stale(&path, age, stats);
         }
+    }
+}
+
+/// Built-from-sdist wheels live under `wheels/built/<key>/` with a sibling
+/// `wheels/<key>.built` marker that is refreshed on cache reuse. Keep an
+/// entry while either its contents or marker are fresh, and prune the marker
+/// with the entry when both are stale.
+fn prune_built_wheels(dir: &Path, built: &Path, age: Duration, stats: &mut PruneStats) {
+    let Ok(rd) = std::fs::read_dir(built) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+        if !is_dir {
+            remove_if_stale(&path, age, stats);
+            continue;
+        }
+        let key = entry.file_name();
+        let marker = key.to_str().map(|key| dir.join(format!("{key}.built")));
+        let marker_fresh = marker
+            .as_ref()
+            .is_some_and(|m| m.is_file() && !is_stale(m, age));
+        if !marker_fresh
+            && newest_is_stale(&path, age)
+            && let Some(freed) = remove_entry(&path)
+        {
+            stats.removed += 1;
+            stats.freed += freed;
+            if let Some(marker) = marker {
+                let _ = std::fs::remove_file(marker);
+            }
+        }
+    }
+}
+
+/// URL-scoped no-digest entries live under `wheels/by-url/<urlhash>/<file>`.
+/// Prune individual files so an old artifact does not pin a fresh sibling.
+fn prune_url_scoped_wheels(dir: &Path, age: Duration, stats: &mut PruneStats) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let hash_path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&hash_path) else {
+            continue;
+        };
+        if !(meta.is_dir() && !meta.file_type().is_symlink()) {
+            remove_if_stale(&hash_path, age, stats);
+            continue;
+        }
+        if let Ok(children) = std::fs::read_dir(&hash_path) {
+            for child in children.flatten() {
+                remove_if_stale(&child.path(), age, stats);
+            }
+        }
+        let _ = std::fs::remove_dir(&hash_path);
     }
 }
 
@@ -836,5 +898,55 @@ mod tests {
         assert!(root.path().exists());
         assert!(!fresh_env.exists());
         assert!(venv_dir.exists());
+    }
+
+    #[test]
+    fn prune_handles_nested_built_and_url_scoped_wheel_caches() {
+        let root = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(48 * 60 * 60);
+        let age = Duration::from_secs(24 * 60 * 60);
+        let wheels = root.path().join("wheels");
+        let built = wheels.join("built");
+        let by_url = wheels.join("by-url");
+
+        // Old built wheel + marker: both pruned.
+        let stale_key = "a".repeat(64);
+        let stale_built = built.join(&stale_key);
+        std::fs::create_dir_all(&stale_built).unwrap();
+        let stale_wheel = stale_built.join("pkg-1.0-py3-none-any.whl");
+        std::fs::write(&stale_wheel, b"old-wheel").unwrap();
+        set_mtime(&stale_wheel, old);
+        set_mtime(&stale_built, old);
+        let stale_marker = wheels.join(format!("{stale_key}.built"));
+        std::fs::write(&stale_marker, "pkg-1.0-py3-none-any.whl").unwrap();
+        set_mtime(&stale_marker, old);
+
+        // Recent marker keeps an old built wheel.
+        let reused_key = "b".repeat(64);
+        let reused_built = built.join(&reused_key);
+        std::fs::create_dir_all(&reused_built).unwrap();
+        let reused_wheel = reused_built.join("pkg-2.0-py3-none-any.whl");
+        std::fs::write(&reused_wheel, b"reused-wheel").unwrap();
+        set_mtime(&reused_wheel, old);
+        let reused_marker = wheels.join(format!("{reused_key}.built"));
+        std::fs::write(&reused_marker, "pkg-2.0-py3-none-any.whl").unwrap();
+
+        // URL-scoped entries: old file pruned, fresh sibling kept.
+        let hash_dir = by_url.join("c".repeat(64));
+        std::fs::create_dir_all(&hash_dir).unwrap();
+        let stale_url = hash_dir.join("old-1.0-py3-none-any.whl");
+        std::fs::write(&stale_url, b"old-url").unwrap();
+        set_mtime(&stale_url, old);
+        let fresh_url = hash_dir.join("new-2.0-py3-none-any.whl");
+        std::fs::write(&fresh_url, b"fresh-url").unwrap();
+
+        let stats = prune_in(root.path(), age).unwrap();
+        assert!(stats.removed >= 2, "stats: {stats:?}");
+        assert!(!stale_built.exists());
+        assert!(!stale_marker.exists());
+        assert!(reused_wheel.exists());
+        assert!(reused_marker.exists());
+        assert!(!stale_url.exists());
+        assert!(fresh_url.exists());
     }
 }

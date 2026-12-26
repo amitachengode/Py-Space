@@ -181,13 +181,26 @@ fn sha256_hex(text: &str) -> String {
 }
 
 fn interpreter_key(interpreter: &python::Interpreter) -> String {
+    let path = interpreter
+        .path
+        .canonicalize()
+        .unwrap_or_else(|_| interpreter.path.clone());
     format!(
-        "python={} {}.{}.{}",
+        "python={} {}.{}.{} path={}",
         interpreter.implementation,
         interpreter.version.major,
         interpreter.version.minor,
-        interpreter.version.patch
+        interpreter.version.patch,
+        path.display()
     )
+}
+
+fn canonical_base(base_dir: &Path) -> String {
+    base_dir
+        .canonicalize()
+        .unwrap_or_else(|_| base_dir.to_path_buf())
+        .display()
+        .to_string()
 }
 
 /// Canonical, order-independent fingerprint of a resolved lockfile plus the
@@ -196,6 +209,8 @@ fn lockfile_key_material(
     lockfile: &lock::Lockfile,
     interpreter: &python::Interpreter,
     extra: &str,
+    base_dir: &Path,
+    cache_root: &Path,
 ) -> String {
     let mut out = String::new();
     out.push_str(&interpreter_key(interpreter));
@@ -210,6 +225,7 @@ fn lockfile_key_material(
     }
     let mut packages = lockfile.package.clone();
     packages.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
+    let mut has_sources = false;
     for pkg in packages {
         out.push_str(&format!("package={}=={}\n", pkg.name, pkg.version));
         let mut reqs = pkg.requires_dist.clone();
@@ -236,15 +252,20 @@ fn lockfile_key_material(
             ));
         }
         if let Some(src) = &pkg.source {
+            has_sources = true;
             out.push_str(&format!(
-                "source_path={} source_git={}\n",
+                "source_path={} source_git={} fingerprint={}\n",
                 src.path
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
-                src.git.as_deref().unwrap_or("")
+                src.git.as_deref().unwrap_or(""),
+                source::package_source_fingerprint(src, base_dir, cache_root)
             ));
         }
+    }
+    if has_sources {
+        out.push_str(&format!("base={}\n", canonical_base(base_dir)));
     }
     out
 }
@@ -253,15 +274,31 @@ fn script_key_material(
     requires_python: Option<&str>,
     requirements: &[String],
     interpreter: &python::Interpreter,
+    base_dir: &Path,
+    cache_root: &Path,
+    index_url: &str,
 ) -> String {
     let mut deps = requirements.to_vec();
     deps.sort();
-    format!(
-        "{}\nrequires_python={}\ndependencies={}\n",
+    let mut out = format!(
+        "{}\nrequires_python={}\ndependencies={}\nindex={}\n",
         interpreter_key(interpreter),
         requires_python.unwrap_or(""),
-        deps.join("\n")
-    )
+        deps.join("\n"),
+        sha256_hex(index_url)
+    );
+    let mut has_sources = false;
+    for dep in &deps {
+        let fingerprint = source::requirement_source_fingerprint(dep, base_dir, cache_root);
+        if !fingerprint.is_empty() {
+            has_sources = true;
+            out.push_str(&format!("source_dep={dep} {fingerprint}\n"));
+        }
+    }
+    if has_sources {
+        out.push_str(&format!("base={}\n", canonical_base(base_dir)));
+    }
+    out
 }
 
 fn touch_marker(marker: &Path, key_material: &str, key: &str) {
@@ -391,7 +428,9 @@ pub(crate) async fn ensure_ephemeral_env(
     )
     .await?;
     let lockfile = lock::from_resolution(&resolution, requires_python.map(str::to_string));
-    let key_material = lockfile_key_material(&lockfile, interpreter, "");
+    let index_scope = format!("index={}", sha256_hex(client.index_url()));
+    let key_material =
+        lockfile_key_material(&lockfile, interpreter, &index_scope, base_dir, cache_root);
     ensure_env_for_lockfile(
         client,
         interpreter,
@@ -414,7 +453,14 @@ pub(crate) async fn ensure_ephemeral_env_for_script(
     requires_python: Option<&str>,
     requirements: &[String],
 ) -> Result<PathBuf> {
-    let key_material = script_key_material(requires_python, requirements, interpreter);
+    let key_material = script_key_material(
+        requires_python,
+        requirements,
+        interpreter,
+        base_dir,
+        cache_root,
+        client.index_url(),
+    );
     let key = sha256_hex(&key_material);
     let env_dir = cache_root.join("envs").join(&key);
     let marker = env_dir.join(".pyspace-env");
@@ -465,7 +511,28 @@ fn looks_like_venv_script(name: &str) -> bool {
         || name.starts_with("pip")
         || name.starts_with("activate")
         || name == "Activate.ps1"
+        || name == "\u{1d70b}thon" // Python 3.14's Unicode `python` venv alias
         || name.starts_with("__")
+}
+
+/// True when `path` is a symlink to one of the venv's interpreter entries
+/// (for example Python 3.14's `𝜋thon` alias). Console scripts written by
+/// pyspace are regular files, so same-target interpreter symlinks are not
+/// tools.
+fn is_interpreter_symlink(path: &Path, venv_bin: &Path) -> bool {
+    let Ok(meta) = path.symlink_metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(target) = path.canonicalize() else {
+        return false;
+    };
+    ["python", "python3"]
+        .iter()
+        .filter_map(|name| venv_bin.join(name).canonicalize().ok())
+        .any(|interp| interp == target)
 }
 
 /// Find the console script installed for `package` inside `venv_bin`.
@@ -499,6 +566,9 @@ pub(crate) fn find_tool_executable(venv_bin: &Path, package: &str) -> Result<Pat
                 continue;
             }
             let path = entry.path();
+            if is_interpreter_symlink(&path, venv_bin) {
+                continue;
+            }
             if is_executable(&path) {
                 tools.push((fname, path));
             }
@@ -587,14 +657,58 @@ print("hi")
             "rich".to_string(),
             "pytest".to_string(),
         ];
-        assert_eq!(
-            script_key_material(Some(">=3.11"), &a, &interp),
-            script_key_material(Some(">=3.11"), &b, &interp)
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let key = |deps: &[String], index: &str| {
+            script_key_material(Some(">=3.11"), deps, &interp, dir.path(), &cache, index)
+        };
+        let index = "https://pypi.org/simple";
+        assert_eq!(key(&a, index), key(&b, index));
+        assert_ne!(key(&a, index), key(&a[..2], index));
+        // Different index servers must not share a cached environment.
+        assert_ne!(key(&a, index), key(&a, "https://mirror.example/simple"));
+    }
+
+    #[test]
+    fn script_key_changes_with_local_source_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(
+            pkg.join("pyproject.toml"),
+            "[project]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let interp = python::Interpreter {
+            path: PathBuf::from("/usr/bin/python3"),
+            version: python::Version {
+                major: 3,
+                minor: 12,
+                patch: 0,
+            },
+            implementation: "cpython".into(),
+        };
+        let req = vec!["pkg @ file:./pkg".to_string()];
+        let cache = dir.path().join("cache");
+        let before = script_key_material(
+            None,
+            &req,
+            &interp,
+            dir.path(),
+            &cache,
+            "https://pypi.org/simple",
         );
-        assert_ne!(
-            script_key_material(Some(">=3.11"), &a, &interp),
-            script_key_material(Some(">=3.11"), &a[..2], &interp)
+        // Rewrite source contents with a different size/mtime.
+        std::fs::write(pkg.join("module.py"), "VALUE = 2\n").unwrap();
+        let after = script_key_material(
+            None,
+            &req,
+            &interp,
+            dir.path(),
+            &cache,
+            "https://pypi.org/simple",
         );
+        assert_ne!(before, after);
     }
 
     #[test]
@@ -613,6 +727,7 @@ print("hi")
         };
         make_exec("python");
         make_exec("activate");
+        make_exec("\u{1d70b}thon");
         let tool = make_exec("my-tool");
         assert_eq!(find_tool_executable(bin, "my-tool").unwrap(), tool);
         // Single non-venv executable is used even if its name differs.
@@ -623,5 +738,10 @@ print("hi")
             .unwrap_err()
             .to_string();
         assert!(err.contains("multiple tools"), "{err}");
+        assert!(!err.contains("thon"), "{err}");
+        assert!(
+            err.contains("second-tool") && err.contains("my-tool"),
+            "{err}"
+        );
     }
 }

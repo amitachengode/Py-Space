@@ -332,20 +332,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    let result = match std::fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if path.exists() {
-                std::fs::remove_file(path).and_then(|()| std::fs::rename(&tmp, path))
-            } else {
-                Err(first)
-            }
-        }
-    };
-    if result.is_err() {
+    if let Err(e) = crate::fsutil::replace_file(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    result
+    Ok(())
 }
 
 fn is_fresh(meta: &RegistryMeta, ttl: Duration) -> bool {

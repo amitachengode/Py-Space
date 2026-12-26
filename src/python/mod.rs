@@ -86,26 +86,87 @@ fn query(interpreter: &Path) -> Result<(String, Version), PythonError> {
         });
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut it = text.split_whitespace();
-    let implementation = it.next().unwrap_or("unknown").to_lowercase();
-    let version = Version {
-        major: it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-        minor: it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-        patch: it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
+    let bad = || PythonError::BadVersion {
+        path: interpreter.to_path_buf(),
+        output: text.clone().into_owned(),
     };
-    Ok((implementation, version))
+    let mut it = text.split_whitespace();
+    let implementation = it
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .ok_or_else(bad)?;
+    let major = it.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let minor = it.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    let patch = it.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+    Ok((
+        implementation,
+        Version {
+            major,
+            minor,
+            patch,
+        },
+    ))
 }
 
 fn which_all(name: &str) -> Vec<PathBuf> {
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let mut found = Vec::new();
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
+        let mut candidates = vec![dir.join(name)];
+        if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+            candidates.insert(0, dir.join(format!("{name}.exe")));
+        }
+        if let Some(candidate) = candidates.into_iter().find(|p| p.is_file()) {
             found.push(candidate);
         }
     }
     found
+}
+
+/// User home directory (`HOME`, falling back to `USERPROFILE` on Windows).
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Candidate interpreter locations inside a version-manager directory.
+fn manager_python_candidates(dir: &Path) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        vec![
+            dir.join("python.exe"),
+            dir.join("Scripts").join("python.exe"),
+            dir.join("bin").join("python.exe"),
+            dir.join("bin").join("python3.exe"),
+        ]
+    } else {
+        vec![
+            dir.join("bin").join("python"),
+            dir.join("bin").join("python3"),
+        ]
+    }
+}
+
+/// Candidate interpreter locations inside a pyspace-managed install dir.
+fn managed_python_candidates(dir: &Path) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        vec![
+            dir.join("python.exe"),
+            dir.join("Scripts").join("python.exe"),
+            dir.join("bin").join("python3.exe"),
+        ]
+    } else {
+        vec![
+            dir.join("bin").join("python3"),
+            dir.join("bin").join("python"),
+        ]
+    }
+}
+
+fn first_existing(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// Versioned interpreter names currently present on PATH (`python3.X`),
@@ -147,16 +208,14 @@ pub fn discover() -> Vec<Interpreter> {
     // Versioned names on PATH: python3.12, python3.13, ...
     candidates.extend(which_versioned_python3());
 
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(home) = home {
+    if let Some(home) = home_dir() {
         for entry in [
             home.join(".pyenv/versions"),
             home.join(".local/share/uv/python"),
         ] {
             if let Ok(read) = std::fs::read_dir(&entry) {
                 for e in read.flatten() {
-                    let bin = e.path().join("bin/python");
-                    if bin.is_file() {
+                    if let Some(bin) = first_existing(manager_python_candidates(&e.path())) {
                         candidates.insert(bin);
                     }
                 }
@@ -167,8 +226,7 @@ pub fn discover() -> Vec<Interpreter> {
     // pyspace-managed interpreters.
     if let Ok(read) = std::fs::read_dir(install::install_root()) {
         for e in read.flatten() {
-            let bin = e.path().join("bin/python3");
-            if bin.is_file() {
+            if let Some(bin) = first_existing(managed_python_candidates(&e.path())) {
                 candidates.insert(bin);
             }
         }
@@ -177,11 +235,20 @@ pub fn discover() -> Vec<Interpreter> {
     candidates
         .into_iter()
         .filter_map(|path| match query(&path) {
-            Ok((implementation, version)) => Some(Interpreter {
+            Ok((implementation, version)) if version.major >= 3 => Some(Interpreter {
                 path,
                 version,
                 implementation,
             }),
+            Ok((_, version)) => {
+                tracing::debug!(
+                    "skipping unsupported Python {}.{} at {:?}",
+                    version.major,
+                    version.minor,
+                    path
+                );
+                None
+            }
             Err(e) => {
                 tracing::debug!("skipping interpreter {:?}: {}", path, e);
                 None
@@ -285,8 +352,8 @@ fn match_spec_in(
     let looks_relative_path =
         spec.starts_with('.') || spec.starts_with('~') || spec.contains('/') || spec.contains('\\');
     if let Some(rest) = spec.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            as_path = PathBuf::from(home).join(rest);
+        if let Some(home) = home_dir() {
+            as_path = home.join(rest);
         }
     } else if !as_path.is_absolute()
         && looks_relative_path
@@ -402,6 +469,26 @@ mod tests {
         assert_eq!(found.path, dir.path().join("./fake-python"));
         assert_eq!(found.version.minor, 12);
         assert!(match_spec_in(&[], "../missing", Some(dir.path())).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn query_rejects_malformed_interpreter_output() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("bad-python");
+        std::fs::write(&script, "#!/bin/sh\necho cpython broken\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = query(&script).unwrap_err();
+        assert!(matches!(err, PythonError::BadVersion { .. }), "{err}");
+
+        let empty = dir.path().join("empty-python");
+        std::fs::write(&empty, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            query(&empty).unwrap_err(),
+            PythonError::BadVersion { .. }
+        ));
     }
 
     #[test]

@@ -742,6 +742,72 @@ fn lock_check_and_offline_work_without_rewriting() {
 }
 
 #[test]
+fn sync_local_source_build_cleans_scratch_directories() {
+    let base = tempfile::tempdir().unwrap();
+    let proj = base.path().join("proj");
+    let cache = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    write_fixture_tool(base.path());
+    std::fs::write(
+        proj.join("pyproject.toml"),
+        "[project]\nname = \"local-build-proj\"\nversion = \"0.1.0\"\ndependencies = [\"fixture-tool @ file:../fixture-tool\"]\n",
+    )
+    .unwrap();
+
+    let out = pyspace()
+        .args(["lock", "--offline"])
+        .env("PYSPACE_CACHE_DIR", cache.path())
+        .env("PYSPACE_NO_GITIGNORE", "1")
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "lock stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for attempt in 0..2 {
+        let out = pyspace()
+            .args(["sync", "--offline"])
+            .env("PYSPACE_CACHE_DIR", cache.path())
+            .env("PYSPACE_NO_GITIGNORE", "1")
+            .current_dir(&proj)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "sync #{attempt} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let build_dir = cache.path().join("build");
+        if build_dir.is_dir() {
+            let leaked: Vec<_> = std::fs::read_dir(&build_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("wheel-build."))
+                .collect();
+            assert!(leaked.is_empty(), "leaked build scratch dirs: {leaked:?}");
+        }
+        // The installed console script proves the built wheel was usable.
+        let run = pyspace()
+            .args(["run", "fixture-tool", "ok"])
+            .env("PYSPACE_CACHE_DIR", cache.path())
+            .env("PYSPACE_NO_GITIGNORE", "1")
+            .current_dir(&proj)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "run stderr: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stdout).contains("fixture-tool-ok ok"));
+    }
+}
+
+#[test]
 fn export_hashes_and_dependency_group_selection() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
