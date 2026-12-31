@@ -541,10 +541,12 @@ target path atomically.
   without touching disk.
 - Zsh and PowerShell profile updates use a managed `# pyspace completions`
   block. Missing `fpath`/`compinit` lines (Zsh) or the guarded `pyspace.ps1`
-  source line (PowerShell) are appended once and never duplicated on repeat or
-  `--force` installs.
-- `--uninstall` removes the completion file and strips only the managed
-  profile lines, leaving user content intact.
+  source line (PowerShell) are appended once, incomplete managed blocks are
+  repaired, and lines are never duplicated on repeat or `--force` installs.
+  Existing profile symlinks and file permissions are preserved.
+- Non-file completion targets fail with a clear error instead of being treated
+  as installed; `--uninstall` removes the completion file and strips only the
+  managed profile lines, leaving user content intact.
 
 Exact paths and options are in
 [`pyspace completions`](commands.md#pyspace-completions).

@@ -786,6 +786,47 @@ def test_completions(h: Harness) -> None:
         out = h.run(["completions", shell, "--uninstall"], env=env)
         contains(out.stdout, f"Completions for {shell} are not installed at {target}", f"completions {shell} repeat uninstall")
 
+    # Incomplete managed profile blocks are repaired without duplicates.
+    env, home, config, data, base = make_env("repair")
+    target, profile = expected_paths("zsh", home, config, data)
+    write(
+        profile,
+        "# user content\n# pyspace completions\nfpath=(~/.zfunc $fpath)\nfpath=(~/.zfunc $fpath)\n",
+    )
+    out = h.run(["completions", "zsh"], env=env)
+    contains(out.stdout, f"Installed completions for zsh at {target}", "completions repair")
+    profile_text = profile.read_text(encoding="utf-8")
+    contains(profile_text, "# user content", "completions repair profile")
+    check(
+        profile_text.count("# pyspace completions") == 1,
+        "completions repair duplicated managed marker",
+    )
+    check(
+        profile_text.count("fpath=(~/.zfunc $fpath)") == 1,
+        "completions repair duplicated fpath line",
+    )
+    check(
+        profile_text.count("autoload -Uz compinit && compinit") == 1,
+        "completions repair duplicated compinit line",
+    )
+
+    # Non-file completion targets fail cleanly without modifying the target.
+    env, home, config, data, base = make_env("directory-target")
+    target, _ = expected_paths("bash", home, config, data)
+    target.mkdir(parents=True, exist_ok=True)
+    sentinel = target / "keep.txt"
+    write(sentinel, "keep\n")
+    for args in (
+        ["completions", "bash"],
+        ["completions", "bash", "--force"],
+        ["completions", "bash", "--dry-run"],
+        ["completions", "bash", "--uninstall"],
+    ):
+        out = h.run(args, env=env, expect="nonzero")
+        contains(out.stderr, "not a regular file", f"completions target {args}")
+    check(target.is_dir(), "completions non-file target was modified")
+    check(sentinel.read_text(encoding="utf-8") == "keep\n", "completions target sentinel changed")
+
     # Auto-detection from SHELL, explicit positional override, and failure on Unix.
     env, home, config, data, base = make_env("detect")
     bash_target, _ = expected_paths("bash", home, config, data)

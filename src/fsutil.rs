@@ -1,6 +1,7 @@
 //! Small filesystem helpers shared across modules.
 
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,16 +41,56 @@ pub(crate) fn replace_file(tmp: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-/// Write `bytes` to `path` via a temporary sibling and atomic replace.
+/// Write `bytes` to `path` via an exclusively created temporary sibling and
+/// atomic replace. Existing file permissions are preserved.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = sibling_path(path, "write");
-    if let Err(e) = std::fs::write(&tmp, bytes) {
+    let permissions = std::fs::metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions());
+    let mut tmp = sibling_path(path, "write");
+    let mut file = {
+        let mut last_error = None;
+        let mut opened = None;
+        for _ in 0..32 {
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(file) => {
+                    opened = Some(file);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    last_error = Some(error);
+                    tmp = sibling_path(path, "write");
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match opened {
+            Some(file) => file,
+            None => {
+                return Err(last_error.unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "could not create a unique temporary file",
+                    )
+                }));
+            }
+        }
+    };
+    if let Err(error) = file.write_all(bytes) {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(error);
     }
-    if let Err(e) = replace_file(&tmp, path) {
+    drop(file);
+    if let Some(perms) = permissions
+        && let Err(error) = std::fs::set_permissions(&tmp, perms)
+    {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        return Err(error);
+    }
+    if let Err(error) = replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
     }
     Ok(())
 }
@@ -87,5 +128,36 @@ mod tests {
         assert!(replace_file(&tmp, &dest).is_err());
         assert!(dest.join("keep").is_file());
         assert!(tmp.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("private.conf");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn atomic_write_creates_and_replaces_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.txt");
+        atomic_write(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        atomic_write(&path, b"second").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 }

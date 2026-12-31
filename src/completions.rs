@@ -100,6 +100,14 @@ pub enum CompletionsError {
         #[source]
         source: io::Error,
     },
+    #[error("completion target {path} exists but is not a regular file")]
+    TargetNotFile { path: PathBuf },
+    #[error("failed to inspect completion target {path}: {source}")]
+    Inspect {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("failed to write completion script to stdout: {0}")]
     Stdout(#[source] io::Error),
 }
@@ -287,6 +295,87 @@ fn profile_has_marker(path: &Path) -> Result<bool, CompletionsError> {
     }
 }
 
+fn is_managed_line(line: &str, desired: &[&str]) -> bool {
+    desired.contains(&line.trim())
+}
+
+/// Strip every `# pyspace completions` marker and the managed lines directly
+/// following it, leaving user-owned lines untouched.
+fn strip_managed_lines<'a>(existing: &'a str, desired: &[&str]) -> (Vec<&'a str>, bool) {
+    let mut kept = Vec::new();
+    let mut marker_found = false;
+    let mut skipping = false;
+    for line in existing.lines() {
+        if line.trim() == PROFILE_MARKER {
+            marker_found = true;
+            skipping = true;
+            continue;
+        }
+        if skipping && is_managed_line(line, desired) {
+            continue;
+        }
+        skipping = false;
+        kept.push(line);
+    }
+    (kept, marker_found)
+}
+
+fn resolve_profile_write_target(path: &Path) -> Result<PathBuf, CompletionsError> {
+    let original = path.to_path_buf();
+    let mut current = original.clone();
+    for _ in 0..16 {
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target =
+                    fs::read_link(&current).map_err(|source| CompletionsError::Profile {
+                        path: original.clone(),
+                        source,
+                    })?;
+                current = if target.is_absolute() {
+                    target
+                } else {
+                    current
+                        .parent()
+                        .filter(|parent| !parent.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(target)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(current),
+            Err(source) => {
+                return Err(CompletionsError::Profile {
+                    path: original,
+                    source,
+                });
+            }
+        }
+    }
+    Err(CompletionsError::Profile {
+        path: original,
+        source: io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many levels of symbolic links",
+        ),
+    })
+}
+
+fn write_profile(path: &Path, content: &str) -> Result<(), CompletionsError> {
+    let target = resolve_profile_write_target(path)?;
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| CompletionsError::Profile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    fsutil::atomic_write(&target, content.as_bytes()).map_err(|source| CompletionsError::Profile {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 fn ensure_profile_lines(path: &Path, desired: &[&str]) -> Result<(), CompletionsError> {
     if desired.is_empty() {
         return Ok(());
@@ -301,41 +390,57 @@ fn ensure_profile_lines(path: &Path, desired: &[&str]) -> Result<(), Completions
             });
         }
     };
-    if existing.lines().any(|line| line.trim() == PROFILE_MARKER) {
+    let (kept, marker_found) = strip_managed_lines(&existing, desired);
+    let updated = if marker_found {
+        // Repair an existing (possibly incomplete or duplicated) managed block
+        // by rebuilding it once from the surviving user lines.
+        let present: std::collections::HashSet<&str> =
+            kept.iter().map(|line| line.trim()).collect();
+        let missing: Vec<&str> = desired
+            .iter()
+            .copied()
+            .filter(|line| !present.contains(line))
+            .collect();
+        let mut rebuilt = String::new();
+        for line in &kept {
+            rebuilt.push_str(line);
+            rebuilt.push('\n');
+        }
+        if !missing.is_empty() {
+            rebuilt.push_str(PROFILE_MARKER);
+            rebuilt.push('\n');
+            for line in missing {
+                rebuilt.push_str(line);
+                rebuilt.push('\n');
+            }
+        }
+        rebuilt
+    } else {
+        let present: std::collections::HashSet<&str> = existing.lines().map(str::trim).collect();
+        let missing: Vec<&str> = desired
+            .iter()
+            .copied()
+            .filter(|line| !present.contains(line))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut appended = existing.clone();
+        if !appended.is_empty() && !appended.ends_with('\n') {
+            appended.push('\n');
+        }
+        appended.push_str(PROFILE_MARKER);
+        appended.push('\n');
+        for line in missing {
+            appended.push_str(line);
+            appended.push('\n');
+        }
+        appended
+    };
+    if updated == existing {
         return Ok(());
     }
-    let present: std::collections::HashSet<&str> = existing.lines().map(str::trim).collect();
-    let missing: Vec<&str> = desired
-        .iter()
-        .copied()
-        .filter(|line| !present.contains(line))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
-    }
-
-    let mut updated = existing;
-    if !updated.is_empty() && !updated.ends_with('\n') {
-        updated.push('\n');
-    }
-    updated.push_str(PROFILE_MARKER);
-    updated.push('\n');
-    for line in missing {
-        updated.push_str(line);
-        updated.push('\n');
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| CompletionsError::Profile {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    }
-    fsutil::atomic_write(path, updated.as_bytes()).map_err(|source| CompletionsError::Profile {
-        path: path.to_path_buf(),
-        source,
-    })
+    write_profile(path, &updated)
 }
 
 fn remove_profile_lines(path: &Path, managed: &[&str]) -> Result<bool, CompletionsError> {
@@ -352,32 +457,16 @@ fn remove_profile_lines(path: &Path, managed: &[&str]) -> Result<bool, Completio
             });
         }
     };
-    if !existing.lines().any(|line| line.trim() == PROFILE_MARKER) {
+    let (kept, marker_found) = strip_managed_lines(&existing, managed);
+    if !marker_found {
         return Ok(false);
     }
-
-    let mut kept = Vec::new();
-    let mut in_managed = false;
-    for line in existing.lines() {
-        let trimmed = line.trim();
-        if trimmed == PROFILE_MARKER {
-            in_managed = true;
-            continue;
-        }
-        if in_managed && managed.contains(&trimmed) {
-            continue;
-        }
-        in_managed = false;
-        kept.push(line);
-    }
-    let mut updated = kept.join("\n");
-    if !updated.is_empty() {
+    let mut updated = String::new();
+    for line in kept {
+        updated.push_str(line);
         updated.push('\n');
     }
-    fsutil::atomic_write(path, updated.as_bytes()).map_err(|source| CompletionsError::Profile {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    write_profile(path, &updated)?;
     Ok(true)
 }
 
@@ -404,6 +493,26 @@ fn print_plan(shell: Shell, path: &Path, action: Action) {
     println!("shell: {shell}");
     println!("path: {}", path.display());
     println!("action: {}", action.as_str());
+}
+
+fn completion_target_exists(path: &Path) -> Result<bool, CompletionsError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            let file_type = metadata.file_type();
+            if file_type.is_file() || file_type.is_symlink() {
+                Ok(true)
+            } else {
+                Err(CompletionsError::TargetNotFile {
+                    path: path.to_path_buf(),
+                })
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(CompletionsError::Inspect {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
 }
 
 fn write_completions(path: &Path, bytes: &[u8]) -> Result<(), CompletionsError> {
@@ -456,7 +565,7 @@ fn run_install(
     shell: Shell,
     targets: &Targets,
 ) -> Result<(), CompletionsError> {
-    let exists = targets.completion.exists();
+    let exists = completion_target_exists(&targets.completion)?;
     if exists && !args.force {
         if args.dry_run {
             print_plan(shell, &targets.completion, Action::Skip);
@@ -496,7 +605,7 @@ fn run_uninstall(
     shell: Shell,
     targets: &Targets,
 ) -> Result<(), CompletionsError> {
-    let completion_exists = targets.completion.exists();
+    let completion_exists = completion_target_exists(&targets.completion)?;
     let profile_managed = match &targets.profile {
         Some(profile) => profile_has_marker(profile)?,
         None => false,
@@ -528,9 +637,10 @@ fn run_uninstall(
             targets.completion.display()
         );
     } else if profile_removed {
+        let profile = targets.profile.as_deref().unwrap_or(&targets.completion);
         println!(
-            "Removed managed completion profile entries for {shell} at {}.",
-            targets.completion.display()
+            "Removed managed completion profile entries for {shell} from {}.",
+            profile.display()
         );
     } else {
         println!(
@@ -668,6 +778,54 @@ mod tests {
                 "/cfg/powershell/Microsoft.PowerShell_profile.ps1"
             ))
         );
+    }
+
+    #[test]
+    fn repairs_incomplete_and_duplicated_managed_profile_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let rc = dir.path().join(".zshrc");
+        fs::write(
+            &rc,
+            "export KEEP=1\n# pyspace completions\nfpath=(~/.zfunc $fpath)\nfpath=(~/.zfunc $fpath)\n",
+        )
+        .unwrap();
+
+        ensure_profile_lines(&rc, profile_lines(Shell::Zsh)).unwrap();
+        let content = fs::read_to_string(&rc).unwrap();
+        assert!(content.contains("export KEEP=1\n"));
+        assert_eq!(content.matches(PROFILE_MARKER).count(), 1);
+        assert_eq!(content.matches(ZSH_FPATH_LINE).count(), 1);
+        assert_eq!(content.matches(ZSH_COMPINIT_LINE).count(), 1);
+
+        ensure_profile_lines(&rc, profile_lines(Shell::Zsh)).unwrap();
+        assert_eq!(fs::read_to_string(&rc).unwrap(), content);
+
+        assert!(remove_profile_lines(&rc, profile_lines(Shell::Zsh)).unwrap());
+        assert_eq!(fs::read_to_string(&rc).unwrap(), "export KEEP=1\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_updates_preserve_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let dotfiles = dir.path().join("dotfiles");
+        fs::create_dir_all(&dotfiles).unwrap();
+        let target = dotfiles.join("zshrc");
+        fs::write(&target, "export KEEP=1\n").unwrap();
+        let rc = dir.path().join(".zshrc");
+        symlink("dotfiles/zshrc", &rc).unwrap();
+
+        ensure_profile_lines(&rc, profile_lines(Shell::Zsh)).unwrap();
+        assert!(fs::symlink_metadata(&rc).unwrap().file_type().is_symlink());
+        let content = fs::read_to_string(&target).unwrap();
+        assert!(content.contains("export KEEP=1"));
+        assert!(content.contains(PROFILE_MARKER));
+
+        assert!(remove_profile_lines(&rc, profile_lines(Shell::Zsh)).unwrap());
+        assert!(fs::symlink_metadata(&rc).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "export KEEP=1\n");
     }
 
     #[test]

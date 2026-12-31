@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Hardened `pyspace completions` profile and target handling: incomplete or
+  duplicated managed profile blocks are repaired, profile symlinks and existing
+  permissions are preserved, non-file completion targets fail cleanly, and
+  atomic temp files use exclusive creation
 - Hardened downloads and archives across package/Python installs, build
   extraction, gitignore registry fetches, and self-update with bounded
   responses, entry-count and path-safety checks, partial-file cleanup, and

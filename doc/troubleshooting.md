@@ -31,6 +31,7 @@ file and path rules see [Project files](project-files.md).
 | `could not detect the current shell; pass one explicitly ...` | `SHELL` and shell-specific variables are unset or unrecognized. | Pass a shell explicitly: `pyspace completions bash` (or `zsh`, `fish`, `powershell`, `elvish`). |
 | `Completions for <shell> are already installed at <path> (use --force to overwrite).` | The completion file already exists; pyspace skips by design to stay idempotent. | Keep the existing file or rerun with `--force` to replace it. |
 | `failed to write completions to ...` / `failed to update shell profile ...` | The target config/data directory or profile is not writable. | Fix ownership/permissions on the reported path, or use `--print` to obtain the script and install it manually. |
+| `completion target <path> exists but is not a regular file` | A directory or other non-file entry occupies the standard completion path. | Move or remove that entry manually, then rerun `pyspace completions`; pyspace leaves it untouched. |
 
 ## Project and manifest
 
