@@ -2,7 +2,7 @@
 
 # Py-Space documentation
 
-User guides for `pyspace` **0.5.0**. New here? Start with
+User guides for `pyspace` **0.6.0**. New here? Start with
 [Getting started](getting-started.md). Looking for an exact flag or default?
 Use the [Command reference](commands.md). For the one-page overview, see the
 [root README](../README.md); for contribution rules and feature status, see
@@ -12,10 +12,10 @@ Use the [Command reference](commands.md). For the one-page overview, see the
 
 | Guide | What it covers | Start here if… |
 | --- | --- | --- |
-| [Getting started](getting-started.md) | Installing `pyspace`, creating a first project, the daily workflow, Python selection, and where files live | You are new to pyspace or want a copy-paste setup |
+| [Getting started](getting-started.md) | Installing `pyspace`, shell completions, creating a first project, the daily workflow, Python selection, and where files live | You are new to pyspace or want a copy-paste setup |
 | [Command reference](commands.md) | Every subcommand, argument, flag, default, environment variable, and exit code | You need the exact behavior of a command or flag |
-| [Project files](project-files.md) | `pyproject.toml`, `pyspace.lock`, `.python-version`, `.venv`, `.gitignore`, config, credentials, and cache paths | You want to edit project configuration or commit the right files |
-| [How it works](how-it-works.md) | Architecture, interpreter selection, resolution, caching, wheel installs, PEP 517 builds, binaries, self-update, and ephemeral environments | You want to understand or debug pyspace internals |
+| [Project files](project-files.md) | `pyproject.toml`, `pyspace.lock`, `.python-version`, `.venv`, `.gitignore`, config, credentials, cache, and completion paths | You want to edit project configuration or commit the right files |
+| [How it works](how-it-works.md) | Architecture, interpreter selection, resolution, caching, wheel installs, PEP 517 builds, binaries, self-update, shell completions, and ephemeral environments | You want to understand or debug pyspace internals |
 | [Troubleshooting](troubleshooting.md) | Common errors grouped by area, with symptom, likely cause, and fix | Something failed and you need a way forward |
 
 ## Common paths
@@ -45,5 +45,5 @@ Global state lives under XDG-style directories, with `PYSPACE_CACHE_DIR`,
   (for example `pyspace lock --upgrade`) and features that are parsed but
   not yet selectable (for example `[project.optional-dependencies]`) are
   called out explicitly.
-- Documentation is verified against the source tree for version `0.5.0`.
+- Documentation is verified against the source tree for version `0.6.0`.
   If behavior and documentation disagree, the source is authoritative.

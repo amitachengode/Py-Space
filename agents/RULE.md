@@ -37,6 +37,7 @@ pyspace/                    # workspace root (this repo)
 │   ├── ui.rs               # progress bars / tty-aware output helpers
 │   ├── binary_builder.rs   # standalone executable builds (PyInstaller/Nuitka), archives, checksums
 │   ├── self_update.rs      # GitHub Releases self-update: targets, managed-install guard, checksums, OS swaps
+│   ├── completions.rs      # shell detection, completion paths, clap_complete install/print/uninstall
 │   ├── config.rs           # global config file (~/.config/pyspace/config.toml)
 │   ├── gitignore.rs        # managed .gitignore block + pattern rules
 │   ├── gitignore_registry.rs # remote per-package .gitignore rule registry + disk cache

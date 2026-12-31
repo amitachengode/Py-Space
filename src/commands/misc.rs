@@ -84,9 +84,7 @@ pub(crate) fn cache_cmd(args: &cli::CacheArgs) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn completions(args: &cli::CompletionsArgs) {
-    use clap::CommandFactory;
-    let mut cmd = cli::Cli::command();
-    let name = cmd.get_name().to_string();
-    clap_complete::generate(args.shell, &mut cmd, name, &mut std::io::stdout());
+pub(crate) fn completions(args: &cli::CompletionsArgs) -> Result<()> {
+    crate::completions::run(args)?;
+    Ok(())
 }

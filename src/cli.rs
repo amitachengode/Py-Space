@@ -41,7 +41,7 @@ pub enum Commands {
     Shell,
     /// Show which Python interpreter the project resolves to and why
     Which,
-    /// Print shell completion script for the given shell
+    /// Generate, install, or remove shell completions
     Completions(CompletionsArgs),
     /// List discovered Python interpreters
     Python(PythonArgs),
@@ -200,9 +200,21 @@ pub struct UpgradeArgs {
 
 #[derive(Args, Debug)]
 pub struct CompletionsArgs {
-    /// Shell to generate completions for
+    /// Shell to generate completions for (defaults to auto-detected shell)
     #[arg(value_enum)]
-    pub shell: clap_complete::Shell,
+    pub shell: Option<crate::completions::Shell>,
+    /// Print the generated completion script to stdout without writing files
+    #[arg(long, conflicts_with = "uninstall")]
+    pub print: bool,
+    /// Overwrite an existing completion file even if already installed
+    #[arg(long)]
+    pub force: bool,
+    /// Print the detected shell, target path, and planned action without editing files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Remove the installed completion file and managed profile lines
+    #[arg(long)]
+    pub uninstall: bool,
 }
 
 #[derive(Args, Debug)]

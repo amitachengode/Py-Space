@@ -15,6 +15,7 @@ A fast, single-binary Rust CLI for managing Python projects, environments, and s
 - **System-aware self-update:** Update from GitHub Releases with SHA-256 verification and OS-safe binary replacement (Linux, macOS, Windows).
 - **Layered project defaults:** Use minimal `pyproject.toml` metadata based on standard `[project]` fields.
 - **Dependency and environment workflow:** Scaffold projects, manage dependencies and groups, lock and sync environments, and run commands in `.venv` or cached ephemeral environments.
+- **Cross-platform shell completions:** Auto-detect or select `bash`, `zsh`, `fish`, `powershell`, or `elvish`, install idempotently, and support `--print`, `--force`, `--dry-run`, and `--uninstall`.
 
 ## Quick Start
 
@@ -26,6 +27,9 @@ cargo install --path .
 mkdir my-app && cd my-app
 pyspace init my-app
 pyspace build --binary --dry-run
+
+# Install shell completions for the detected shell
+pyspace completions
 ```
 
 ## Documentation Index

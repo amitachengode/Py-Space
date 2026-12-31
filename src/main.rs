@@ -3,6 +3,7 @@ mod build;
 mod cache;
 mod cli;
 mod commands;
+mod completions;
 mod config;
 mod fsutil;
 mod gitignore;
@@ -51,10 +52,7 @@ async fn main() -> Result<()> {
         Commands::Activate => commands::env::activate(),
         Commands::Shell => commands::env::shell(),
         Commands::Which => commands::env::which(),
-        Commands::Completions(args) => {
-            commands::misc::completions(&args);
-            Ok(())
-        }
+        Commands::Completions(args) => commands::misc::completions(&args),
         Commands::Add(args) => commands::project::add(&args).await,
         Commands::Remove(args) => commands::project::remove(&args).await,
         Commands::Sync(args) => {

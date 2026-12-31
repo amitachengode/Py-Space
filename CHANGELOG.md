@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Cross-platform shell completion installer for `pyspace completions`: optional
+  shell auto-detection (`bash`, `zsh`, `fish`, `powershell`, `elvish`), standard
+  per-shell install paths, idempotent profile updates for Zsh and PowerShell,
+  `--print`, `--force`, `--dry-run`, and `--uninstall`, with unit and CLI
+  integration coverage in `tests/completions.rs`
+
 ### Fixed
 
 - Hardened downloads and archives across package/Python installs, build

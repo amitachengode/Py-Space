@@ -410,6 +410,22 @@ Project `.venv` directories are outside the cache and are never deleted by
 [`pyspace cache`](commands.md#pyspace-cache) for cleanup rules and safety
 refusals.
 
+### Shell completion paths
+
+`pyspace completions` writes outside the cache, using per-shell user
+directories (see [`pyspace completions`](commands.md#pyspace-completions)):
+
+| Shell | Completion file | Profile touched |
+| --- | --- | --- |
+| Bash | `$XDG_DATA_HOME/bash-completion/completions/pyspace` (default `~/.local/share/...`) | None |
+| Zsh | `~/.zfunc/_pyspace` | `~/.zshrc` (managed `# pyspace completions` lines) |
+| Fish | `$XDG_CONFIG_HOME/fish/completions/pyspace.fish` (default `~/.config/...`) | None |
+| PowerShell | `pyspace.ps1` beside the profile: `Documents/PowerShell` or `Documents/WindowsPowerShell` on Windows, `$XDG_CONFIG_HOME/powershell` on Unix | `$PROFILE` / `Microsoft.PowerShell_profile.ps1` (managed guarded source line) |
+| Elvish | `$XDG_CONFIG_HOME/elvish/lib/pyspace.elv` (default `~/.config/...`) | None |
+
+`PROFILE` overrides the PowerShell profile path. `--uninstall` removes the
+completion file and managed profile lines without touching user content.
+
 ### What to commit
 
 Commit `pyproject.toml`, `pyspace.lock`, `.python-version` (if used), and

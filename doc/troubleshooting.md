@@ -24,6 +24,14 @@ file and path rules see [Project files](project-files.md).
 | Windows: updated binary not active yet / stale `.old` file | The running executable could not be renamed, so a detached helper performs the swap after exit; old sidecars are cleaned on normal startup. | Wait for the current process to exit, then run `pyspace --version`. If a stale `pyspace.exe.old` remains, start pyspace normally once; self-update invocations intentionally skip sidecar cleanup. |
 | Swap failed despite writable directory | Filesystem permissions, antivirus lock, or rename restriction. | Re-run with the required permissions, or upgrade through your package manager. Use `--dry-run` to inspect the planned replacement first. |
 
+## Shell completions
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| `could not detect the current shell; pass one explicitly ...` | `SHELL` and shell-specific variables are unset or unrecognized. | Pass a shell explicitly: `pyspace completions bash` (or `zsh`, `fish`, `powershell`, `elvish`). |
+| `Completions for <shell> are already installed at <path> (use --force to overwrite).` | The completion file already exists; pyspace skips by design to stay idempotent. | Keep the existing file or rerun with `--force` to replace it. |
+| `failed to write completions to ...` / `failed to update shell profile ...` | The target config/data directory or profile is not writable. | Fix ownership/permissions on the reported path, or use `--print` to obtain the script and install it manually. |
+
 ## Project and manifest
 
 | Symptom | Likely cause | Fix |

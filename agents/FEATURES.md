@@ -2,7 +2,7 @@
 
 Feature status is tracked here. For the user-facing change history, see
 [`../CHANGELOG.md`](../CHANGELOG.md); for usage docs see
-[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-24.
+[`../doc/README.md`](../doc/README.md). Last reviewed: 2026-12-31.
 
 ## Implemented features
 
@@ -32,11 +32,12 @@ Feature status is tracked here. For the user-facing change history, see
 | Progress-bar lifecycle fixes and unconditional `init` `.gitignore` scaffolding | — (fix) | [x] |
 | Standalone Python executable builds (`pyspace build --binary`, PyInstaller/Nuitka, archives/checksums) and audit hardening | — (extension) | [x] |
 | System-aware self-update (`pyspace self update` / `pyspace update`, GitHub Releases, SHA-256 verification, atomic OS-aware replacement, managed-install guard; Linux/Windows flows implemented and macOS added with Homebrew/Cellar detection, quarantine clearing, and Gatekeeper guidance) | — (extension) | [x] |
+| Cross-platform shell completion installer (`pyspace completions`: shell auto-detection, standard paths, idempotent Zsh/PowerShell profile updates, `--print`, `--force`, `--dry-run`, `--uninstall`) | — (extension) | [x] |
 
 ## Completion summary
 
 - **Total prompts tracked**: 15 (Prompt 16 — workspaces — intentionally skipped per user request)
-- **Implemented**: 15 prompts + extensions (registry-backed `.gitignore` rules, standalone binary builds and their audit hardening, system-aware self-update, and phases 1–4)
+- **Implemented**: 15 prompts + extensions (registry-backed `.gitignore` rules, standalone binary builds and their audit hardening, system-aware self-update, cross-platform shell completion installs, and phases 1–4)
 - **Pending**: 0 prompts
 
 > All tracked features are implemented. If you are asked to extend Py-Space,
