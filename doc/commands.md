@@ -1,498 +1,608 @@
+[← Docs Index](./README.md) · [Root README](../README.md)
+
 # Command reference
 
-Global flags: clap provides `-h`/`--help` and `-V`/`--version`. There are no
-project-selection or verbosity flags; verbosity is controlled by `RUST_LOG`
-(e.g. `RUST_LOG=debug pyspace sync`). `PYPI_INDEX_URL` overrides the package
-index for all commands that talk to PyPI.
+Exact behavior for `pyspace` **0.5.0**. Commands are grouped by task; each
+section lists arguments, flags, defaults, and side effects. See
+[Project files](project-files.md) for file formats and
+[How it works](how-it-works.md) for internals.
 
-## `pyspace init [name]`
+## Global conventions
 
-Scaffold a project: writes `pyproject.toml` (PEP 621),
-`.python-version`, a starter `src/main.py` (not overwritten if present),
-and creates/updates the managed `.gitignore` block. The `.gitignore` block
-is created even in a fresh directory that is not a git repository yet
-(unless `PYSPACE_NO_GITIGNORE=1` is set). Refuses to overwrite an existing
-`pyproject.toml`. `name` defaults to the current directory name.
+- `pyspace --help` and `pyspace <command> --help` print clap-generated help;
+  `pyspace --version` prints the version.
+- There are no global flags for project selection or verbosity. Verbosity is
+  controlled by `RUST_LOG` (for example `RUST_LOG=debug pyspace sync`).
+- Project commands walk up from the current directory to the nearest
+  ancestor containing `pyproject.toml`. The manifest must contain a `[project]`
+  table with a non-empty `name`.
+- `--offline` is **not** a global flag. It exists only on `lock`, `sync`, and
+  `self update`/`update`. The `PYSPACE_OFFLINE` environment variable enables
+  offline mode for cache-aware package operations (index metadata, wheels,
+  git clones), the gitignore registry, and self-update.
+- `pyspace run`, `pyspace tool run`, and `pyspace shell` propagate the child
+  process exit code. Other failures exit with status `1`; clap argument errors
+  use the conventional status `2`.
+- Progress bars and diagnostics for mutating operations are written so that
+  stdout remains usable where a command emits machine-readable output (for
+  example `activate`, `export`, `dir`).
 
-```sh
-pyspace init my-api
+## Project bootstrap
+
+### `pyspace init`
+
+```text
+pyspace init [name]
 ```
 
-## `pyspace show`
+| Argument | Default | Behavior |
+| --- | --- | --- |
+| `name` | Current directory name, falling back to `project` | Written to `[project] name` in the generated `pyproject.toml` |
 
-Print project name, version, root, manifest path, configured Python, and
-all dependency declarations (`dependencies`, `optional-dependencies`,
-legacy `dev-dependencies`, and PEP 735 `[dependency-groups]`). Must be
-run inside a project.
+Scaffolds the **current directory** (it does not create a subdirectory):
 
-## `pyspace python [install <spec>] [use <spec>] [uninstall <spec>]`
+- Writes `pyproject.toml` with `version = "0.1.0"`, `description = ""`,
+  `requires-python = ">=3.9"`, and `dependencies = []`. Refuses to overwrite
+  an existing `pyproject.toml`.
+- Writes `.python-version` with the selected interpreter's `major.minor`
+  (falling back to `3.12` when no interpreter is found). Does not overwrite an
+  existing `.python-version`.
+- Creates `src/main.py` with a minimal `main()` if it does not exist; never
+  overwrites an existing file.
+- Creates the managed `.gitignore` block eagerly, even without `.git`, unless
+  `.gitignore` management is disabled by `PYSPACE_NO_GITIGNORE` or
+  `[tool.pyspace.gitignore] enabled = false`.
 
-Bare `pyspace python` lists discovered interpreters (version,
-implementation, path) and which one is currently selected. Discovery
-covers PATH (`python3`, `python`, `python3.x`), `~/.pyenv/versions/*`,
-uv's Python directory, and pyspace-managed installs.
+Prints `Created <path>` on success.
 
-- `python install <spec>` — download a standalone CPython build from
-  [python-build-standalone](https://github.com/astral-sh/python-build-standalone)
-  into `~/.local/share/pyspace/python/` (`$XDG_DATA_HOME` aware).
-  Spec is `3`, `3.12`, or `3.12.1`; the newest matching release is used.
-  Re-running for an installed version is a no-op. Linux x86_64/aarch64
-  and macOS arm64/x86_64 supported; Windows is not yet.
-- `python use <spec>` — pin the project by writing `.python-version`
-  (`major.minor`) after verifying a matching interpreter exists. Errors
-  with a hint to `python install` when nothing matches.
-- `python uninstall <spec>` — remove pyspace-managed installs matching
-  the spec (`3`, `3.12`, or `3.12.1`). Only interpreters under
-  `~/.local/share/pyspace/python/` can be removed — system, pyenv, and uv
-  pythons are refused. Prints a note when the project's `.venv` links
-  into the removed interpreter (it must be recreated with
-  `pyspace venv --clear`).
+### `pyspace show`
 
-Selection precedence everywhere: explicit spec (`--python` flag or
-`[tool.pyspace] python`) → `PYSPACE_PYTHON` → `.python-version` →
-highest-versioned CPython (then highest-versioned interpreter).
+Prints project metadata and declarations from `pyproject.toml`: `name`,
+`version` (`(none)` when absent), `root`, `manifest`, `python` (`(default)`
+when unset), dependency count and entries, `optional[group]` entries,
+legacy `dev-dependencies`, and each `dependency-group[name]` (with
+`-> include-group` entries). Must run inside a project.
 
-## `pyspace venv [--python <spec>] [--clear]`
+## Dependencies
 
-Create `.venv` using `python -m venv --without-pip` (no pip inside for
-normal pyspace installs — pyspace installs wheels itself; standalone binary
-builds may bootstrap pip via `ensurepip` when needed to install a bundler).
-Fails if `.venv` already exists unless `--clear` is passed, which deletes
-and recreates it. Afterwards the managed `.gitignore` block is ensured.
+### `pyspace add`
 
-## `pyspace add <requirement> [--dev] [--dry-run] [--no-gitignore]`
-
-Add a PEP 508 requirement string (e.g. `requests>=2.31`,
-`httpx; python_version >= "3.10"`) to `pyproject.toml` — preserving your
-formatting — then re-lock and sync. `.venv` is created automatically if
-missing. `--dev` targets `[tool.pyspace] dev-dependencies`. `--dry-run`
-validates the requirement and reports what would happen without touching
-anything (including `.venv` or `.gitignore`); if locking or syncing fails
-the manifest edit is rolled back. Note that `--dry-run` is not strictly
-read-only: it may clone a `git+` dependency to read its metadata.
-`--no-gitignore` skips automatic package `.gitignore` rule updates for the
-invocation.
-
-Local directories and git repositories can be added directly:
-
-```console
-$ pyspace add ./local-pkg          # path → `name @ file:local-pkg`
-$ pyspace add ../shared-lib        # `..` paths are stored relative to the project root
-$ pyspace add git+https://github.com/org/repo.git
+```text
+pyspace add <package> [--dev] [--dry-run] [--no-gitignore]
 ```
 
-Path dependencies are stored as `name @ file:<path>` with the path
-relative to the project root when possible (absolute paths stay absolute),
-so the manifest survives moving the project directory. Git dependencies
-are stored as `name @ git+<url>` and cloned into the cache dir on lock.
-Both are rebuilt from source on every `sync` (edits are picked up), and
-their own `dependencies` are resolved transitively. Git dependencies track
-the remote's default branch — the lockfile records no commit, so they are
-not fully reproducible across machines.
+| Argument / flag | Default | Behavior |
+| --- | --- | --- |
+| `<package>` | Required | PEP 508 requirement, local project directory, or `git+...` URL |
+| `--dev` | Off | Write to legacy `[tool.pyspace] dev-dependencies` instead of `[project] dependencies` |
+| `--dry-run` | Off | Validate and print the planned change without editing the manifest, lockfile, `.venv`, or `.gitignore` |
+| `--no-gitignore` | Off | Skip automatic package `.gitignore` rule updates for this invocation |
 
-## `pyspace remove <name> [--dry-run] [--keep-gitignore]`
+- Bare paths are resolved from the current directory and must be project
+  directories containing `pyproject.toml`. They are stored as
+  `name @ file:<path>`; relative paths are stored relative to the project root
+  (including `..` segments), while absolute paths stay absolute. `~/...`
+  expands to the home directory.
+- `git+...` URLs are shallow-cloned into the project cache's `git/` directory
+  to read the package name, then stored as `name @ git+<url>`. The lockfile
+  records no commit pin, so git dependencies track the remote's default branch
+  when re-cloned.
+- The requirement is parsed and validated before editing. Re-adding an
+  existing package updates its specifier in place.
+- Non-dry-run ensures `.venv` exists, edits the manifest with `toml_edit`
+  (preserving formatting/comments), re-locks, and syncs the default selection
+  (regular dependencies + `dev`). If locking or syncing fails, the manifest
+  and lockfile are rolled back.
+- On success, package-specific `.gitignore` sections are applied on a
+  best-effort basis unless `--no-gitignore` is set or management is disabled.
+- `--dry-run` is not completely read-only: resolving a `git+` argument may
+  still clone the repository to read its metadata.
 
-Remove matching entries from `dependencies`, legacy `dev-dependencies`, and
-PEP 735 `[dependency-groups]` (matched by normalized name), then re-lock
-and sync. When something is removed, `.venv` is created automatically if
-missing; removing a package that isn't in the manifest is a no-op that
-leaves `.venv` untouched. Packages no longer in the lockfile are uninstalled
-from `.venv`. `--dry-run` shows what would be removed without writing
-anything. `--keep-gitignore` leaves managed `.gitignore` sections for the
-removed package in place.
+### `pyspace remove`
 
-## `pyspace lock [--upgrade] [--check] [--offline]`
-
-Resolve all dependencies against PyPI (honoring markers, `requires-python`,
-and version specifiers) and write `pyspace.lock`. Does not touch `.venv`.
-Resolution covers regular `dependencies`, legacy `[tool.pyspace]
-dev-dependencies`, and every PEP 735 `[dependency-groups]` entry (with
-`include-group` expanded), so the lockfile can serve any `--group`
-selection later. `--upgrade` is accepted for forward compatibility but
-currently has no effect — `lock` always resolves to the newest compatible
-versions. `--check` verifies the existing lockfile is semantically fresh
-and exits non-zero without rewriting it when missing or out of date
-(useful in CI). `--offline` (or `PYSPACE_OFFLINE=1`) uses only cached
-metadata and fails fast when a package is missing from the cache.
-
-## `pyspace sync [--dry-run] [--locked] [--group <name>]... [--no-default-groups] [--offline]`
-
-Install everything pinned in `pyspace.lock` into `.venv`, then uninstall
-anything installed that is no longer selected. `.venv` is created
-automatically if missing (`--dry-run` never creates one). Packages with no
-wheel are built from their sdist via PEP 517 (see
-[how-it-works](how-it-works.md#sdist-builds)); path/git dependencies are
-rebuilt from their source checkout. Already-installed packages are
-skipped. `--dry-run` lists what would be installed. `--locked` verifies
-the lockfile is fresh (re-resolves in memory and compares pins) and fails
-with "run `pyspace lock`" when it isn't — useful in CI.
-
-By default sync installs the transitive closure of `dependencies` plus the
-`dev` group (PEP 735 `[dependency-groups].dev` and legacy
-`[tool.pyspace] dev-dependencies`). `--group <name>` adds another PEP 735
-group (repeatable; `include-group` entries are expanded), and
-`--no-default-groups` omits the default `dev` group. `--offline` (or
-`PYSPACE_OFFLINE=1`) installs only from cached metadata/wheels and fails
-fast with an actionable error if an artifact is missing. On an interactive
-terminal, `sync` shows an overall package progress bar plus per-file
-download bars in one shared display; they are hidden when stderr is not a
-TTY and cleared as each download completes, fails, or retries.
-
-## `pyspace run [--with <pkg>]... [--group <name>]... [--no-default-groups] [command] [args...]`
-
-Run any command with `.venv/bin` (or `.venv\Scripts` on Windows) first on
-`PATH` and `VIRTUAL_ENV` set —
-`.venv` is created automatically if missing. Console scripts installed by
-packages work directly, and the child exit code is propagated. With no
-command, runs `src/main.py` with the project interpreter.
-
-- `--with <pkg>` (repeatable) resolves the extra package(s) — plus selected
-  project dependencies when inside a project — into a cached ephemeral
-  environment under `<cache>/envs/<hash>/.venv`. It never edits
-  `pyproject.toml` or `pyspace.lock`. Bare paths and `git+` URLs are
-  accepted like `pyspace add`. Outside a project,
-  `pyspace run --with <pkg> <command>` works standalone.
-- `--group <name>` / `--no-default-groups` select dependency groups for the
-  project environment (or the project portion of a `--with` ephemeral
-  environment). Without `--with`, passing either flag syncs the selected
-  closure into `.venv` before running; without group flags `run` keeps its
-  existing no-sync behavior.
-- **PEP 723 inline scripts:** when the first argument is a Python file with
-  a `# /// script` block, pyspace parses `requires-python` and
-  `dependencies`, selects a matching interpreter, builds/reuses an isolated
-  cached environment keyed by the script metadata hash, and runs the script
-  with that interpreter. `--with` can add extra packages to the same env.
-  The script's remaining arguments are passed through.
-
-```sh
-pyspace run --with rich python -c "from rich import print; print('[bold]hi[/bold]')"
-pyspace run script.py arg1 arg2
-pyspace run                  # runs src/main.py
-pyspace run python script.py
-pyspace run pytest -x
+```text
+pyspace remove <package> [--dry-run] [--keep-gitignore]
 ```
 
-## `pyspace tool run <pkg> [args...]`
+| Argument / flag | Default | Behavior |
+| --- | --- | --- |
+| `<package>` | Required | Package name matched case/separator-insensitively by normalized name |
+| `--dry-run` | Off | Show matching manifest entries and plan without writing |
+| `--keep-gitignore` | Off | Leave managed `.gitignore` sections for the package in place |
 
-Resolve `<pkg>` (with an optional PEP 508 version specifier, e.g.
-`black==24.10.0`, or a local path) into an isolated cached ephemeral
-environment and execute its console script with the remaining arguments.
-The tool name is matched against the package name, or the single console
-script the package installs when the names differ. Works outside a project
-and never modifies the current project's manifest or lockfile; stdout/stderr
-and the exit code belong to the tool.
+- Removes matching requirement entries from `[project] dependencies`, legacy
+  `[tool.pyspace] dev-dependencies`, and PEP 735 `[dependency-groups]`.
+  Emptied group arrays/tables are cleaned up.
+- If nothing matches, prints `` `<name>` not found in manifest `` and exits
+  `0` without touching `.venv`, the lockfile, or `.gitignore`.
+- Otherwise ensures `.venv` exists, re-locks, and syncs; locks and syncs are
+  rolled back with the manifest if either fails. Packages no longer in the
+  selected lock closure are uninstalled from `.venv`.
+- Unless `--keep-gitignore` is passed, reconciles `.gitignore`, removing
+  orphaned package sections.
 
-## `pyspace tree [--dev] [--group <name>]... [--no-default-groups]`
+### `pyspace lock`
 
-Print the resolved dependency graph from `pyspace.lock` — each locked
-package with its `requires_dist` children, indented by depth. By default
-the roots are `dependencies` plus the default `dev` group. `--group`
-adds another PEP 735 group (repeatable), `--no-default-groups` omits the
-default `dev` group, and `--dev` restricts the roots to dev requirements
-(plus any `--group` additions).
+```text
+pyspace lock [--upgrade] [--check] [--offline]
+```
 
-## `pyspace export [-o <file>] [--dev] [--with-dev] [--group <name>]... [--no-default-groups] [--hashes|--no-hashes]`
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--upgrade` | Off | Accepted for compatibility; **has no effect** — lock always resolves to the newest compatible versions |
+| `--check` | Off | Resolve in memory and verify `pyspace.lock` matches; exit non-zero if missing/stale without rewriting |
+| `--offline` | Off | Use cached metadata and artifacts only; fail fast on cache misses |
 
-Write a `requirements.txt`-compatible pin list to **stdout** by default:
-every locked package reachable from `dependencies` (plus dev/groups with
-the flags) as `name==version`, or `name @ git+...` / `name @ file://...`
-for source dependencies (paths emitted absolute). `-o`/`--output` writes
-to a file instead (relative paths resolve against the project root) and
-prints a confirmation line. `--group <name>` adds a PEP 735 dependency
-group (repeatable) and `--no-default-groups` omits the default `dev`
-group. `--hashes` appends pip-compatible `--hash=sha256:<digest>` lines
-from the files recorded in `pyspace.lock`; output is plain pins by default
-(`--no-hashes` explicitly disables hashes).
+Resolves all manifest requirements: regular `dependencies`, legacy
+`dev-dependencies`, and every PEP 735 `[dependency-groups]` entry (with
+`include-group` expanded). Writes `pyspace.lock` atomically and prints
+`Wrote <path> with N packages`. Does not touch `.venv`.
 
-## `pyspace outdated`
+`--check` compares locks semantically: package order, `requires_dist` order,
+and distribution file order are ignored. Success prints
+`<path> is up to date`; failure prints either `<path> is missing — run
+`pyspace lock`` or `<path> is out of date — run `pyspace lock``.
 
-Compare each locked package against the index and list version upgrades.
-Path/git dependencies are skipped (they have no index version).
+### `pyspace sync`
 
-## `pyspace upgrade [pkg...]`
+```text
+pyspace sync [--dry-run] [--locked] [--group <name>]... [--no-default-groups] [--offline]
+```
 
-Re-resolve to the newest compatible versions and re-lock + sync. With no
-arguments everything floats; with package names only those packages (and
-their transitive dependencies) are upgraded while the rest stay pinned.
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--dry-run` | Off | Print packages that would be installed; do not create `.venv` or update `.gitignore` |
+| `--locked` | Off | Re-resolve in memory and fail if `pyspace.lock` is stale before any writes |
+| `--group <name>` | None | Add a PEP 735 dependency group (repeatable; `include-group` is expanded) |
+| `--no-default-groups` | Off | Omit the implicit `dev` group |
+| `--offline` | Off | Use cached metadata/wheels only; fail fast on cache misses |
 
-## `pyspace activate`
+- Default selection is regular `dependencies` plus the `dev` group (legacy
+  `dev-dependencies` combined with PEP 735 `dev`).
+- Requires `pyspace.lock`; reads it and filters to the selected transitive
+  closure using markers evaluated for the selected interpreter. A manifest
+  requirement missing from the lockfile is an error.
+- Creates `.venv` if missing and recreates it if its interpreter no longer
+  matches the selected interpreter. Index packages already installed at the
+  pinned version are skipped; source packages are rebuilt on every sync.
+- Downloads/builds selected packages, links files into site-packages, and
+  uninstalls installed packages outside the selected closure.
+- On a non-dry run, reconciles managed `.gitignore` entries after the sync.
+- `--dry-run` reports pending packages, treating source packages as always
+  pending and skipping already-installed index packages.
 
-Create `.venv` if missing and print the shell commands that put it on
-`PATH` — evaluate with e.g. `eval "$(pyspace activate)"`. Output uses
-POSIX shell syntax or fish syntax when `$SHELL` contains `fish`.
+### `pyspace run`
 
-## `pyspace shell`
+```text
+pyspace run [--with <package>]... [--group <name>]... [--no-default-groups] [command] [args...]
+```
 
-Create `.venv` if missing and spawn an interactive shell (`$SHELL`) with
-the project `.venv` activated.
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--with <package>` | None | Resolve into a cached ephemeral environment (repeatable; accepts requirements, paths, and `git+` URLs) |
+| `--group <name>` | None | Include a dependency group (repeatable; rejected with PEP 723 scripts) |
+| `--no-default-groups` | Off | Omit the default `dev` group (rejected with PEP 723 scripts) |
+| `command` / `args` | None | Command and trailing arguments; flags are passed through unchanged |
 
-## `pyspace which`
+Three execution modes are selected automatically:
 
-Show which interpreter the project resolves to (and which precedence
-source selected it) plus the `.venv` sync state.
+1. **Project environment** (no `--with` and first argument is not a PEP 723
+   script): runs in `.venv`, creating it if needed. Without a command, runs
+   `src/main.py` with the venv's Python and errors if that file is absent.
+   With `--group` or `--no-default-groups`, syncs the selected closure into
+   `.venv` before running; without group flags it does not re-sync.
+   `pyspace run python script.py` runs an ordinary Python file; an existing
+   `.py` argument without PEP 723 metadata is **not** automatically wrapped as
+   `python <file>`.
+2. **PEP 723 script**: if the first argument is an existing `.py` file
+   containing a `# /// script` metadata block, pyspace parses
+   `requires-python` and `dependencies`, selects a compatible interpreter,
+   builds/reuses a cached ephemeral environment, and runs the file with that
+   environment's Python. Extra arguments are forwarded. `--with` can add
+   packages. `--group`/`--no-default-groups` are rejected in this mode.
+3. **Ephemeral `--with` environment**: resolves the extra package(s) plus,
+   inside a project, the project's selected dependencies into
+   `<cache>/envs/<hash>/.venv`. It never edits `pyproject.toml` or
+   `pyspace.lock`. Works outside a project; with no command it only runs
+   `src/main.py` when a project is present.
 
-## `pyspace completions <bash|zsh|fish|powershell|elvish>`
+The child process receives `PATH` with the environment's bin directory first,
+`VIRTUAL_ENV` set to the environment root, and `PYTHONNOUSERSITE=1`. Exit
+status comes from the child; if the executable cannot be spawned, the error
+names the command and exit status is non-zero. A command not found by the
+child reports `command `<x>` not found on PATH or in .venv/bin`.
 
-Print a shell completion script to stdout, e.g.
-`pyspace completions bash > ~/.local/share/bash-completion/completions/pyspace`.
+### `pyspace tool run`
 
-## `pyspace info <package>`
+```text
+pyspace tool run <package> [args...]
+```
 
-Show metadata from PyPI: version count, up to 10 newest releases with file
-and wheel counts, up to 5 latest-version files with `requires-python`
-values, and `Requires-Dist` for the latest version. `--index-url <url>`
-overrides the index (the `PYPI_INDEX_URL` env var is also honored by all
-index access).
+| Argument | Behavior |
+| --- | --- |
+| `<package>` | Package requirement (PEP 508, e.g. `black==24.10.0`), local project path, or `git+` URL |
+| `args...` | Passed unchanged to the tool |
 
-## `pyspace cache clean | status | dir | prune`
+Creates/reuses a cached ephemeral environment (using the project's interpreter,
+index, and cache settings when inside a project, otherwise global defaults),
+then locates the executable in the venv's bin directory: the package name (or
+underscore variant), else the sole non-virtualenv executable. Zero candidates
+or multiple ambiguous candidates are errors. The tool's stdout/stderr and exit
+code are the command's own; it never modifies the project manifest or lockfile.
 
-Manage the global cache at `~/.cache/pyspace` (`$XDG_CACHE_HOME/pyspace`
-when set, or `PYSPACE_CACHE_DIR` when exported). A project's
-`[tool.pyspace] cache-dir` overrides the cache used by project operations
-but is not inspected by these subcommands:
+## Environments and Python
 
-- `status` — top-level wheel and metadata JSON entry counts plus their
-  top-level sizes (content inside wheel subdirectories, build envs, and git
-  clones are not counted)
-- `clean` — delete the whole cache (wheels, metadata, build envs, git clones)
-- `dir` — print the resolved cache directory path
-- `prune` — remove stale entries from `envs/`, `build/`, `wheels/`,
-  `metadata/`, and `git/` that have not been touched within the age window
-  (default 30 days; override with `PYSPACE_CACHE_PRUNE_AGE_SECS`). Active
-  project `.venv`s are never touched, and cached wheels hardlinked or
-  reflinked into a venv remain usable after pruning; reused ephemeral envs
-  and build envs refresh their marker mtimes so they stay fresh.
+### `pyspace venv`
 
-`clean` and `prune` refuse unsafe cache roots (for example `/`, `$HOME`,
-`/tmp`, or ancestors of the current directory/XDG directories). Cached index
-metadata is scoped to the configured index URL so switching indexes never
-reuses another index's responses.
+```text
+pyspace venv [--python <spec>] [--clear]
+```
 
-Index metadata is cached with `ETag` / `Last-Modified` conditional
-revalidation (5-minute TTL), wheels are stored content-addressed by sha256
-and linked into `.venv` via reflink/hardlink with copy fallback. Network
-tuning: `PYSPACE_HTTP_TIMEOUT_SECS`, `PYSPACE_HTTP_RETRIES`,
-`PYSPACE_HTTP_RETRY_BASE_MS`, `PYSPACE_HTTP_CONCURRENCY`. With
-`PYSPACE_OFFLINE=1` cached artifacts are used offline and missing ones fail
-fast with an actionable error.
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--python <spec>` | `[tool.pyspace] python`, else normal selection | Interpreter path or version spec used to create the venv |
+| `--clear` | Off | Delete and recreate an existing `.venv` |
 
-## `pyspace self update [--check] [--channel <stable|rc>] [--target <triple>] [--force] [--offline] [--dry-run]`
+Creates `.venv` with `python -m venv --without-pip` for normal pyspace use.
+Fails if `.venv` already exists without `--clear`. The interpreter is resolved
+before deleting anything, so an invalid spec does not destroy a working venv.
+Afterwards ensures the managed `.gitignore` block when management applies to an
+existing `.gitignore` or a git repo with `create_if_missing`. Prints the venv
+path, interpreter, and venv Python path.
 
-Check for, verify, and apply a pyspace release from
-[GitHub Releases](https://github.com/amitachengode/Py-Space/releases).
-`pyspace update` is a top-level alias for `pyspace self update`.
+### `pyspace activate` / `pyspace shell` / `pyspace which`
 
-- `--check` — print the current and latest versions and exit without
-  downloading the archive or modifying the binary.
-- `--channel <stable|rc>` — select `stable` (default, excludes pre-releases)
-  or `rc` (includes SemVer pre-releases).
-- `--target <triple>` — override host OS/architecture detection for
-  inspection or tests; accepted only with `--check` or `--dry-run` (applying
-  an update with `--target` is rejected so a mismatched platform asset
-  cannot overwrite the running binary). Supported targets are
-  `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
-  `x86_64-apple-darwin`, `aarch64-apple-darwin`, and
-  `x86_64-pc-windows-msvc`; release assets are named
-  `pyspace-<target>.tar.gz` on Unix and `pyspace-<target>.zip` on Windows.
-- `--force` — bypass managed-install protection, or re-apply the current
-  version when the latest release matches it.
-- `--offline` — do not touch the network; report cached release metadata if
-  available (applying an update still requires network access to download
-  the archive).
-- `--dry-run` — resolve the target, release metadata, asset URLs, archive
-  checksum, and replacement plan without downloading or modifying binaries.
+| Command | Behavior |
+| --- | --- |
+| `activate` | Ensure `.venv`, then print shell exports (`VIRTUAL_ENV`, `PATH`, `PYTHONNOUSERSITE=1`) on stdout plus `# usage: eval "$(pyspace activate)"`. Uses fish syntax when `$SHELL` contains `fish`, POSIX quoting otherwise. Diagnostics go to stderr so `eval` stays clean. |
+| `shell` | Ensure `.venv`, then spawn `$SHELL` (fallback `/bin/sh`) with the venv environment; propagate its exit status. |
+| `which` | Print the selected interpreter (path, version, implementation), the precedence reason, and `.venv` status: `in sync`, `MISMATCH, will be recreated on next sync/run`, `unreadable`, or `none yet`. |
 
-The command queries the GitHub Releases API (owner/repo constants in
-`src/self_update.rs`), caches the response body plus ETag and last-checked
-timestamp under `<cache>/self-update/` with a short TTL, and compares
-SemVer versions against the running binary's package version. Optional
-`GITHUB_TOKEN` or `GH_TOKEN` credentials authenticate API requests;
-`PYSPACE_UPDATE_API_URL` overrides the API endpoint for tests and
-`PYSPACE_UPDATE_TTL_SECS` overrides the cache TTL.
+### `pyspace python`
 
-Before applying an update, `pyspace` downloads the checksum metadata
-(`SHA256SUMS`, or `<asset>.sha256`) first and then the platform archive into
-a temporary staging directory under the cache directory, and verifies the
-archive's SHA-256 digest before extracting anything. API responses, error
-bodies, checksum metadata, and archives are size-bounded to avoid unbounded
-memory/disk use from a hostile or broken endpoint (archives up to 512 MiB,
-checksum metadata up to 1 MiB). A mismatch, missing asset, or missing
-checksum deletes the staging artifacts and exits non-zero without touching
-the installed binary.
+```text
+pyspace python
+pyspace python install <spec>
+pyspace python use <spec>
+pyspace python uninstall <spec>
+```
 
-Managed installs detected from the canonical current executable path —
-Homebrew (`/opt/homebrew/...`, `/usr/local/Cellar/...`,
-`/opt/homebrew/Cellar/...`, and symlinks resolving into `Cellar`/`opt`),
-Cargo (`~/.cargo/bin`), Scoop, winget, and non-writable system paths such
-as `/usr/bin` or `/usr/local/bin` — are refused without `--force`; the
-recommended package-manager upgrade command is printed and the command
-exits non-zero without touching files. Homebrew prints
-`brew upgrade pyspace`, and Cargo prints
-`cargo install --locked --path . --force`. If the directory containing the
-binary is read-only and cannot be replaced, the update fails cleanly with
-the parent path and a permission hint before downloading anything; this
-preflight checks both mode bits and an actual create/remove probe to catch
-ownership, ACL, and read-only filesystem restrictions.
+| Subcommand | Behavior |
+| --- | --- |
+| *(none)* | List discovered Python 3 interpreters (`version`, implementation, path) and the selected interpreter. Discovery scans `PATH` (`python3`, `python`, `python3.x`), `~/.pyenv/versions/*`, `~/.local/share/uv/python/*`, and the pyspace-managed directory. |
+| `install <spec>` | Download the newest matching standalone CPython build from python-build-standalone into `$XDG_DATA_HOME/pyspace/python` (default `~/.local/share/pyspace/python`). `spec` is `3`, `3.12`, or `3.12.1`. Reinstalling a present version is a no-op. Supported on Linux `x86_64`/`aarch64` and macOS `x86_64`/`arm64`; Windows is unsupported. |
+| `use <spec>` | Verify a discovered interpreter matches `spec`, then write its `major.minor` to `.python-version` in the project root (or current directory outside a project). Warns when an existing `.venv` uses a different interpreter; the next sync/run recreates it. Errors with an install hint if none matches. |
+| `uninstall <spec>` | Remove pyspace-managed installs matching `spec`. Refuses non-managed interpreters. Warns if the current project's `.venv` links into a removed install and must be recreated with `pyspace venv --clear`. |
 
-On Unix the verified binary is extracted into a temporary file beside the
-target executable, chmodded to `0755`, and atomically swapped into place
-with `rename`. On macOS the staged binary also has its
-`com.apple.quarantine` extended attribute cleared best-effort before the
-swap, and if the updated binary cannot execute afterwards (for example
-because Gatekeeper blocked it) a clear warning with `xattr -d
-com.apple.quarantine` guidance is printed. On Windows the new binary is
-staged as `pyspace.exe.new` beside the target; the running binary is
-renamed to `pyspace.exe.old` when permitted, or a short-lived detached
-helper waits for the parent PID and finishes the swap. Stale `*.old`
-sidecar binaries are pruned after normal startup (not during self-update).
+Selection precedence used by project commands:
 
-Exit code `0` means up to date, check succeeded, dry-run succeeded, or the
-update was applied; network/API errors, missing assets/checksums, checksum
-mismatches, swap failures, offline updates requiring downloads, and blocked
-managed installs exit non-zero.
+1. Explicit spec (`--python` where supported, or `[tool.pyspace] python`)
+2. `PYSPACE_PYTHON` (path or spec)
+3. `.python-version`
+4. Highest-versioned CPython, then highest-versioned interpreter
 
-## `pyspace gitignore sync | status | apply [--dry-run]`
+### `pyspace completions`
 
-Manage the package-specific rules written into the managed `.gitignore`
-block. Rules are fetched from the remote registry
-(`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`),
-whose root `manifest.json` declares the `gitignore` namespace file paths
-(legacy `gitignore/packages.toml` + `gitignore/aliases.json` are used if
-the manifest is absent or invalid). The registry is cached under
-`$XDG_CACHE_HOME/pyspace/registry/gitignore`
-(`~/.cache/pyspace/registry/gitignore` by default); no package rules are
-compiled into the binary.
+```text
+pyspace completions <shell>
+```
 
-- `sync` — force-refresh the registry cache (honors ETag; prints the
-  resolved source, package/alias counts, and cache location)
-- `status` — show cache freshness, registry source, and the managed
-  package sections in the current project
-- `apply` — re-scan manifest dependencies and add/remove managed package
-  sections; `--dry-run` prints the planned changes without writing
+Prints a clap completion script for `bash`, `zsh`, `fish`, `powershell`, or
+`elvish` to stdout.
 
-Environment: `PYSPACE_REGISTRY_URL` overrides the registry base (HTTPS
-only, except localhost for tests), `PYSPACE_REGISTRY_TTL_SECS` overrides
-the 24-hour cache TTL, `PYSPACE_OFFLINE` disables network fetches (cached
-rules are used; a warning is printed when stale/missing), and
-`PYSPACE_NO_GITIGNORE` disables management, registry fetches, and warnings
-entirely. During `add`/`sync`, registry failures never fail the command:
-pyspace warns concisely and continues without per-package rules.
+## Inspection and export
 
-## `pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]`
+### `pyspace tree`
 
-Build the project's distributables with its PEP 517 build backend into
-`dist/` (both sdist and wheel by default; the flags restrict to one).
-Build requirements from `[build-system] requires` are resolved and
-installed into an isolated cached env — the same machinery used for sdist
-installs. The wheel is built directly from the source tree (like
-`pip wheel .`), not via the sdist. `--python` overrides the interpreter
-used to run the backend.
+```text
+pyspace tree [--dev] [--group <name>]... [--no-default-groups]
+```
+
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--dev` | Off | Restrict roots to dev requirements (legacy `dev-dependencies` + PEP 735 `dev`), plus any `--group` additions |
+| `--group <name>` | None | Add a PEP 735 group as a root (repeatable) |
+| `--no-default-groups` | Off | Omit the default `dev` group from non-`--dev` roots |
+
+Requires `pyspace.lock`. Prints each selected root and its `requires_dist`
+children using `├──`/`└──` connectors. Repeated nodes are printed once and
+marked `(*)`; markers are evaluated for the selected interpreter (fallback
+neutral Python 3.12 when no interpreter is available).
+
+### `pyspace export`
+
+```text
+pyspace export [-o <file>] [--dev] [--with-dev] [--group <name>]... [--no-default-groups] [--hashes|--no-hashes]
+```
+
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `-o`, `--output <file>` | stdout | Write to a file instead; relative paths resolve against the project root and a confirmation line is printed |
+| `--dev` | Off | Export only dev requirements (plus any `--group` additions) |
+| `--with-dev` | Off | Add dev requirements alongside regular dependencies unless `--no-default-groups` is set |
+| `--group <name>` | None | Add a PEP 735 group (repeatable) |
+| `--no-default-groups` | Off | Omit the default `dev` group (only affects default/`--with-dev` inclusion) |
+| `--hashes` / `--no-hashes` | No hashes | Append deduplicated sorted `--hash=sha256:<digest>` lines from lockfile files |
+
+Output starts with `# Generated by pyspace — do not edit by hand`. By default
+only regular dependencies and their transitive closure are exported (unlike
+`sync`, **dev is not included by default**). Index packages render as
+`name==version`; path dependencies as `name @ file://<absolute-path>`; git
+dependencies as `name @ git+<url>`. Requires `pyspace.lock`.
+
+### `pyspace outdated`
+
+Compares each locked index package with the newest version on the configured
+index and prints `name  old -> new` lines plus a summary (`all N index
+packages up to date` or `N of M index packages outdated`). Path/git source
+packages are skipped. Requires `pyspace.lock`.
+
+### `pyspace upgrade`
+
+```text
+pyspace upgrade [package...]
+```
+
+- With no arguments: re-resolves everything (`lock`) and syncs the default
+  selection.
+- With names: requires `pyspace.lock`; each named package must already be in
+  the lockfile. The named packages and their marker-active transitive closure
+  float to the newest compatible versions while every other package stays
+  pinned at its locked version; then syncs.
+- Does not edit version specifiers in `pyproject.toml`; it selects newer
+  versions within the manifest constraints and writes `pyspace.lock`.
+
+### `pyspace info`
+
+```text
+pyspace info <package> [--index-url <url>]
+```
+
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--index-url <url>` | PyPI, or `PYPI_INDEX_URL` | Package index to query |
+
+Works outside a project. Prints package name, version count, up to 10 newest
+releases with file and wheel counts (plus `... and N more`), the latest
+version and up to 5 files with `requires-python`, and `Requires-Dist` entries
+for the latest version when available. Cached metadata lives under the global
+cache's `metadata/` directory (honors `PYSPACE_CACHE_DIR`, not a project
+`cache-dir`).
+
+## Build and publish
+
+### `pyspace build`
+
+```text
+pyspace build [--sdist] [--wheel] [--out-dir <dir>] [--python <spec>]
+```
+
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--sdist` | Both unless `--wheel` only | Build only the source distribution |
+| `--wheel` | Both unless `--sdist` only | Build only the wheel |
+| `--out-dir <dir>` | `dist/` in the project root | Destination directory |
+| `--python <spec>` | `[tool.pyspace] python`, else normal selection | Interpreter used to run the PEP 517 backend (and to create `.venv` for `--binary`) |
+
+Reads `[build-system]` from `pyproject.toml` (legacy setuptools backend when
+absent), resolves build requirements into an isolated cached build env under
+the project cache's `build/` directory, and calls `build_sdist` and/or
+`build_wheel` against the source tree. The wheel is built directly from the
+source tree, not from the generated sdist. Output names are validated as plain
+`.whl`/`.tar.gz` basenames before moving into the output directory. Prints
+each artifact path and SHA-256.
 
 ### `pyspace build --binary`
 
-Build a standalone executable for the project with PyInstaller or Nuitka
-instead of sdist/wheel:
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--binary` | Off | Build a standalone executable instead of sdist/wheel |
+| `--entry <path>`, `--entry-point <path>` | `src/main.py` | Entry script relative to the project root |
+| `--backend <pyinstaller\|nuitka>` | `pyinstaller` | Bundler backend |
+| `--mode <onedir\|onefile>` | `onedir` | PyInstaller `--onedir`/`--onefile`; Nuitka `--standalone`/`--onefile` |
+| `--auto-install` / `--no-auto-install` | Auto-install on | Install the selected bundler into `.venv` when missing; `--no-auto-install` fails with a hint |
+| `--output <dir>` | `dist/binaries` | Artifact output directory, relative to the project root |
+| `--archive` | Off | Emit `<name>-<version>.tar.gz` (Unix) or `.zip` (Windows) containing the executable/onedir folder |
+| `--checksum` | Off | Write `SHA256SUMS` in the output directory covering the archive, or the built executable (including the executable inside an onedir folder) when no archive is requested |
+| `--clean` | Off | Remove previous pyspace binary output before building, with safety checks |
+| `--dry-run` | Off | Print the resolved plan and installer/bundler commands without creating a venv or running anything |
 
-```sh
-pyspace build --binary
-pyspace build --binary --entry src/cli.py --mode onefile --archive --checksum
-pyspace build --binary --backend nuitka --output release/bin
-pyspace build --binary --dry-run
+- Binary-only options (`--entry`, `--backend`, `--mode`, `--output`,
+  `--archive`, `--checksum`, `--clean`, `--dry-run`, `--auto-install`,
+  `--no-auto-install`) require `--binary`; `--binary` cannot be combined with
+  `--sdist`, `--wheel`, or `--out-dir`.
+- Naming uses standard `[project] name` and `version` only (no extra config
+  table). The base is `<normalized-project>-<version>`; if version is missing
+  pyspace warns and uses `<directory-name>-0.0.0`. Executables get `.exe` on
+  Windows.
+- Creates `.venv` using the selected interpreter if absent. When installing a
+  bundler, prefers `uv pip install --python <venv-python>` if `uv` is on
+  `PATH`, otherwise `<venv-python> -m pip install`; a venv without pip is
+  bootstrapped with `<venv-python> -m ensurepip --upgrade`.
+- Nuitka requires a reachable C compiler: `CC` (if set, must resolve to an
+  executable compiler; quoted paths/arguments supported), else `cc`, `gcc`,
+  `clang` on Unix or `cl`, `gcc`, `clang`, `cc` on Windows. Nuitka on Linux
+  also requires `patchelf` on `PATH`.
+- Output is safety-checked: output cannot be the project root or its
+  ancestor, traverse a symlink under the project, be home/temp roots or their
+  ancestors, or lie in protected system trees (unless inside the project or a
+  temp directory). `--clean` additionally requires non-empty output to carry
+  the `.pyspace-binary-output` marker and contain only recognized pyspace
+  outputs; it refuses symlinks, project control/source directories, and
+  unrelated entries.
+
+### `pyspace publish`
+
+```text
+pyspace publish [--repository <url>] [--dry-run]
 ```
 
-Options:
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--repository <url>` | `https://upload.pypi.org/legacy/` | Legacy upload API endpoint |
+| `--dry-run` | Off | Print the upload plan without resolving credentials or making network requests |
 
-- `--entry <path>` / `--entry-point <path>` — entry script, default
-  `src/main.py` (resolved relative to the project root).
-- `--backend <pyinstaller|nuitka>` — bundler, default `pyinstaller`.
-- `--mode <onedir|onefile>` — PyInstaller mode (Nuitka uses standalone /
-  onefile), default `onedir`.
-- `--auto-install` / `--no-auto-install` — auto-install the bundler into
-  `.venv` when missing (default on); `--no-auto-install` fails immediately
-  with an install hint instead.
-- `--output <path>` — output directory, default `dist/binaries` (relative
-  to the project root). It must not traverse a symlink under the project,
-  be the project root or its ancestor, be a home/temp root or their
-  ancestor, or lie in a protected system tree (unless inside the project
-  or temp directory).
-- `--archive` — emit `<name>-<version>.tar.gz` on Unix or `.zip` on
-  Windows containing the built executable or onedir folder.
-- `--checksum` — write `SHA256SUMS` for the archive (or executable when no
-  archive was requested) in the output directory.
-- `--clean` — remove the previous pyspace binary output before building.
-  Refuses unsafe targets (the project root or its ancestors, home/temp/
-  system roots and protected system trees, project control/source
-  directories, symlinks, and directories without the pyspace output marker
-  or containing unrelated files).
-- `--dry-run` — print the resolved entry point, artifact name, installer
-  command (if the bundler is missing), and bundler command without
-  creating a venv or running anything.
+Collects `.whl`, `.tar.gz`, and `.zip` files from `dist/` in sorted filename
+order, verifies each artifact's embedded metadata (`Name`/`Version`) matches
+its filename, and uploads sequentially as `multipart/form-data` to the legacy
+upload API. Requires an HTTPS endpoint without embedded credentials; plain
+HTTP is accepted only for loopback hosts (for example `http://localhost`).
+`--dry-run` prints each file, package/version, file type, Python tag, and
+truncated SHA-256. Real uploads require credentials; see
+[Global config and credentials](project-files.md#global-config-and-credentials)
+for the precedence and `[[index]]` matching rules. HTTP 401/403 errors mention
+the URL, credentials path, and `PYPI_TOKEN`.
 
-Binary-only options require `--binary`, and `--binary` cannot be combined
-with `--sdist`, `--wheel`, or `--out-dir`. Naming uses standard `[project]`
-metadata only — no `[tool.pyspace.binary]` section is needed. The base name
-is `<normalized-project>-<version>` (PEP 503 normalization, lowercase with
-`-`; unsafe filename characters are replaced with `-`); if `version` is
-missing it falls back to `<directory-name>-0.0.0` with a warning. On
-Windows the executable gets an `.exe` suffix.
+## Cache and hygiene
 
-The project `.venv` is created if absent (with pip when `uv` is unavailable,
-or with `--without-pip` plus a `python -m ensurepip --upgrade` bootstrap
-when an existing venv lacks pip). If the selected bundler is not installed,
-pyspace installs it into `.venv` with `uv pip install --python <venv-python>`
-when `uv` is on `PATH`, otherwise with `<venv-python> -m pip install` (for
-example `.venv/bin/python` on Unix or `.venv\Scripts\python.exe` on Windows);
-a clear error is reported if installation fails or the bundler is still
-missing. For `nuitka`, pyspace first checks for a reachable C compiler (`CC`,
-then `cc`/`gcc`/`clang` on Unix or `cl`/`gcc`/`clang`/`cc` on Windows) and
-prints platform setup guidance when none is found; an explicit `CC` that
-does not resolve to an executable compiler is an error. Nuitka on Linux also
-requires `patchelf` on `PATH` (Nuitka reports a clear `FATAL` message if it
-is missing). Bundler output is streamed to the terminal, and bundler
-failures are returned as typed errors. Paths passed to PyInstaller include
-`--name`, `--onedir`/`--onefile`, `--distpath`, `--workpath`, `--specpath`,
-and `--noconfirm`; Nuitka receives `--standalone`/`--onefile`,
-`--output-dir=<dir>`, `--output-filename=<name>`,
-`--assume-yes-for-downloads`, and `--remove-output`. Stale artifacts from a
-previous run are not treated as fresh output, and a Nuitka normalization
-step refuses to recursively replace an existing directory unless it looks
-like a previous binary output (or `--clean` was used).
+### `pyspace cache`
 
-## `pyspace publish [--repository <url>] [--dry-run]`
-
-Upload `dist/` artifacts (`.whl`, `.tar.gz`, `.zip`) to a package index
-via the legacy upload API. `--repository` defaults to PyPI
-(`https://upload.pypi.org/legacy/`); for TestPyPI use
-`https://test.pypi.org/legacy/`.
-
-Credentials are resolved for the target repository/index, first match wins:
-
-1. A matching `[[index]]` entry in `~/.config/pyspace/credentials.toml`
-   (longest normalized URL path prefix wins on a path/query boundary;
-   scoped to the index/repository URL)
-2. `PYPI_TOKEN` (sent as `__token__:<token>`)
-3. `PYPI_USERNAME` + `PYPI_PASSWORD`
-4. Legacy global `token = "..."` or `username`/`password` keys in
-   `~/.config/pyspace/credentials.toml`
-
-```toml
-[[index]]
-url = "https://upload.pypi.org/legacy"
-token = "pypi-..."
-
-[[index]]
-url = "https://private.example/simple"
-username = "alice"
-password = "secret"
+```text
+pyspace cache clean | status | dir | prune
 ```
 
-Package index access (`lock`, `sync`, `add`, `outdated`, `info`, …) uses the
-same scoped credentials for requests under the index URL (and for file
-downloads on the same origin). Global/env credentials are never sent to
-unrelated file hosts. Authentication failures (HTTP 401/403) report the URL
-and point at `credentials.toml` / `PYPI_TOKEN`.
+| Subcommand | Behavior |
+| --- | --- |
+| `status` | Print resolved cache root, top-level wheel entry count, top-level metadata JSON + wheel count, and top-level bytes (contents inside wheel subdirectories, build envs, git clones, and ephemeral envs are not counted) |
+| `dir` | Print the resolved cache directory path |
+| `clean` | Delete the entire cache root and print freed bytes (approximate) |
+| `prune` | Remove stale entries from `envs/`, `build/`, `wheels/`, `metadata/`, and `git/` older than the age window (default 30 days, `PYSPACE_CACHE_PRUNE_AGE_SECS` override); print removed count and freed bytes |
 
-`--dry-run` prints the upload plan (files, types, sha256) without
-credentials or network access. Use an `https://` endpoint for real uploads —
-basic-auth credentials should never be sent over plain HTTP, and plain
-`http://localhost` testing endpoints reject any embedded URL credentials.
+Cache root resolution for these commands is `PYSPACE_CACHE_DIR` (non-empty,
+used as-is) → `$XDG_CACHE_HOME/pyspace` → `$HOME/.cache/pyspace` →
+`./pyspace`. Project `[tool.pyspace] cache-dir` is **not** consulted by these
+subcommands.
+
+`clean` and `prune` refuse unsafe roots (for example `/`, `$HOME`, XDG roots,
+temp directory, cwd, and ancestors of any of those). `prune` treats recently
+reused ephemeral envs and build envs as fresh via refreshed markers; hardlinked
+or reflinked files already installed into a project `.venv` remain usable
+after the cache copy is pruned.
+
+### `pyspace gitignore`
+
+```text
+pyspace gitignore sync
+pyspace gitignore status
+pyspace gitignore apply [--dry-run]
+```
+
+| Subcommand | Behavior |
+| --- | --- |
+| `sync` | Force-refresh the remote gitignore registry cache. Prints whether sync completed, source, cache path, ETag/fetched timestamp when present, and package/alias counts |
+| `status` | Print registry cache details (cache path, source, freshness, ETag, fetched timestamp, counts, offline/disabled flags) and, inside a project, managed package sections |
+| `apply` | Re-scan manifest dependencies and add/update managed package sections while removing orphaned sections. `--dry-run` prints `source`, planned additions, and planned removals without writing |
+
+Registry base defaults to
+`https://raw.githubusercontent.com/amitachengode/pyspace-registry/main`;
+`manifest.json` supplies namespace paths (falling back to legacy
+`gitignore/packages.toml` + `gitignore/aliases.json`). Cache resolution is
+`$XDG_CACHE_HOME/pyspace/registry/gitignore` →
+`%LOCALAPPDATA%/pyspace/cache/registry/gitignore` →
+`$HOME/.cache/pyspace/registry/gitignore` →
+`.cache/pyspace/registry/gitignore`; it ignores `PYSPACE_CACHE_DIR` and
+project `cache-dir`. A TTL cache hit prints `cache (fresh)`; offline with a
+cache uses cached rules; missing cache/offline yields an empty ruleset.
+
+`apply` prints an explanatory message and exits `0` when management is
+disabled or when no `.gitignore` should be created (not a git repo or
+`create_if_missing = false`). `add`/`sync`/`remove` reconciliation never fails
+the underlying command because the registry is unreachable; they warn briefly
+and continue.
+
+## Self-update
+
+### `pyspace self update`
+
+```text
+pyspace self update [--check] [--channel <stable|rc>] [--target <triple>] [--force] [--offline] [--dry-run]
+```
+
+`pyspace update` is a top-level alias with the same flags.
+
+| Flag | Default | Behavior |
+| --- | --- | --- |
+| `--check` | Off | Print current/latest/channel/target status and whether an update is available; do not download or modify binaries |
+| `--channel <stable\|rc>` | `stable` | `stable` excludes GitHub pre-releases/drafts; `rc` includes pre-releases (still excludes drafts) |
+| `--target <triple>` | Host triple | Override platform target; accepted only with `--check` or `--dry-run` |
+| `--force` | Off | Bypass managed-install refusal, or re-apply when latest equals current |
+| `--offline` | Off | Use cached release metadata only; errors if metadata is missing or an update download is required |
+| `--dry-run` | Off | Resolve target, release, asset URLs, checksum plan, and replacement plan without downloading/modifying binaries |
+
+Supported targets and release assets:
+
+| Target | Asset |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | `pyspace-x86_64-unknown-linux-gnu.tar.gz` |
+| `aarch64-unknown-linux-gnu` | `pyspace-aarch64-unknown-linux-gnu.tar.gz` |
+| `x86_64-apple-darwin` | `pyspace-x86_64-apple-darwin.tar.gz` |
+| `aarch64-apple-darwin` | `pyspace-aarch64-apple-darwin.tar.gz` |
+| `x86_64-pc-windows-msvc` | `pyspace-x86_64-pc-windows-msvc.zip` |
+
+Checksum metadata must be `SHA256SUMS` or `<asset>.sha256` in the same
+release. The archive is verified before extraction; staging artifacts are
+removed on mismatch or failure.
+
+- Refuses managed installs detected from the canonical executable path:
+  Homebrew (`Cellar`/`opt`/`homebrew`/`linuxbrew`), Cargo (`~/.cargo/bin`),
+  Scoop, winget, and system paths (`/usr/bin`, `/usr/local/bin`, `/bin`,
+  `Program Files`, `Windows`, etc.). The error names the manager and upgrade
+  command (`brew upgrade pyspace`, `cargo install --locked --path . --force`,
+  `scoop update pyspace`, `winget upgrade pyspace`, or system package manager)
+  unless `--force` is passed.
+- Before fetching, checks the executable's parent directory is writable using
+  mode bits plus a create/remove probe; a read-only directory fails with a
+  path/permission hint.
+- On Unix, extracts to a temp file beside the target, marks it executable, and
+  atomically renames over the target. On macOS clears `com.apple.quarantine`
+  best-effort and probes the new binary, printing `xattr` guidance if
+  Gatekeeper blocks it. On Windows stages `pyspace.exe.new`, renames the
+  running binary to `.old` when possible, or spawns a detached PowerShell swap
+  helper that waits for the exiting process; stale `.old` sidecars are pruned
+  on normal startup.
+- Metadata is cached under `<cache root>/self-update/` with a short TTL
+  (`PYSPACE_UPDATE_TTL_SECS`, default 300 seconds).
+- Exit status `0` for up-to-date, successful check, successful dry-run, or an
+  applied update; non-zero for network/API errors, missing asset/checksum,
+  checksum mismatch, swap failure, blocked managed install, or offline update
+  requiring a download.
+
+## Environment variables
+
+| Variable | Default | Used by / behavior |
+| --- | --- | --- |
+| `PYSPACE_CACHE_DIR` | Unset | Overrides the global cache root and project cache root when non-empty. Top-level `pyspace cache` uses it; project operations prefer it over `[tool.pyspace] cache-dir`. The gitignore registry cache has its own path rules and ignores it. |
+| `PYSPACE_OFFLINE` | Off | Truthy values (`1`, `true`, `yes`, `on`, case-insensitive) enable offline mode for package-index/cache operations (metadata, wheels, git clones), the gitignore registry, and self-update. CLI `--offline` also enables it for `lock`, `sync`, and `self update`/`update`. |
+| `PYSPACE_NO_GITIGNORE` | Off | Truthy values disable all `.gitignore` management, registry fetches, and warnings. |
+| `PYSPACE_PYTHON` | Unset | Interpreter path or version spec, used after an explicit `--python`/`[tool.pyspace] python` and before `.python-version`. |
+| `PYPI_INDEX_URL` | `https://pypi.org/simple` | Overrides `[tool.pyspace] index-url`; also used by commands that take no project manifest (`info` unless `--index-url` is passed). |
+| `PYPI_TOKEN` | Unset | Credential fallback after matching `[[index]]` entries; sent as username `__token__`. |
+| `PYPI_USERNAME` | Unset | Used with `PYPI_PASSWORD` when no token or matching index entry applies. |
+| `PYPI_PASSWORD` | Unset | Password paired with `PYPI_USERNAME`. |
+| `PYSPACE_REGISTRY_URL` | `https://raw.githubusercontent.com/amitachengode/pyspace-registry/main` | Registry base URL. Must be HTTPS without embedded credentials; plain HTTP is allowed only for loopback hosts, otherwise the default is used. |
+| `PYSPACE_REGISTRY_TTL_SECS` | `86400` (24 hours) | Gitignore registry cache freshness TTL. |
+| `PYSPACE_HTTP_TIMEOUT_SECS` | `30` | Package index HTTP request timeout. |
+| `PYSPACE_HTTP_RETRIES` | `2` | Retry count for transient 5xx/408/429/timeout/network errors. |
+| `PYSPACE_HTTP_RETRY_BASE_MS` | `200` | Base backoff in milliseconds for retries. |
+| `PYSPACE_HTTP_CONCURRENCY` | `8` | Bounded concurrency for metadata prefetches and downloads. |
+| `PYSPACE_CACHE_PRUNE_AGE_SECS` | `2592000` (30 days) | Age threshold for `pyspace cache prune`. |
+| `PYSPACE_UPDATE_API_URL` | GitHub Releases API for `amitachengode/Py-Space` | Overrides the self-update releases endpoint. |
+| `PYSPACE_UPDATE_TTL_SECS` | `300` | Self-update metadata cache TTL. |
+| `GITHUB_TOKEN` / `GH_TOKEN` | Unset | Bearer token for GitHub Releases API requests (`GITHUB_TOKEN` checked first). |
+| `RUST_LOG` | Unset | Logging filter (for example `RUST_LOG=debug`). |
+| `SHELL` | Platform shell | `activate` chooses fish syntax if it contains `fish`; `shell` spawns it, falling back to `/bin/sh`. |
+| `CC` | Unset | Nuitka C compiler override; must resolve to an executable compiler, quoted arguments supported. |
+| `XDG_CACHE_HOME` | `$HOME/.cache` (fallback `.`) | Base for the global cache and gitignore registry cache. |
+| `XDG_CONFIG_HOME` | `$HOME/.config` (fallback `.`) | Base for `config.toml` and `credentials.toml`. |
+| `XDG_DATA_HOME` | `$HOME/.local/share` (fallback `./.local/share`) | Base for pyspace-managed Python installs. |
+| `HOME`, `USERPROFILE` | — | Home directory fallbacks when XDG variables are unset. |
+| `LOCALAPPDATA` | — | Windows fallback for the gitignore registry cache when `XDG_CACHE_HOME` is unset. |
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Command succeeded, including up-to-date checks, dry-runs, and no-op removals |
+| `1` | Runtime/command error (I/O, network, resolution, lock conflict, build failure, publish failure, update failure, etc.) |
+| `2` | Invalid CLI arguments or usage (clap-generated error) |
+| Child status | `run`, `tool run`, and `shell` exit with the child process status (or `1` if the child could not be spawned or terminated by a signal without an exit code) |
