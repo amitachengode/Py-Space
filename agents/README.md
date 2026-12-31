@@ -11,10 +11,17 @@ needs is here at the top level.
 2. [`FEATURES.md`](FEATURES.md) — implemented features and completion status
    (checkboxes). Feature status is tracked here, not in per-prompt files.
 3. [`RULE.md`](RULE.md) — project overview, repo layout, Rust conventions,
-   workflow and documentation rules.
+   feature/flag verification rules, workflow and documentation rules.
 
 This README is just an index; the three files above are the source of truth.
+CLI feature/flag changes require release-binary verification in
+`.github/workflows/feature-tests.yml`; see `RULE.md` → Feature & Flag
+Verification Rules.
 If they disagree with this file, the three files win.
+
+## Back to root README
+
+[← Return to the Py-Space root README](../README.md)
 
 ## Historical note
 

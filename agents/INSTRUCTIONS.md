@@ -29,6 +29,16 @@ Read this file first, every session. It tells you how to work in this repo.
   guide, and the `## [Unreleased]` section of `CHANGELOG.md` in the **same
   commit** as the code (see `agents/RULE.md` → Documentation Maintenance).
 
+## Feature and flag verification checklist
+
+For any CLI feature, command, or flag change:
+
+- [ ] Inspect changed `clap` commands/subcommands/flags in `src/cli.rs` and compare with `agents/FEATURES.md`; do not test or document unimplemented flags.
+- [ ] Add or update coverage in `.github/workflows/feature-tests.yml` / `.github/scripts/feature_cli_tests.py` for defaults, explicit overrides, negative/disable flags, `--dry-run`/`--check` non-mutation, and expected failure paths.
+- [ ] Run `cargo test --offline --locked` plus local smoke/flag commands against the compiled `pyspace` binary in an isolated temp dir outside the repo.
+- [ ] Confirm exit codes, absence of panics, and expected file/side effects; verify `--dry-run`/`--check` leave files and binaries unchanged.
+- [ ] Update `agents/FEATURES.md` when verification status changes, and ensure `feature-tests.yml` passes before completion or release.
+
 ## Definition of done
 
 A feature is done only when ALL acceptance criteria are satisfied and:
@@ -36,6 +46,7 @@ A feature is done only when ALL acceptance criteria are satisfied and:
 - [ ] `cargo fmt --check` clean
 - [ ] `cargo clippy --all-targets --locked -- -D warnings` clean
 - [ ] `cargo test --offline --locked` passes
+- [ ] `.github/workflows/feature-tests.yml` passes for CLI feature/flag changes
 - [ ] Feature status updated in `agents/FEATURES.md` checkboxes
 - [ ] `README.md`, `doc/*.md`, and `CHANGELOG.md [Unreleased]` updated if behavior changed
 - [ ] Summary written: what was built, what was deferred, decisions made

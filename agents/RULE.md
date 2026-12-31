@@ -59,7 +59,8 @@ pyspace/                    # workspace root (this repo)
 │   ├── INSTRUCTIONS.md     # agent session rules and workflow
 │   └── RULE.md             # this file: conventions and workflow rules
 ├── tests/                  # CLI integration tests (clap + tempdirs)
-└── .github/workflows/      # ci.yml (fmt/clippy/offline tests), release.yml (tag-triggered binaries)
+├── .github/scripts/        # feature_cli_tests.py (cross-platform release-binary CLI matrix)
+└── .github/workflows/      # ci.yml (fmt/clippy/offline tests), feature-tests.yml (OS feature/flag matrix), release.yml (tag-triggered binaries)
 ```
 
 ### Guiding Principles
@@ -97,6 +98,7 @@ pyspace/                    # workspace root (this repo)
 - CLI integration tests in `tests/`; use `tempfile` tempdirs, never touch the real user environment.
 - Network-dependent tests must be marked `#[ignore]` (as in `pypi_live`, `venv_create_live`); `cargo test --offline --locked` must pass in CI (`.github/workflows/ci.yml` fetches the committed lockfile first).
 - Any security fix must come with a regression test (see the 0.2.0 zip-slip and git-remote validation tests).
+- Every CLI feature/flag also needs release-binary coverage in `.github/workflows/feature-tests.yml` (driven by `.github/scripts/feature_cli_tests.py`); see [Feature & Flag Verification Rules](#feature--flag-verification-rules).
 
 ### Gotchas
 - `.gitignore` is Rust-flavored now, but still ignores Python venv artifacts (`.venv/`, `__pycache__/`). Do NOT add a bare `venv/` or `env/` rule — it would shadow `src/venv/` and `src/env/`.
@@ -110,6 +112,17 @@ pyspace/                    # workspace root (this repo)
 - Add dependencies with `cargo add` / `cargo add --dev`, not by hand-editing `Cargo.toml`.
 - Caret ranges (e.g. `anyhow = "1.0.105"`) are the norm; `Cargo.lock` is committed and pins exact versions for reproducible builds. Do not hand-edit `Cargo.lock`.
 - Prefer published versions at least 7 days old; justify any dependency that pulls in a large tree.
+
+## Feature & Flag Verification Rules
+
+Every implemented CLI feature and flag must be exercised end-to-end by the compiled `pyspace` binary before it is considered complete. Rust unit/integration tests are necessary but not sufficient: a feature or flag without workflow coverage is untested.
+
+- **No untested features or flags** — any new or changed `clap` command, subcommand, or flag must add or update coverage in `.github/workflows/feature-tests.yml` / `.github/scripts/feature_cli_tests.py` in the same change. Never document or test unimplemented flags as if they exist.
+- **Flag matrix coverage** — test defaults, explicit overrides, negative/disable/opt-out flags (`--no-*`, `--keep-*`, `PYSPACE_NO_GITIGNORE`, etc.), `--dry-run`/`--check`/`--locked` non-mutation (files, lockfiles, venvs, and binaries unchanged), and expected non-zero failure paths. Assert exit codes, absence of Rust panic output, and expected side effects.
+- **Binary-first verification in isolation** — run the compiled release binary (not `cargo run`) against temporary workspaces outside the repository root, with isolated `HOME`/cache/config/XDG directories and `PYSPACE_PYTHON` pointed at the CI Python. Use local fixtures and loopback mock servers; never touch real user state or require live network access.
+- **Cross-platform matrix** — `feature-tests.yml` runs on `ubuntu-latest`, `windows-latest`, and `macos-latest`; fixtures, scripts, and bundler stubs must work on all three.
+- **Fail fast** — the workflow must fail immediately on an unexpected exit code, a Rust panic marker, or any file mutation during `--dry-run`/`--check`. Network-dependent live operations that cannot run offline must be documented as explicit CI gaps, not faked or claimed as verified.
+- **Definition of done and release gate** — a CLI feature/flag change is not done, and must not be released or tagged, until `feature-tests.yml` passes (alongside `cargo fmt --check`, clippy, and offline tests). Update `agents/FEATURES.md` whenever verification status changes.
 
 ## Workflow Rules
 
@@ -129,6 +142,7 @@ pyspace/                    # workspace root (this repo)
 - If the feature's spec conflicts with reality in the code, stop and surface the conflict rather than silently deviating.
 - Keep diffs small and idiomatic; match surrounding code style.
 - Run `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `cargo test --offline --locked` before declaring done.
+- For CLI feature/flag changes, update and pass the feature/flag verification workflow (see [Feature & Flag Verification Rules](#feature--flag-verification-rules)).
 
 #### After work
 - Summarize what was built, what was deferred, and any decisions made.
