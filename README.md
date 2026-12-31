@@ -2,6 +2,10 @@
 
 A fast, single-binary Rust CLI for managing Python projects, environments, and standalone executables.
 
+> **Personal project:** not a supported product or a drop-in replacement for
+> established tools; behavior may change. See [CHANGELOG.md](CHANGELOG.md) for
+> release notes.
+
 ## Contents
 
 - [Features](#features)
